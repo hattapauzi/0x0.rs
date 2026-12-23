@@ -28,6 +28,8 @@ pub enum Command {
     Check,
     /// Apply database migrations and exit.
     Migrate,
+    /// Serve public traffic and private health endpoints.
+    Serve,
 }
 
 pub struct Settings {
