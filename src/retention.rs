@@ -1,4 +1,6 @@
-const DAY_MS: i64 = 86_400_000;
+use num_bigint::BigUint;
+
+const DAY_MS: u32 = 86_400_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retention {
@@ -33,11 +35,15 @@ impl Retention {
 
         let duration_ms = match self {
             Self::Dynamic { min_days, max_days } if min_days > 0 && min_days <= max_days => {
-                let unused = (limit - size) as f64 / limit as f64;
-                let span_ms = i64::from(max_days - min_days) * DAY_MS;
-                i64::from(min_days) * DAY_MS + (span_ms as f64 * unused.powi(3)).round() as i64
+                let denominator = BigUint::from(limit).pow(3);
+                let numerator = BigUint::from(limit - size).pow(3)
+                    * (u64::from(max_days - min_days) * u64::from(DAY_MS));
+                // Adding half the denominator before division rounds positive ties up.
+                let extra_ms = (numerator + (&denominator >> 1u32)) / denominator;
+                let extra_ms = i64::try_from(extra_ms).map_err(|_| InvalidPolicy)?;
+                i64::from(min_days) * i64::from(DAY_MS) + extra_ms
             }
-            Self::Fixed { days } if days > 0 => i64::from(days) * DAY_MS,
+            Self::Fixed { days } if days > 0 => i64::from(days) * i64::from(DAY_MS),
             Self::Permanent => return Ok(None),
             _ => return Err(InvalidPolicy),
         };
