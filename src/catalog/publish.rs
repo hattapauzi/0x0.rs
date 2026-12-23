@@ -28,14 +28,14 @@ impl CanonicalName {
 }
 
 /// Classification supplied by trusted callers from the bytes, not the filename.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteKind {
     Text,
     Binary,
 }
 
 impl ByteKind {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Binary => "binary",
@@ -43,7 +43,7 @@ impl ByteKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub id: String,
     pub extension: String,

@@ -112,6 +112,14 @@ impl Store {
         })
     }
 
+    pub(crate) async fn head_size(&self, id: Uuid) -> Result<u64, StoreError> {
+        let meta = self.backend.head(&ObjectPath::from(key(id))).await?;
+        if meta.version.is_some() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(meta.size)
+    }
+
     pub async fn range(&self, id: Uuid, span: Range<u64>) -> Result<ByteStream, StoreError> {
         if span.is_empty() {
             return Err(StoreError::InvalidRange);

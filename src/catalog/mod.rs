@@ -1,10 +1,12 @@
 mod cleanup;
+mod facts;
 mod ingest;
 mod publish;
 mod read;
 
+pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use publish::{ByteKind, CanonicalName, Link};
-pub use read::Opened;
+pub use read::{Opened, Resolved};
 
 use std::{fmt, sync::Arc, time::Duration};
 
