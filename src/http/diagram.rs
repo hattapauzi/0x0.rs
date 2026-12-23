@@ -227,10 +227,7 @@ mod tests {
                 scratch: dir.path().join("scratch"),
             },
         };
-        let state = PublicState {
-            catalog: settings.catalog(pool).unwrap(),
-            settings: Arc::new(settings),
-        };
+        let state = PublicState::for_test(settings.catalog(pool).unwrap(), Arc::new(settings));
 
         let r1 = frame_html(State(state.clone())).await;
         let r2 = frame_html(State(state)).await;

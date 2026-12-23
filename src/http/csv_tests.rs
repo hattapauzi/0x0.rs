@@ -95,10 +95,7 @@ fn extract_csp_nonce(csp: &str) -> String {
 #[sqlx::test]
 async fn csv_http_grid_csp_and_isolation_from_text_markdown(pool: PgPool) {
     let (_dir, catalog, settings) = setup(&pool).await;
-    let app = public(PublicState {
-        catalog: catalog.clone(),
-        settings,
-    });
+    let app = public(PublicState::for_test(catalog.clone(), settings));
 
     let csv_link = publish_with_facts(
         &catalog,
@@ -219,10 +216,7 @@ async fn csv_http_grid_csp_and_isolation_from_text_markdown(pool: PgPool) {
 #[sqlx::test]
 async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPool) {
     let (_dir, catalog, settings) = setup(&pool).await;
-    let state = PublicState {
-        catalog: catalog.clone(),
-        settings: settings.clone(),
-    };
+    let state = PublicState::for_test(catalog.clone(), settings.clone());
     let app = public(state.clone());
 
     let csv_link = publish_with_facts(
@@ -648,10 +642,7 @@ async fn csv_http_cache_replacement_on_generation_change_and_mock_s3(pool: PgPoo
     let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
-    let app = public(PublicState {
-        catalog: catalog.clone(),
-        settings,
-    });
+    let app = public(PublicState::for_test(catalog.clone(), settings));
 
     // Publish initial generation and warm cache.
     let mut csv_v1 = Vec::new();
