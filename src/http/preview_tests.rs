@@ -562,8 +562,8 @@ async fn text_boundary_input_output_and_invalid_utf8(pool: PgPool) {
     );
 }
 
-#[test]
-fn text_boundary_markdown_sanitization_and_budget() {
+#[tokio::test]
+async fn text_boundary_markdown_sanitization_and_budget() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let md = "\
 # Heading
@@ -590,7 +590,9 @@ Inline <script>alert('inline')</script> and <img src=x onerror=alert(1)> and <if
 [ok-mail](mailto:user@example.com)
 [ok-frag](#heading)
 ";
-    let safe = text::render_markdown_with_limits(md, text::MAX_OUTPUT_BYTES, deadline).unwrap();
+    let safe = text::render_markdown_with_limits(md, text::MAX_OUTPUT_BYTES, deadline)
+        .await
+        .unwrap();
     assert_eq!(safe.kind(), TextKind::Markdown);
     let html = safe.as_html();
 
@@ -646,30 +648,110 @@ Inline <script>alert('inline')</script> and <img src=x onerror=alert(1)> and <if
 
     // Markdown output cap exact and one-over.
     let exact = text::render_markdown_with_limits("hello", "<p>hello</p>\n".len(), deadline)
+        .await
         .expect("exact output cap should succeed");
     assert_eq!(exact.as_html(), "<p>hello</p>\n");
     assert_eq!(
-        text::render_markdown_with_limits("hello", "<p>hello</p>\n".len() - 1, deadline),
+        text::render_markdown_with_limits("hello", "<p>hello</p>\n".len() - 1, deadline).await,
         Err(PreviewError::TooLarge)
     );
 
     // Plain output cap exact and one-over.
-    let plain_exact = text::render_plain_with_limits("<a>", "&lt;a&gt;".len(), deadline).unwrap();
+    let plain_exact = text::render_plain_with_limits("<a>", "&lt;a&gt;".len(), deadline)
+        .await
+        .unwrap();
     assert_eq!(plain_exact.as_html(), "&lt;a&gt;");
     assert_eq!(
-        text::render_plain_with_limits("<a>", "&lt;a&gt;".len() - 1, deadline),
+        text::render_plain_with_limits("<a>", "&lt;a&gt;".len() - 1, deadline).await,
         Err(PreviewError::TooLarge)
     );
 
     // Cooperative timeout checked immediately on elapsed deadline.
     let expired = Instant::now() - Duration::from_millis(1);
     assert_eq!(
-        text::render_markdown_with_limits("# hi\n\nparagraph", text::MAX_OUTPUT_BYTES, expired),
+        text::render_markdown_with_limits("# hi\n\nparagraph", text::MAX_OUTPUT_BYTES, expired)
+            .await,
         Err(PreviewError::Timeout)
     );
     assert_eq!(
-        text::render_plain_with_limits("hello", text::MAX_OUTPUT_BYTES, expired),
+        text::render_plain_with_limits("hello", text::MAX_OUTPUT_BYTES, expired).await,
         Err(PreviewError::Timeout)
+    );
+}
+
+#[tokio::test]
+async fn markdown_raw_html_does_not_desync_tag_state() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    // 1. Raw <script> opened inside a link and closed after: <a> must close cleanly
+    // and trailing paragraph must render normally.
+    let link_case = "[a <script>](https://example.com) b </script>\n\nafter-link";
+    let link_html = text::render_markdown_with_limits(link_case, text::MAX_OUTPUT_BYTES, deadline)
+        .await
+        .unwrap();
+    let lh = link_html.as_html();
+    assert!(lh.contains("<a href=\"https://example.com\""), "{lh}");
+    assert!(lh.contains("</a>"), "unclosed <a> in: {lh}");
+    assert!(lh.contains("<p>after-link</p>"), "lost trailing text: {lh}");
+    assert!(!lh.to_ascii_lowercase().contains("<script"), "{lh}");
+
+    // 2. Raw <script> opened inside an image alt and closed after: image_depth must
+    // return to 0 so trailing content is not swallowed.
+    let img_case = "![alt <script>](https://evil.example/x)</script>\n\nafter-image";
+    let img_html = text::render_markdown_with_limits(img_case, text::MAX_OUTPUT_BYTES, deadline)
+        .await
+        .unwrap();
+    let ih = img_html.as_html();
+    assert!(!ih.to_ascii_lowercase().contains("<img"), "{ih}");
+    assert!(!ih.to_ascii_lowercase().contains("<script"), "{ih}");
+    assert!(!ih.contains("evil.example"), "{ih}");
+    assert!(
+        ih.contains("<p>after-image</p>"),
+        "swallowed trailing text: {ih}"
+    );
+
+    // 3. Raw <script> opened inside a table cell and closed after: <table>/<thead>/<tbody>/<th>
+    // must all close cleanly and trailing content must render normally.
+    let table_case = "| <script> | 2 |\n| - | - |\n| 1 | 2 |\n</script>\n\nafter-table";
+    let table_html =
+        text::render_markdown_with_limits(table_case, text::MAX_OUTPUT_BYTES, deadline)
+            .await
+            .unwrap();
+    let th = table_html.as_html();
+    assert!(!th.to_ascii_lowercase().contains("<script"), "{th}");
+    assert_eq!(
+        th.matches("<table>").count(),
+        th.matches("</table>").count(),
+        "{th}"
+    );
+    assert_eq!(
+        th.matches("<thead>").count(),
+        th.matches("</thead>").count(),
+        "{th}"
+    );
+    assert_eq!(
+        th.matches("<tbody>").count(),
+        th.matches("</tbody>").count(),
+        "{th}"
+    );
+    assert_eq!(
+        th.matches("<tr>").count(),
+        th.matches("</tr>").count(),
+        "{th}"
+    );
+    assert_eq!(
+        th.matches("<th>").count(),
+        th.matches("</th>").count(),
+        "{th}"
+    );
+    assert_eq!(
+        th.matches("<td>").count(),
+        th.matches("</td>").count(),
+        "{th}"
+    );
+    assert!(
+        th.contains("<p>after-table</p>"),
+        "lost trailing text: {th}"
     );
 }
 

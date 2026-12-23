@@ -13,6 +13,9 @@ pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const RENDER_BUDGET: Duration = Duration::from_secs(2);
 
+const YIELD_INTERVAL_BYTES: usize = 64 * 1024;
+const YIELD_INTERVAL_EVENTS: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKind {
     Plain,
@@ -78,8 +81,8 @@ pub async fn render(file: &Resolved, catalog: &Catalog) -> Result<SafeText, Prev
     let input = read_bounded(&mut opened.stream, file.size, MAX_INPUT_BYTES, deadline).await?;
 
     match kind {
-        TextKind::Plain => render_plain_with_limits(&input, MAX_OUTPUT_BYTES, deadline),
-        TextKind::Markdown => render_markdown_with_limits(&input, MAX_OUTPUT_BYTES, deadline),
+        TextKind::Plain => render_plain_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
+        TextKind::Markdown => render_markdown_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
     }
 }
 
@@ -124,12 +127,15 @@ async fn read_bounded(
             }
             Some(Err(_)) => return Err(PreviewError::Unavailable),
             Some(Ok(chunk)) => {
-                if bytes
+                let next_len = bytes
                     .len()
                     .checked_add(chunk.len())
-                    .is_none_or(|n| n > max_bytes)
-                {
+                    .ok_or(PreviewError::TooLarge)?;
+                if next_len > max_bytes {
                     return Err(PreviewError::TooLarge);
+                }
+                if next_len as u64 > expected_size {
+                    return Err(PreviewError::Integrity);
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -147,6 +153,7 @@ struct BoundedOutput {
     buf: String,
     limit: usize,
     deadline: Instant,
+    bytes_since_yield: usize,
 }
 
 impl BoundedOutput {
@@ -155,6 +162,7 @@ impl BoundedOutput {
             buf: String::new(),
             limit,
             deadline,
+            bytes_since_yield: 0,
         }
     }
 
@@ -177,10 +185,20 @@ impl BoundedOutput {
             return Err(PreviewError::TooLarge);
         }
         self.buf.push_str(s);
+        self.bytes_since_yield = self.bytes_since_yield.saturating_add(s.len());
         Ok(())
     }
 
-    fn push_escaped(&mut self, s: &str) -> Result<(), PreviewError> {
+    async fn maybe_yield(&mut self) -> Result<(), PreviewError> {
+        if self.bytes_since_yield >= YIELD_INTERVAL_BYTES {
+            self.bytes_since_yield = 0;
+            tokio::task::yield_now().await;
+            self.check_deadline()?;
+        }
+        Ok(())
+    }
+
+    async fn push_escaped(&mut self, s: &str) -> Result<(), PreviewError> {
         self.check_deadline()?;
         let bytes = s.as_bytes();
         let mut last = 0;
@@ -194,6 +212,11 @@ impl BoundedOutput {
                 _ => {
                     if idx & 0x3fff == 0 {
                         self.check_deadline()?;
+                        if idx - last >= YIELD_INTERVAL_BYTES {
+                            self.push_str(&s[last..idx])?;
+                            last = idx;
+                            self.maybe_yield().await?;
+                        }
                     }
                     continue;
                 }
@@ -203,10 +226,12 @@ impl BoundedOutput {
             }
             self.push_str(esc)?;
             last = idx + 1;
+            self.maybe_yield().await?;
         }
         if last < s.len() {
             self.push_str(&s[last..])?;
         }
+        self.maybe_yield().await?;
         Ok(())
     }
 
@@ -215,20 +240,34 @@ impl BoundedOutput {
     }
 }
 
-pub(crate) fn render_plain_with_limits(
+pub(crate) async fn render_plain_with_limits(
     input: &str,
     max_output: usize,
     deadline: Instant,
 ) -> Result<SafeText, PreviewError> {
     let mut out = BoundedOutput::new(max_output, deadline);
-    out.push_escaped(input)?;
+    out.push_escaped(input).await?;
     Ok(SafeText {
         kind: TextKind::Plain,
         html: out.into_string(),
     })
 }
 
-pub(crate) fn render_markdown_with_limits(
+enum EmittedTag {
+    None,
+    Close(&'static str),
+    TableHead,
+    Table,
+}
+
+#[derive(Default)]
+struct TableState {
+    emitted: bool,
+    in_head: bool,
+    body_open: bool,
+}
+
+pub(crate) async fn render_markdown_with_limits(
     input: &str,
     max_output: usize,
     deadline: Instant,
@@ -242,179 +281,262 @@ pub(crate) fn render_markdown_with_limits(
     let mut metadata_depth: usize = 0;
     let mut html_block_depth: usize = 0;
     let mut raw_drop_stack: Vec<&'static str> = Vec::new();
-    let mut link_stack: Vec<bool> = Vec::new();
-    let mut in_table_head = false;
-    let mut in_table_body = false;
+    let mut open_tags: Vec<EmittedTag> = Vec::new();
+    let mut table_stack: Vec<TableState> = Vec::new();
+    let mut events_since_yield: usize = 0;
 
     for event in parser {
         out.check_deadline()?;
-
-        if metadata_depth > 0 {
-            match event {
-                Event::Start(Tag::MetadataBlock(_)) => metadata_depth += 1,
-                Event::End(TagEnd::MetadataBlock(_)) => metadata_depth -= 1,
-                _ => {}
-            }
-            continue;
+        events_since_yield += 1;
+        if events_since_yield >= YIELD_INTERVAL_EVENTS {
+            events_since_yield = 0;
+            tokio::task::yield_now().await;
+            out.check_deadline()?;
         }
 
-        if html_block_depth > 0 {
-            match event {
-                Event::Start(Tag::HtmlBlock) => html_block_depth += 1,
-                Event::End(TagEnd::HtmlBlock) => html_block_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-
-        match event {
-            Event::Html(_) => continue,
-            Event::InlineHtml(raw) => {
-                update_raw_drop_stack(&mut raw_drop_stack, &raw);
-                continue;
-            }
-            _ => {}
-        }
-
-        if !raw_drop_stack.is_empty() {
-            continue;
-        }
-
-        if image_depth > 0 {
-            match event {
-                Event::Start(Tag::Image { .. }) => image_depth += 1,
-                Event::End(TagEnd::Image) => image_depth -= 1,
-                Event::Text(text) | Event::Code(text) => out.push_escaped(&text)?,
-                Event::SoftBreak | Event::HardBreak => out.push_str(" ")?,
-                _ => {}
-            }
-            continue;
-        }
+        let suppressed = metadata_depth > 0
+            || html_block_depth > 0
+            || !raw_drop_stack.is_empty()
+            || image_depth > 0;
 
         match event {
             Event::Start(tag) => match tag {
-                Tag::Paragraph => out.push_str("<p>")?,
-                Tag::Heading { level, .. } => {
-                    out.push_str("<h")?;
-                    out.push_str(heading_digit(level))?;
-                    out.push_str(">")?;
+                Tag::HtmlBlock => {
+                    html_block_depth += 1;
+                    open_tags.push(EmittedTag::None);
                 }
-                Tag::BlockQuote(_) => out.push_str("<blockquote>\n")?,
-                Tag::CodeBlock(_) => out.push_str("<pre><code>")?,
-                Tag::HtmlBlock => html_block_depth += 1,
-                Tag::MetadataBlock(_) => metadata_depth += 1,
-                Tag::List(None) => out.push_str("<ul>\n")?,
-                Tag::List(Some(1)) => out.push_str("<ol>\n")?,
-                Tag::List(Some(start)) => {
-                    let s = format!("<ol start=\"{start}\">\n");
-                    out.push_str(&s)?;
-                }
-                Tag::Item => out.push_str("<li>")?,
-                Tag::Table(_) => {
-                    in_table_body = false;
-                    out.push_str("<table>\n")?;
-                }
-                Tag::TableHead => {
-                    in_table_head = true;
-                    out.push_str("<thead><tr>")?;
-                }
-                Tag::TableRow => out.push_str("<tr>")?,
-                Tag::TableCell => {
-                    if in_table_head {
-                        out.push_str("<th>")?;
-                    } else {
-                        out.push_str("<td>")?;
-                    }
-                }
-                Tag::Emphasis => out.push_str("<em>")?,
-                Tag::Strong => out.push_str("<strong>")?,
-                Tag::Strikethrough => out.push_str("<s>")?,
-                Tag::Link { dest_url, .. } => {
-                    if is_safe_link_url(&dest_url) {
-                        out.push_str("<a href=\"")?;
-                        out.push_escaped(&dest_url)?;
-                        out.push_str("\" rel=\"nofollow noopener noreferrer\">")?;
-                        link_stack.push(true);
-                    } else {
-                        link_stack.push(false);
-                    }
+                Tag::MetadataBlock(_) => {
+                    metadata_depth += 1;
+                    open_tags.push(EmittedTag::None);
                 }
                 Tag::Image { .. } => {
                     image_depth += 1;
+                    open_tags.push(EmittedTag::None);
+                }
+                Tag::Table(_) => {
+                    let emit = !suppressed;
+                    if emit {
+                        out.push_str("<table>\n")?;
+                        open_tags.push(EmittedTag::Table);
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                    table_stack.push(TableState {
+                        emitted: emit,
+                        in_head: false,
+                        body_open: false,
+                    });
+                }
+                Tag::TableHead => {
+                    let emit = !suppressed && table_stack.last().is_some_and(|t| t.emitted);
+                    if emit {
+                        out.push_str("<thead><tr>")?;
+                        if let Some(table) = table_stack.last_mut() {
+                            table.in_head = true;
+                        }
+                        open_tags.push(EmittedTag::TableHead);
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::TableRow => {
+                    let emit = !suppressed && table_stack.last().is_some_and(|t| t.emitted);
+                    if emit {
+                        out.push_str("<tr>")?;
+                        open_tags.push(EmittedTag::Close("</tr>\n"));
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::TableCell => {
+                    let emit = !suppressed && table_stack.last().is_some_and(|t| t.emitted);
+                    if emit {
+                        if table_stack.last().is_some_and(|t| t.in_head) {
+                            out.push_str("<th>")?;
+                            open_tags.push(EmittedTag::Close("</th>"));
+                        } else {
+                            out.push_str("<td>")?;
+                            open_tags.push(EmittedTag::Close("</td>"));
+                        }
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::Link { dest_url, .. } => {
+                    if !suppressed && is_safe_link_url(&dest_url) {
+                        out.push_str("<a href=\"")?;
+                        out.push_escaped(&dest_url).await?;
+                        out.push_str("\" rel=\"nofollow noopener noreferrer\">")?;
+                        open_tags.push(EmittedTag::Close("</a>"));
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::Paragraph => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<p>", "</p>\n")?
+                }
+                Tag::Heading { level, .. } => {
+                    if !suppressed {
+                        let (open, close) = heading_tags(level);
+                        out.push_str(open)?;
+                        open_tags.push(EmittedTag::Close(close));
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::BlockQuote(_) => push_simple_tag(
+                    &mut out,
+                    &mut open_tags,
+                    !suppressed,
+                    "<blockquote>\n",
+                    "</blockquote>\n",
+                )?,
+                Tag::CodeBlock(_) => push_simple_tag(
+                    &mut out,
+                    &mut open_tags,
+                    !suppressed,
+                    "<pre><code>",
+                    "</code></pre>\n",
+                )?,
+                Tag::List(None) => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<ul>\n", "</ul>\n")?
+                }
+                Tag::List(Some(1)) => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<ol>\n", "</ol>\n")?
+                }
+                Tag::List(Some(start)) => {
+                    if !suppressed {
+                        let s = format!("<ol start=\"{start}\">\n");
+                        out.push_str(&s)?;
+                        open_tags.push(EmittedTag::Close("</ol>\n"));
+                    } else {
+                        open_tags.push(EmittedTag::None);
+                    }
+                }
+                Tag::Item => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<li>", "</li>\n")?
+                }
+                Tag::Emphasis => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<em>", "</em>")?
+                }
+                Tag::Strong => push_simple_tag(
+                    &mut out,
+                    &mut open_tags,
+                    !suppressed,
+                    "<strong>",
+                    "</strong>",
+                )?,
+                Tag::Strikethrough => {
+                    push_simple_tag(&mut out, &mut open_tags, !suppressed, "<s>", "</s>")?
                 }
                 Tag::FootnoteDefinition(_)
                 | Tag::Superscript
                 | Tag::Subscript
                 | Tag::DefinitionList
                 | Tag::DefinitionListTitle
-                | Tag::DefinitionListDefinition => {}
-            },
-            Event::End(tag_end) => match tag_end {
-                TagEnd::Paragraph => out.push_str("</p>\n")?,
-                TagEnd::Heading(level) => {
-                    out.push_str("</h")?;
-                    out.push_str(heading_digit(level))?;
-                    out.push_str(">\n")?;
+                | Tag::DefinitionListDefinition => {
+                    open_tags.push(EmittedTag::None);
                 }
-                TagEnd::BlockQuote(_) => out.push_str("</blockquote>\n")?,
-                TagEnd::CodeBlock => out.push_str("</code></pre>\n")?,
-                TagEnd::HtmlBlock | TagEnd::MetadataBlock(_) => {}
-                TagEnd::List(false) => out.push_str("</ul>\n")?,
-                TagEnd::List(true) => out.push_str("</ol>\n")?,
-                TagEnd::Item => out.push_str("</li>\n")?,
-                TagEnd::Table => {
-                    if in_table_body {
-                        out.push_str("</tbody>\n")?;
-                        in_table_body = false;
+            },
+            Event::End(tag_end) => {
+                match tag_end {
+                    TagEnd::HtmlBlock => html_block_depth = html_block_depth.saturating_sub(1),
+                    TagEnd::MetadataBlock(_) => metadata_depth = metadata_depth.saturating_sub(1),
+                    TagEnd::Image => image_depth = image_depth.saturating_sub(1),
+                    _ => {}
+                }
+                // Always pop and close any tag that was actually emitted, even if
+                // raw HTML suppression began mid-element.
+                match open_tags.pop() {
+                    Some(EmittedTag::Close(close)) => out.push_str(close)?,
+                    Some(EmittedTag::TableHead) => {
+                        if let Some(table) = table_stack.last_mut() {
+                            table.in_head = false;
+                            table.body_open = true;
+                        }
+                        out.push_str("</tr></thead>\n<tbody>\n")?;
                     }
+                    Some(EmittedTag::Table) => {
+                        let body_open = table_stack.pop().is_some_and(|t| t.body_open);
+                        if body_open {
+                            out.push_str("</tbody>\n</table>\n")?;
+                        } else {
+                            out.push_str("</table>\n")?;
+                        }
+                    }
+                    Some(EmittedTag::None) | None => {
+                        if matches!(tag_end, TagEnd::Table) {
+                            let _ = table_stack.pop();
+                        }
+                    }
+                }
+            }
+            Event::Html(_) => continue,
+            Event::InlineHtml(raw) => {
+                if metadata_depth == 0 && html_block_depth == 0 {
+                    update_raw_drop_stack(&mut raw_drop_stack, &raw);
+                }
+            }
+            Event::Text(text) => {
+                if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty() {
+                    out.push_escaped(&text).await?;
+                }
+            }
+            Event::Code(code) => {
+                if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty() {
+                    if image_depth > 0 {
+                        out.push_escaped(&code).await?;
+                    } else {
+                        out.push_str("<code>")?;
+                        out.push_escaped(&code).await?;
+                        out.push_str("</code>")?;
+                    }
+                }
+            }
+            Event::SoftBreak => {
+                if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty() {
+                    out.push_str(if image_depth > 0 { " " } else { "\n" })?;
+                }
+            }
+            Event::HardBreak => {
+                if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty() {
+                    out.push_str(if image_depth > 0 { " " } else { "<br>\n" })?;
+                }
+            }
+            Event::Rule => {
+                if !suppressed {
+                    out.push_str("<hr>\n")?;
+                }
+            }
+            Event::TaskListMarker(checked) => {
+                if !suppressed {
+                    out.push_str(if checked { "[x] " } else { "[ ] " })?;
+                }
+            }
+            Event::InlineMath(_) | Event::DisplayMath(_) | Event::FootnoteReference(_) => {}
+        }
+    }
+
+    // Unwind any still-open emitted tags at EOF for guaranteed balanced markup.
+    while let Some(tag) = open_tags.pop() {
+        match tag {
+            EmittedTag::Close(close) => out.push_str(close)?,
+            EmittedTag::TableHead => {
+                if let Some(table) = table_stack.last_mut() {
+                    table.in_head = false;
+                    table.body_open = true;
+                }
+                out.push_str("</tr></thead>\n<tbody>\n")?;
+            }
+            EmittedTag::Table => {
+                let body_open = table_stack.pop().is_some_and(|t| t.body_open);
+                if body_open {
+                    out.push_str("</tbody>\n</table>\n")?;
+                } else {
                     out.push_str("</table>\n")?;
                 }
-                TagEnd::TableHead => {
-                    in_table_head = false;
-                    in_table_body = true;
-                    out.push_str("</tr></thead>\n<tbody>\n")?;
-                }
-                TagEnd::TableRow => out.push_str("</tr>\n")?,
-                TagEnd::TableCell => {
-                    if in_table_head {
-                        out.push_str("</th>")?;
-                    } else {
-                        out.push_str("</td>")?;
-                    }
-                }
-                TagEnd::Emphasis => out.push_str("</em>")?,
-                TagEnd::Strong => out.push_str("</strong>")?,
-                TagEnd::Strikethrough => out.push_str("</s>")?,
-                TagEnd::Link => {
-                    if link_stack.pop() == Some(true) {
-                        out.push_str("</a>")?;
-                    }
-                }
-                TagEnd::Image
-                | TagEnd::FootnoteDefinition
-                | TagEnd::Superscript
-                | TagEnd::Subscript
-                | TagEnd::DefinitionList
-                | TagEnd::DefinitionListTitle
-                | TagEnd::DefinitionListDefinition => {}
-            },
-            Event::Text(text) => out.push_escaped(&text)?,
-            Event::Code(code) => {
-                out.push_str("<code>")?;
-                out.push_escaped(&code)?;
-                out.push_str("</code>")?;
             }
-            Event::SoftBreak => out.push_str("\n")?,
-            Event::HardBreak => out.push_str("<br>\n")?,
-            Event::Rule => out.push_str("<hr>\n")?,
-            Event::TaskListMarker(checked) => {
-                out.push_str(if checked { "[x] " } else { "[ ] " })?;
-            }
-            Event::Html(_)
-            | Event::InlineHtml(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_)
-            | Event::FootnoteReference(_) => {}
+            EmittedTag::None => {}
         }
     }
 
@@ -424,14 +546,30 @@ pub(crate) fn render_markdown_with_limits(
     })
 }
 
-fn heading_digit(level: pulldown_cmark::HeadingLevel) -> &'static str {
+fn push_simple_tag(
+    out: &mut BoundedOutput,
+    open_tags: &mut Vec<EmittedTag>,
+    emit: bool,
+    open: &str,
+    close: &'static str,
+) -> Result<(), PreviewError> {
+    if emit {
+        out.push_str(open)?;
+        open_tags.push(EmittedTag::Close(close));
+    } else {
+        open_tags.push(EmittedTag::None);
+    }
+    Ok(())
+}
+
+fn heading_tags(level: pulldown_cmark::HeadingLevel) -> (&'static str, &'static str) {
     match level {
-        pulldown_cmark::HeadingLevel::H1 => "1",
-        pulldown_cmark::HeadingLevel::H2 => "2",
-        pulldown_cmark::HeadingLevel::H3 => "3",
-        pulldown_cmark::HeadingLevel::H4 => "4",
-        pulldown_cmark::HeadingLevel::H5 => "5",
-        pulldown_cmark::HeadingLevel::H6 => "6",
+        pulldown_cmark::HeadingLevel::H1 => ("<h1>", "</h1>\n"),
+        pulldown_cmark::HeadingLevel::H2 => ("<h2>", "</h2>\n"),
+        pulldown_cmark::HeadingLevel::H3 => ("<h3>", "</h3>\n"),
+        pulldown_cmark::HeadingLevel::H4 => ("<h4>", "</h4>\n"),
+        pulldown_cmark::HeadingLevel::H5 => ("<h5>", "</h5>\n"),
+        pulldown_cmark::HeadingLevel::H6 => ("<h6>", "</h6>\n"),
     }
 }
 

@@ -132,7 +132,13 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header(header::CACHE_CONTROL, "no-store")
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                )
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header("referrer-policy", "no-referrer")
+                .header("x-robots-tag", "noindex")
                 .body(Body::empty())
                 .expect("valid error response");
         }
