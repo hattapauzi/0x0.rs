@@ -1,0 +1,65 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fhost
+      POSTGRES_DB: fhost
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "fhost", "-d", "fhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    build: .
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      PUBLIC_BIND: 0.0.0.0:8080
+      ADMIN_BIND: 0.0.0.0:8082
+    secrets:
+      - database_url
+
+  app:
+    build: .
+    command: ["serve"]
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      PUBLIC_BIND: 0.0.0.0:8080
+      ADMIN_BIND: 0.0.0.0:8082
+    ports:
+      - "127.0.0.1:${PUBLIC_PORT:-8081}:8080"
+      - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
+    secrets:
+      - database_url
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "curl", "--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8082/readyz"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  pgdata: {}
+
+secrets:
+  db_password:
+    file: ${SECRETS_DIR:-./secrets}/db_password
+  database_url:
+    file: ${SECRETS_DIR:-./secrets}/database_url
