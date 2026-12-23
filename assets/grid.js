@@ -36,9 +36,12 @@
   const tileCache = new Map();
   let viewRow = 0;
   let viewCol = 0;
+  let renderedRowEnd = 0;
+  let renderedColEnd = 0;
   let totalRows = null;
   let totalCols = null;
   let lastRequestId = 0;
+  let lastCellRequestId = 0;
 
   function clearEl(el) {
     while (el.firstChild) {
@@ -123,6 +126,7 @@
   }
 
   async function inspectCell(r, c) {
+    const reqId = ++lastCellRequestId;
     detailLabel.textContent = `Row ${r}, Col ${c}`;
     detailValue.textContent = 'Loading…';
     detailBox.hidden = false;
@@ -132,13 +136,16 @@
         credentials: 'omit',
         headers: { Accept: 'application/json' },
       });
+      if (reqId !== lastCellRequestId) return;
       if (!res.ok) {
         detailValue.textContent = `Failed to load cell (HTTP ${res.status}).`;
         return;
       }
       const body = await res.json();
+      if (reqId !== lastCellRequestId) return;
       detailValue.textContent = body.value === null ? '(empty)' : String(body.value);
     } catch {
+      if (reqId !== lastCellRequestId) return;
       detailValue.textContent = 'Network error loading cell.';
     }
   }
@@ -164,8 +171,8 @@
   function updateNavButtons() {
     prevRowsBtn.disabled = viewRow <= 0;
     prevColsBtn.disabled = viewCol <= 0;
-    nextRowsBtn.disabled = totalRows !== null && viewRow + VIEW_ROWS >= totalRows;
-    nextColsBtn.disabled = totalCols !== null && viewCol + VIEW_COLS >= totalCols;
+    nextRowsBtn.disabled = totalRows !== null && renderedRowEnd >= totalRows;
+    nextColsBtn.disabled = totalCols !== null && renderedColEnd >= totalCols;
   }
 
   function renderSlice(tile, startRow, startCol) {
@@ -179,6 +186,8 @@
     const localColStart = Math.max(0, startCol - colBase);
     const rowEnd = Math.min(totalRows, startRow + VIEW_ROWS, rowBase + tileRows.length);
     const colEnd = Math.min(totalCols, startCol + VIEW_COLS, colBase + TILE_COLS);
+    renderedRowEnd = rowEnd;
+    renderedColEnd = colEnd;
     const rowCount = Math.max(0, rowEnd - startRow);
     const colCount = Math.max(0, colEnd - startCol);
 
@@ -298,16 +307,16 @@
   });
 
   prevRowsBtn.addEventListener('click', () => goTo(viewRow - VIEW_ROWS, viewCol));
-  nextRowsBtn.addEventListener('click', () => goTo(viewRow + VIEW_ROWS, viewCol));
+  nextRowsBtn.addEventListener('click', () => goTo(renderedRowEnd, viewCol));
   prevColsBtn.addEventListener('click', () => goTo(viewRow, viewCol - VIEW_COLS));
-  nextColsBtn.addEventListener('click', () => goTo(viewRow, viewCol + VIEW_COLS));
+  nextColsBtn.addEventListener('click', () => goTo(viewRow, renderedColEnd));
   retryBtn.addEventListener('click', () => goTo(viewRow, viewCol));
 
   viewport.addEventListener('keydown', (ev) => {
     if (ev.target !== viewport) return;
     if (ev.key === 'PageDown') {
       ev.preventDefault();
-      goTo(viewRow + VIEW_ROWS, viewCol);
+      goTo(renderedRowEnd, viewCol);
     } else if (ev.key === 'PageUp') {
       ev.preventDefault();
       goTo(viewRow - VIEW_ROWS, viewCol);

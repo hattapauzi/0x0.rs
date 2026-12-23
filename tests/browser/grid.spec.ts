@@ -113,6 +113,27 @@ test('csv virtual grid renders literal text, bounds DOM size, supports keyboard 
   expect(rowDomCount).toBeLessThanOrEqual(40);
   expect(cellDomCount).toBeLessThanOrEqual(40 * 16);
 
+  // Verify unaligned paging across tile boundaries does not skip rows or columns.
+  // At row 180, col 48 the tile (rb=0, cb=0) clamps at row 200 and col 50.
+  await page.locator('#grid-jump-row').fill('180');
+  await page.locator('#grid-jump-col').fill('48');
+  await page.locator('#grid-jump-col').press('Enter');
+  await expect(page.locator('#grid-body tr').first().locator('td').first()).toHaveText('R180C48');
+  await expect(page.locator('#grid-head th[scope="col"]')).toHaveText(['r \\ c', '48', '49']);
+  await expect(page.locator('#grid-next-cols')).toBeEnabled();
+  await expect(page.locator('#grid-next-rows')).toBeEnabled();
+
+  // Clicking Next cols must land exactly on col 50 (no skipped columns) and disable Next after col 64.
+  await page.locator('#grid-next-cols').click();
+  await expect(page.locator('#grid-body tr').first().locator('td').first()).toHaveText('R180C50');
+  await expect(page.locator('#grid-head th[scope="col"]').nth(1)).toHaveText('50');
+  await expect(page.locator('#grid-head th[scope="col"]').last()).toHaveText('64');
+  await expect(page.locator('#grid-next-cols')).toBeDisabled();
+
+  // Clicking Next rows from unaligned row 180 must land exactly on row 200 (not row 220).
+  await page.locator('#grid-next-rows').click();
+  await expect(page.locator('#grid-body tr').first().locator('td').first()).toHaveText('R200C50');
+
   // Verify keyboard jump to row 245, col 55 fetches the far tile and updates the grid.
   await page.locator('#grid-jump-row').fill('245');
   await page.locator('#grid-jump-col').fill('55');

@@ -698,16 +698,30 @@ async fn csv_http_cache_replacement_on_generation_change_and_mock_s3(pool: PgPoo
         .execute(&pool)
         .await
         .unwrap();
+    mock.ranges.lock().unwrap().clear();
     let r3 = app
         .clone()
         .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
-    // Cache miss caused a full GET (without Range) to rebuild the index under the new key!
+    // Cache miss caused Store::range(0..size) to rebuild the index under the new key,
+    // followed by a ranged seek to the target tile (bytes=<row200_offset>-<eof>).
     let r3_ranges = mock.ranges.lock().unwrap().clone();
+    assert_eq!(
+        r3_ranges.len(),
+        2,
+        "expected rebuild + seek, got {r3_ranges:?}"
+    );
     assert!(
-        r3_ranges.len() >= 2,
-        "expected rebuild after cache_version/revision change, got {r3_ranges:?}"
+        r3_ranges[0]
+            .as_deref()
+            .is_some_and(|s| s.starts_with("bytes=0-")),
+        "expected full rebuild range starting at 0, got {r3_ranges:?}"
+    );
+    assert_eq!(
+        r3_ranges[1].as_deref(),
+        Some(range_str),
+        "expected seek to target tile after rebuild, got {r3_ranges:?}"
     );
 }
