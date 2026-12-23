@@ -230,18 +230,23 @@ async fn assert_recoverable(root: &Path, observer: &mut PgConnection) {
 
 #[sqlx::test(migrations = false)]
 async fn upgrades_v01(pool: PgPool) {
+    let mut conn = session(&pool).await;
+    sqlx::query("SET search_path TO public")
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let v01 = Migrator {
         migrations: Cow::Borrowed(&MIGRATOR.migrations[..1]),
         ..Migrator::DEFAULT
     };
-    v01.run(&pool).await.unwrap();
+    v01.run(&mut conn).await.unwrap();
     assert!(
         sqlx::query("SELECT 1 FROM fhost.generations")
-            .execute(&pool)
+            .execute(&mut conn)
             .await
             .is_err()
     );
-    MIGRATOR.run(&pool).await.unwrap();
+    MIGRATOR.run(&mut conn).await.unwrap();
     let (_root, catalog) = catalog(&pool, Limits::default());
     assert_eq!(catalog.stage(chunks(&[b"x"])).await.unwrap().size(), 1);
 }
@@ -250,6 +255,14 @@ async fn upgrades_v01(pool: PgPool) {
 async fn simultaneous_fresh_migration(pool: PgPool) {
     let mut a = session(&pool).await;
     let mut b = session(&pool).await;
+    sqlx::query("SET search_path TO public")
+        .execute(&mut a)
+        .await
+        .unwrap();
+    sqlx::query("SET search_path TO public")
+        .execute(&mut b)
+        .await
+        .unwrap();
     let (a, b) = timeout(WAIT, async {
         tokio::join!(MIGRATOR.run(&mut a), MIGRATOR.run(&mut b))
     })
