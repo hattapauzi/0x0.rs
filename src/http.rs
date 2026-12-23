@@ -1,3 +1,8 @@
+mod errors;
+mod files;
+#[cfg(test)]
+mod files_tests;
+mod headers;
 mod multipart;
 mod upload;
 #[cfg(test)]
@@ -7,8 +12,9 @@ use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, State},
-    http::{StatusCode, header},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Method, StatusCode, Uri, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -22,8 +28,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct PublicState {
-    // Read by public handlers added in later v0.3 tasks.
-    #[allow(dead_code)]
     pub catalog: Catalog,
     pub settings: Arc<PublicSettings>,
 }
@@ -31,7 +35,76 @@ pub struct PublicState {
 pub fn public(state: PublicState) -> Router {
     Router::new()
         .route("/", post(upload::upload).layer(DefaultBodyLimit::disable()))
+        .fallback(public_dispatch)
+        .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
+}
+
+fn surface_for_path(raw_path: &str) -> errors::Surface {
+    if raw_path.starts_with("/download/") {
+        errors::Surface::Download
+    } else if raw_path.starts_with("/raw/") {
+        errors::Surface::Raw
+    } else if raw_path.starts_with("/thumb/") {
+        errors::Surface::Poster
+    } else if raw_path.starts_with("/csv/") {
+        errors::Surface::Csv
+    } else {
+        errors::Surface::Canonical
+    }
+}
+
+fn raw_uri_len(uri: &Uri) -> usize {
+    uri.path_and_query()
+        .map(|pq| pq.as_str().len())
+        .unwrap_or_else(|| uri.path().len())
+}
+
+async fn enforce_uri_length(req: Request, next: Next) -> Response {
+    if raw_uri_len(req.uri()) > files::MAX_URI_BYTES {
+        let is_head = req.method() == Method::HEAD;
+        let accept = req.headers().get(header::ACCEPT).cloned();
+        let surface = surface_for_path(req.uri().path());
+        return files::error_response(
+            errors::PublicError::UriTooLong,
+            accept.as_ref(),
+            surface,
+            is_head,
+        );
+    }
+    next.run(req).await
+}
+
+async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Response {
+    // Drop the request body immediately before awaiting catalog/storage I/O.
+    let (head, _body) = req.into_parts();
+    let (surface, rest) = {
+        let raw_path = head.uri.path();
+        if let Some(rest) = raw_path.strip_prefix("/download/") {
+            (errors::Surface::Download, rest.to_owned())
+        } else if let Some(rest) = raw_path.strip_prefix("/raw/") {
+            (errors::Surface::Raw, rest.to_owned())
+        } else if let Some(rest) = raw_path.strip_prefix("/thumb/") {
+            (errors::Surface::Poster, rest.to_owned())
+        } else if let Some(rest) = raw_path.strip_prefix("/csv/") {
+            (errors::Surface::Csv, rest.to_owned())
+        } else if let Some(rest) = raw_path.strip_prefix('/')
+            && !rest.is_empty()
+            && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
+        {
+            (errors::Surface::Canonical, rest.to_owned())
+        } else {
+            let is_head = head.method == Method::HEAD;
+            let accept = head.headers.get(header::ACCEPT);
+            return files::error_response(
+                errors::PublicError::NotFound,
+                accept,
+                errors::Surface::Canonical,
+                is_head,
+            );
+        }
+    };
+    files::serve_file(&state, &rest, surface, head).await
 }
 
 pub fn internal(pool: PgPool) -> Router {

@@ -10,6 +10,7 @@ name = "0x0"
 path = "src/main.rs"
 
 [dependencies]
+askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
 axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

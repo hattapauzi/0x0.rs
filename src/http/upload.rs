@@ -8,7 +8,11 @@ use zero_host::{
     names::{NameError, canonicalize},
 };
 
-use super::{PublicState, multipart};
+use super::{
+    PublicState,
+    errors::{PublicError, Surface},
+    multipart,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadError {
@@ -21,42 +25,27 @@ pub enum UploadError {
     Unavailable,
 }
 
-impl IntoResponse for UploadError {
-    fn into_response(self) -> Response {
-        let (status, body) = match self {
-            Self::BadRequest => (StatusCode::BAD_REQUEST, "bad request\n"),
-            Self::Restricted => (StatusCode::FORBIDDEN, "restricted\n"),
-            Self::Timeout => (StatusCode::REQUEST_TIMEOUT, "request timeout\n"),
-            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload too large\n"),
-            Self::UnsupportedMedia => (
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported media type\n",
-            ),
-            Self::Empty => (StatusCode::UNPROCESSABLE_ENTITY, "empty file\n"),
-            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "service unavailable\n"),
-        };
-        let mut response = (
-            status,
-            [
-                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            body,
-        )
-            .into_response();
-        if self == Self::Unavailable {
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+impl UploadError {
+    fn into_public(self) -> PublicError {
+        match self {
+            Self::BadRequest => PublicError::BadRequest("bad request"),
+            Self::Restricted => PublicError::Restricted,
+            Self::Timeout => PublicError::RequestTimeout("request timeout"),
+            Self::TooLarge => PublicError::PayloadTooLarge("payload too large"),
+            Self::UnsupportedMedia => PublicError::UnsupportedMediaType("unsupported media type"),
+            Self::Empty => PublicError::UnprocessableEntity("empty file"),
+            Self::Unavailable => PublicError::Unavailable("service unavailable", 1),
         }
-        response
     }
 }
 
 pub async fn upload(State(state): State<PublicState>, request: Request) -> Response {
+    let accept = request.headers().get(header::ACCEPT).cloned();
     match handle_upload(state, request).await {
         Ok(response) => response,
-        Err(err) => err.into_response(),
+        Err(err) => err
+            .into_public()
+            .response(accept.as_ref(), Surface::Canonical),
     }
 }
 
