@@ -1,0 +1,292 @@
+use std::sync::Arc;
+
+use sqlx::{
+    Postgres, Transaction,
+    types::chrono::{DateTime, Utc},
+};
+use uuid::Uuid;
+
+use super::{Catalog, Error, Staged};
+use crate::{
+    retention::{Retention, later},
+    storage::StoreError,
+};
+
+pub struct CanonicalName {
+    basename: String,
+    extension: String,
+}
+
+impl CanonicalName {
+    /// Both parts must already be canonicalized by the trusted caller.
+    pub fn new(basename: impl Into<String>, extension: impl Into<String>) -> Self {
+        Self {
+            basename: basename.into(),
+            extension: extension.into(),
+        }
+    }
+}
+
+/// Classification supplied by trusted callers from the bytes, not the filename.
+#[derive(Clone, Copy)]
+pub enum ByteKind {
+    Text,
+    Binary,
+}
+
+impl ByteKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Link {
+    pub id: String,
+    pub extension: String,
+    pub expires_ms: Option<i64>,
+}
+
+const ATTEMPTS: usize = 8;
+
+pub(super) async fn lock_digest(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), Error> {
+    sqlx::query("INSERT INTO fhost.payloads (digest) VALUES ($1) ON CONFLICT (digest) DO NOTHING")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
+        .bind(digest.as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+impl Catalog {
+    pub async fn publish(
+        &self,
+        staged: Staged,
+        name: CanonicalName,
+        kind: ByteKind,
+        policy: Retention,
+    ) -> Result<Link, Error> {
+        if !Arc::ptr_eq(&self.origin, &staged.origin) {
+            return Err(Error::Stale);
+        }
+        for _ in 0..ATTEMPTS {
+            match self.publish_attempt(&staged, &name, kind, policy).await {
+                Err(Error::Conflict) => continue,
+                result => return result,
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    async fn publish_attempt(
+        &self,
+        staged: &Staged,
+        name: &CanonicalName,
+        kind: ByteKind,
+        policy: Retention,
+    ) -> Result<Link, Error> {
+        let digest = staged.digest.as_slice();
+        let size = staged.size as i64;
+        let observed = sqlx::query_scalar::<_, Uuid>(
+            "SELECT generation FROM fhost.payloads JOIN fhost.generations USING (digest, generation)
+             WHERE digest = $1 AND state = 'present' AND zone = 'ordinary'",
+        ).bind(digest).fetch_optional(&self.pool).await?;
+        let existing = match observed {
+            Some(generation) => self.verify_for_publish(generation, staged).await,
+            None => Err(StoreError::Absent),
+        };
+        let use_candidate = existing == Err(StoreError::Absent);
+        let storage_check = if use_candidate {
+            self.verify_for_publish(staged.generation, staged).await
+        } else {
+            existing
+        };
+
+        let mut tx = self.pool.begin().await?;
+        lock_digest(&mut tx, staged.digest).await?;
+        let restricted: bool = sqlx::query_scalar(
+            "WITH name_scope AS (
+                 SELECT restricted FROM fhost.links WHERE digest = $1 AND extension = $2
+                 AND canonical_name = $3 AND (state = 'active' OR restricted) FOR UPDATE
+             ) SELECT COALESCE(bool_or(restricted), false) FROM name_scope",
+        )
+        .bind(digest)
+        .bind(&name.extension)
+        .bind(&name.basename)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (blocked, saved_size, authoritative): (bool, Option<i64>, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT blocked, size, generation FROM fhost.payloads WHERE digest = $1",
+            )
+            .bind(digest)
+            .fetch_one(&mut *tx)
+            .await?;
+        let current = if let Some(generation) = authoritative {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT generation FROM fhost.generations
+                 WHERE generation = $1 AND state = 'present' AND zone = 'ordinary' FOR UPDATE",
+            )
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let lease: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT lease_until FROM fhost.generations WHERE generation = $1 AND owner_token = $2
+             AND digest = $3 AND size = $4 AND state = 'verified' AND zone = 'ordinary' FOR UPDATE",
+        )
+        .bind(staged.generation)
+        .bind(staged.owner_token)
+        .bind(digest)
+        .bind(size)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // A lock waiter must not evaluate leases or link expiry using transaction time.
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        if lease.is_none_or(|lease| lease <= now) {
+            return Err(Error::Stale);
+        }
+        if blocked || restricted {
+            return Err(Error::Restricted);
+        }
+        if saved_size.is_some_and(|saved_size| saved_size != size) {
+            return Err(Error::Integrity);
+        }
+        if current != observed {
+            return Err(Error::Conflict);
+        }
+        storage_check?;
+        let deadline = policy
+            .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
+            .map_err(|_| Error::InvalidPolicy)?;
+
+        sqlx::query(
+            "UPDATE fhost.links SET state = 'expired' WHERE digest = $1 AND extension = $2
+             AND canonical_name = $3 AND state = 'active' AND expires_at <= $4",
+        )
+        .bind(digest)
+        .bind(&name.extension)
+        .bind(&name.basename)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        if use_candidate {
+            if let Some(missing) = current {
+                mark_deleting(&mut tx, missing, now).await?;
+            }
+            sqlx::query("UPDATE fhost.generations SET state = 'present' WHERE generation = $1")
+                .bind(staged.generation)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE fhost.payloads SET generation = $2, size = $3, kind = COALESCE(kind, $4) WHERE digest = $1")
+                .bind(digest).bind(staged.generation).bind(size).bind(kind.as_str()).execute(&mut *tx).await?;
+        } else {
+            mark_deleting(&mut tx, staged.generation, now).await?;
+        }
+
+        let alias: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT id, expires_at FROM fhost.links WHERE digest = $1 AND extension = $2
+             AND canonical_name = $3 AND state = 'active'",
+        )
+        .bind(digest)
+        .bind(&name.extension)
+        .bind(&name.basename)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (id, expires_ms) = if let Some((id, expires)) = alias {
+            let previous = expires.map(|expires| expires.timestamp_millis());
+            let expires_ms = later(previous, deadline);
+            if expires_ms != previous {
+                sqlx::query("UPDATE fhost.links SET expires_at = $2 WHERE id = $1")
+                    .bind(&id)
+                    .bind(timestamp(expires_ms)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            (id, expires_ms)
+        } else {
+            let id = random_id()?;
+            sqlx::query(
+                "INSERT INTO fhost.links (id, digest, extension, canonical_name, state, expires_at)
+                 VALUES ($1, $2, $3, $4, 'active', $5)",
+            )
+            .bind(&id)
+            .bind(digest)
+            .bind(&name.extension)
+            .bind(&name.basename)
+            .bind(timestamp(deadline)?)
+            .execute(&mut *tx)
+            .await?;
+            (id, deadline)
+        };
+        tx.commit().await?;
+        Ok(Link {
+            id,
+            extension: name.extension.clone(),
+            expires_ms,
+        })
+    }
+
+    async fn verify_for_publish(
+        &self,
+        generation: Uuid,
+        staged: &Staged,
+    ) -> Result<(), StoreError> {
+        tokio::time::timeout(
+            self.limits.total,
+            self.store.verify(generation, staged.size, staged.digest),
+        )
+        .await
+        .unwrap_or(Err(StoreError::Unavailable))
+    }
+}
+
+async fn mark_deleting(
+    tx: &mut Transaction<'_, Postgres>,
+    generation: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    // Keep the immutable key and generation row as the durable cleanup record.
+    sqlx::query(
+        "UPDATE fhost.generations SET state = 'deleting', lease_until = $2 WHERE generation = $1",
+    )
+    .bind(generation)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+fn timestamp(ms: Option<i64>) -> Result<Option<DateTime<Utc>>, Error> {
+    ms.map(|ms| DateTime::from_timestamp_millis(ms).ok_or(Error::InvalidPolicy))
+        .transpose()
+}
+
+fn random_id() -> Result<String, Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    Ok(bytes
+        .into_iter()
+        .flat_map(|b| {
+            [
+                HEX[(b >> 4) as usize] as char,
+                HEX[(b & 15) as usize] as char,
+            ]
+        })
+        .collect())
+}

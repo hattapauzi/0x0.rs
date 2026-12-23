@@ -1,8 +1,8 @@
 # 0x0.rs
 
-Minimal v0.1 foundation for the `0x0` service: PostgreSQL schema bootstrap (`migrate`), private admin health checks (`/healthz`, `/readyz`), and a public HTTP listener (`serve`).
+Foundation for the `0x0` service: PostgreSQL schema bootstrap (`migrate`), private admin health checks (`/healthz`, `/readyz`), and a storage library tested against local disk and private S3-compatible storage.
 
-> **Note:** In this Minimal foundation release, all requests on the public listener return `404 Not Found`. File upload and serving endpoints are not implemented yet.
+> The public router is still empty; every public request returns `404 Not Found`. There is no production upload or file-serving endpoint.
 
 ## Running with Docker Compose
 
@@ -69,6 +69,15 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 Configuration precedence is: explicit CLI flags (`--config`, `--public-bind`, `--admin-bind`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Native operators should supply database credentials via `DATABASE_URL_FILE` (for example with systemd `LoadCredential=database_url:/path/to/database_url` and `DATABASE_URL_FILE=%d/database_url`) rather than storing a plaintext URI in `config.toml` under `[database].url`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected as a conflict, and `[database].url_file` in `config.toml` is deferred.
+
+## Storage library boundaries
+
+- Keep local storage and scratch on filesystems writable by the service account, in directories it owns and untrusted users cannot access (for example, mode `0700`). Local disk is for a single host; instances on different hosts need shared object storage and the same authoritative PostgreSQL database.
+- Ingestion defaults to 512 MiB per upload. Scratch materialization has a separate caller-supplied per-file bound; budget disk space for concurrent scratch files and in-progress uploads.
+- Use a dedicated, private S3 bucket that has **never** had versioning enabled. Do not enable versioning, suspend previously enabled versioning, add public grants, or expose object keys via client redirects. Use HTTPS outside the loopback test fixture. Grant the service principal object reads (including HEAD and ranges), writes (including multipart initiation, part upload and completion), multipart abort, and deletes on its private prefix. On AWS also grant `s3:ListBucket` on the bucket: preflight a signed HEAD of a known-absent key and require `404`, not `403`. Recovery does not use bucket listings.
+- Configure a bucket lifecycle rule to abort stale incomplete multipart uploads. A dropped or crashed writer may not be able to send an abort; reconciliation handles complete keys, while the S3 lifecycle handles incomplete uploads.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the disposable parity and recovery tests. The fixture is not part of the Compose deployment.
 
 ## License
 

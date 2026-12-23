@@ -149,7 +149,7 @@ mod tests {
 
     #[sqlx::test]
     async fn missing_schema(pool: PgPool) {
-        sqlx::query("DROP SCHEMA fhost")
+        sqlx::query("DROP SCHEMA fhost CASCADE")
             .execute(&pool)
             .await
             .unwrap();
