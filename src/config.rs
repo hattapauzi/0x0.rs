@@ -26,6 +26,8 @@ pub struct Cli {
 pub enum Command {
     /// Validate configuration without opening listeners.
     Check,
+    /// Apply database migrations and exit.
+    Migrate,
 }
 
 pub struct Settings {
