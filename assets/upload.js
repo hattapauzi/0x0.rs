@@ -47,18 +47,22 @@
   }
 
   function formatExpiry(headerValue) {
-    if (!headerValue) {
+    if (headerValue === null || headerValue === undefined) {
       return "Retention: permanent (does not expire).";
     }
     var trimmed = headerValue.trim();
-    if (!/^\d+$/.test(trimmed)) {
+    if (trimmed === "") {
       return "Retention: permanent (does not expire).";
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return "Expires: unavailable";
     }
     var ms = Number(trimmed);
-    if (!Number.isFinite(ms)) {
-      return "Retention: permanent (does not expire).";
+    var date = new Date(ms);
+    if (!Number.isSafeInteger(ms) || !Number.isFinite(date.getTime())) {
+      return "Expires: unavailable";
     }
-    var iso = new Date(ms).toISOString().replace("T", " ").slice(0, 16);
+    var iso = date.toISOString().replace("T", " ").slice(0, 16);
     return "Expires: " + iso + " UTC";
   }
 
@@ -91,6 +95,7 @@
     progress.hidden = false;
     progress.value = 0;
     progress.textContent = "0%";
+    var lastMilestone = 0;
     setStatus("Uploading… 0%");
 
     xhr.open("POST", form.getAttribute("action") || "/");
@@ -101,10 +106,13 @@
         var pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
         progress.value = pct;
         progress.textContent = pct + "%";
-        setStatus("Uploading… " + pct + "%");
+        var milestone = Math.floor(pct / 25) * 25;
+        if (milestone > lastMilestone) {
+          lastMilestone = milestone;
+          setStatus("Uploading… " + milestone + "%");
+        }
       } else {
         progress.removeAttribute("value");
-        setStatus("Uploading…");
       }
     });
 
@@ -232,6 +240,9 @@
       event.preventDefault();
       dragDepth = 0;
       dropZone.classList.remove("is-dragover");
+      if (activeXhr) {
+        return;
+      }
       var files = event.dataTransfer && event.dataTransfer.files;
       if (files && files.length > 0) {
         assignFileToInput(files[0]);
@@ -255,6 +266,9 @@
     var files = clipboardData.files;
     if (files && files.length > 0) {
       event.preventDefault();
+      if (activeXhr) {
+        return;
+      }
       assignFileToInput(files[0]);
       startUpload(files[0]);
     }

@@ -537,6 +537,46 @@ test('native HTML multipart form submission works without JavaScript', async ({ 
   }
 });
 
+test('malformed or out-of-range X-Expires shows unavailable instead of permanent', async ({
+  browser,
+}) => {
+  const server = await spawnServer();
+  try {
+    const context = await createCleanContext(browser);
+    const page = await context.newPage();
+
+    for (const badExpiry of ['not-a-number', '99999999999999999999', '123abc']) {
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      await page.route(server.origin + '/', async (route) => {
+        if (route.request().method() === 'POST') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/plain; charset=utf-8',
+            headers: { 'X-Expires': badExpiry },
+            body: `${server.origin}/fake.txt\n`,
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(server.origin + '/');
+      await page.locator('#file-input').setInputFiles({
+        name: 'expiry.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from(`expiry-${badExpiry}\n`, 'utf8'),
+      });
+      await page.locator('#upload-btn').click();
+      await expect(page.locator('#result')).toBeVisible();
+      await expect(page.locator('#result-expiry')).toHaveText('Expires: unavailable');
+    }
+
+    await context.close();
+  } finally {
+    await server.stop();
+  }
+});
+
 test('UI disabled leaves plain-text GET instructions and POST uploads available', async ({
   browser,
 }) => {
