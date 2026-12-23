@@ -313,3 +313,52 @@ async fn stage_awaits_abort_after_final_part_failure(pool: sqlx::PgPool) {
     assert_eq!(state, "pending");
     server.abort();
 }
+
+#[tokio::test]
+async fn s3_version_metadata_blocks_verification_and_key_delete() {
+    use axum::{
+        Router,
+        http::{Method, StatusCode},
+        routing::any,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().fallback(any({
+        let deletes = deletes.clone();
+        move |method: Method| async move {
+            if method == Method::DELETE {
+                deletes.fetch_add(1, Ordering::Relaxed);
+            }
+            (
+                StatusCode::OK,
+                [
+                    ("x-amz-version-id", "null"),
+                    ("etag", "\"fixture\""),
+                    ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+                ],
+                "abc",
+            )
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_disable_bulk_delete(true)
+            .with_allow_http(true)
+            .with_skip_signature(true),
+    )
+    .unwrap();
+    let id = Uuid::new_v4();
+    let verified = store.verify(id, 3, Sha256::digest(b"abc").into()).await;
+    let deleted = store.delete(id).await;
+    server.abort();
+    assert_eq!(verified, Err(StoreError::Integrity));
+    assert_eq!(deleted, Err(StoreError::Integrity));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+}

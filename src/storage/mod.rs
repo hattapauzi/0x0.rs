@@ -79,8 +79,11 @@ impl Store {
         })
     }
 
-    /// The caller must configure a private bucket with a lifecycle rule to abort
-    /// stale incomplete multipart uploads (including sessions lost in a crash).
+    /// The caller must use a private bucket that has never had versioning enabled
+    /// (a versioning-suspended bucket is not supported), and must not enable it.
+    /// Require a lifecycle rule to abort stale incomplete multipart uploads.
+    /// Object metadata can reveal versioning but cannot prove the bucket is safe:
+    /// a delete marker can hide an older version from a HEAD request.
     pub fn s3(builder: AmazonS3Builder) -> Result<Self, StoreError> {
         let backend = builder.build().map_err(|_| StoreError::Unavailable)?;
         Ok(Self {
@@ -129,7 +132,7 @@ impl Store {
         digest: [u8; 32],
     ) -> Result<(), StoreError> {
         let result = self.backend.get(&ObjectPath::from(key(id))).await?;
-        if result.meta.size != size {
+        if result.meta.version.is_some() || result.meta.size != size {
             return Err(StoreError::Integrity);
         }
         let mut stream = checked_stream(result, size);
@@ -158,7 +161,14 @@ impl Store {
             .await
             .map_err(|_| StoreError::Unavailable)?;
         }
-        match self.backend.delete(&ObjectPath::from(key(id))).await {
+        let path = ObjectPath::from(key(id));
+        match self.backend.head(&path).await {
+            Ok(meta) if meta.version.is_some() => return Err(StoreError::Integrity),
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        match self.backend.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }

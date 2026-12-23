@@ -2,7 +2,7 @@ mod support;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use support::{WAIT, catalog, session, wait_for_blocker};
 use tokio::{
     sync::{Barrier, Notify},
@@ -59,8 +59,8 @@ async fn readable(catalog: &Catalog, link: &Link) {
 
 // Test-only restore uses the same payload row lock, then checks the unexpired link
 // and its attached generation. It changes neither lifetime nor attachment.
-async fn restore(pool: &PgPool, link: &Link) -> bool {
-    let mut tx = pool.begin().await.unwrap();
+async fn restore(connection: &mut PgConnection, link: &Link) -> bool {
+    let mut tx = connection.begin().await.unwrap();
     sqlx::query(
         "SELECT p.digest FROM fhost.payloads p JOIN fhost.links l USING (digest)
                  WHERE l.id = $1 FOR UPDATE OF p",
@@ -95,7 +95,7 @@ async fn restore_race(pool: PgPool) {
         .await
         .unwrap();
     assert!(!catalog.reconcile_one().await.unwrap());
-    assert!(restore(&pool, &link).await);
+    assert!(restore(&mut session(&pool).await, &link).await);
     readable(&catalog, &link).await;
     expire(&pool, &link).await;
     sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
@@ -108,7 +108,7 @@ async fn restore_race(pool: PgPool) {
         .await
         .unwrap();
     assert!(!catalog.reconcile_one().await.unwrap());
-    assert!(!restore(&pool, &link).await);
+    assert!(!restore(&mut session(&pool).await, &link).await);
     sqlx::query(
         "UPDATE fhost.generations SET hold_until = clock_timestamp(),
         operation_until = clock_timestamp() + interval '1 hour'",
@@ -134,14 +134,46 @@ async fn restore_race(pool: PgPool) {
         .unwrap();
     let cleanup = tokio::spawn(async move { catalog.reconcile_one().await });
     wait_for_blocker(&pool, pid).await;
-    let restoring = tokio::spawn({
-        let pool = pool.clone();
-        async move { restore(&pool, &link).await }
-    });
+    let mut restore_session = session(&pool).await;
+    let restore_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut restore_session)
+        .await
+        .unwrap();
+    let racing_link = Link {
+        id: link.id.clone(),
+        extension: link.extension.clone(),
+        expires_ms: link.expires_ms,
+    };
+    let restoring = tokio::spawn(async move { restore(&mut restore_session, &racing_link).await });
+    timeout(WAIT, async {
+        while !sqlx::query_scalar::<_, bool>("SELECT cardinality(pg_blocking_pids($1)) > 0")
+            .bind(restore_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        {}
+    })
+    .await
+    .unwrap();
     lock.commit().await.unwrap();
     assert!(timeout(WAIT, cleanup).await.unwrap().unwrap().unwrap());
     assert!(!timeout(WAIT, restoring).await.unwrap().unwrap());
     assert_eq!(current(&pool).await, None);
+
+    // Isolate the attachment guard: expiry and state now permit restoration.
+    sqlx::query("UPDATE fhost.links SET state = 'active', expires_at = NULL WHERE id = $1")
+        .bind(&link.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!restore(&mut session(&pool).await, &link).await);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT restricted FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
 }
 
 #[sqlx::test]
@@ -319,7 +351,22 @@ async fn delete_endpoint(
                 }
                 StatusCode::NO_CONTENT
             }
-        }),
+        })
+        .head(
+            move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                if Uuid::parse_str(&id).ok() != Some(generation) {
+                    return (StatusCode::BAD_REQUEST, [("content-length", "0"); 3]);
+                }
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-length", "5"),
+                        ("etag", "\"fixture\""),
+                        ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+                    ],
+                )
+            },
+        ),
     );
     let (store, server) = support::s3_endpoint(router).await;
     DeleteEndpoint {
