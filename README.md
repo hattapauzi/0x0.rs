@@ -54,7 +54,7 @@ bash tests/compose.sh
 
 ### Rotating database credentials
 
-`POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later, update the `fhost` role password inside PostgreSQL (for example via `ALTER USER fhost WITH PASSWORD '...'`) and synchronize both `db_password` and `database_url`—do not delete `pgdata`.
+`POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later without deleting `pgdata`, open an interactive `psql` session (for example `docker compose exec db psql -U fhost -d fhost`) and run `\password fhost` (which prompts without echoing or writing plaintext SQL to `psql` history, server statement logs, or `argv`), update both `db_password` (raw password) and `database_url` (percent-encoded if needed), and restart or recreate `app` (`docker compose up -d --force-recreate app`) so `0x0` reloads `DATABASE_URL_FILE`.
 
 ## Running natively
 
