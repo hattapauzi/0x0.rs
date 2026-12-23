@@ -134,7 +134,6 @@ fn load_database(
     file: Option<String>,
     fallback: Option<String>,
 ) -> Result<PgConnectOptions, ConfigError> {
-    const MAX_BYTES: usize = 8192;
     const INVALID_URI: ConfigError = ConfigError("database: provide a valid PostgreSQL URI");
     let uri = match (direct, file) {
         (Some(_), Some(_)) => {
@@ -144,6 +143,7 @@ fn load_database(
         }
         (Some(uri), None) => uri,
         (None, Some(path)) => {
+            const MAX_BYTES: usize = 8192;
             let mut bytes = Vec::new();
             fs::File::open(path)
                 .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
@@ -162,8 +162,12 @@ fn load_database(
             "database: set DATABASE_URL, DATABASE_URL_FILE, or [database].url",
         ))?,
     };
-    if uri.len() > MAX_BYTES
-        || uri.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    if uri.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || uri.match_indices('%').any(|(index, _)| {
+            !uri.as_bytes()
+                .get(index + 1..index + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        })
         || !["postgres://", "postgresql://"]
             .iter()
             .any(|scheme| uri.starts_with(scheme))
