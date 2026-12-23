@@ -27,6 +27,20 @@ CI runs `cargo-deny` (`0.22.3`) against `deny.toml` to verify resolved `Cargo.lo
 
 CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --version 0.22.3 --locked`). Older `0.18.x` releases (such as `0.18.5`) fail to parse current RustSec advisories that use CVSS 4.0 (e.g., `RUSTSEC-2026-0552`, `unsupported CVSS version: 4.0`). Note that in `0.22.3`, `--config` is a top-level flag placed before `check`.
 
+## Vendored Frontend Asset: Mermaid
+
+Diagram previews bundle a pinned, self-contained MIT-licensed browser build of `mermaid` (`13.0.0`) under `assets/vendor/mermaid/` so previews make zero remote runtime requests:
+
+- `assets/vendor/mermaid/mermaid.min.js` (SHA-256 recorded in `PROVENANCE.md`; retains embedded third-party MIT/BSD-3-Clause/ISC notices)
+- `assets/vendor/mermaid/LICENSE` (verbatim upstream MIT license)
+- `assets/vendor/mermaid/PROVENANCE.md` (package version, official npm registry tarball URL, SRI SHA-512, SHA-256 checksums, verification date, and security configuration notes)
+
+Re-verify tracked checksums after any change to `assets/vendor/mermaid/`:
+
+```bash
+sha256sum assets/vendor/mermaid/mermaid.min.js assets/vendor/mermaid/LICENSE
+```
+
 ## Local Verification
 
 Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; supply `DATABASE_URL` only to test commands rather than storing `.env` or exposing it to `clippy`/`build`:

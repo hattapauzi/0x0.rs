@@ -18,5 +18,6 @@
 <main class="preview-main">
 {% block content %}<article class="preview-markdown">{{ content|safe }}</article>{% endblock %}
 </main>
+{% if has_diagram %}<script src="/assets/diagram.js" nonce="{{ nonce }}" defer></script>{% endif %}
 </body>
 </html>

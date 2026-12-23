@@ -1,13 +1,16 @@
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use zero_host::{
     catalog::{Catalog, Error as CatalogError, Resolved},
     storage::{ByteStream, StoreError},
 };
 
-use super::preview::{self, Representation};
+use super::{
+    diagram,
+    preview::{self, Representation},
+};
 
 pub const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -20,12 +23,14 @@ const YIELD_INTERVAL_EVENTS: usize = 256;
 pub enum TextKind {
     Plain,
     Markdown,
+    Diagram,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeText {
     kind: TextKind,
     html: String,
+    has_diagram: bool,
 }
 
 impl SafeText {
@@ -35,6 +40,10 @@ impl SafeText {
 
     pub fn as_html(&self) -> &str {
         &self.html
+    }
+
+    pub fn has_diagram(&self) -> bool {
+        self.has_diagram
     }
 }
 
@@ -54,6 +63,7 @@ pub async fn render(file: &Resolved, catalog: &Catalog) -> Result<SafeText, Prev
     let kind = match preview::choose(file) {
         Representation::Text => TextKind::Plain,
         Representation::Markdown => TextKind::Markdown,
+        Representation::Diagram => TextKind::Diagram,
         Representation::Attachment
         | Representation::Csv
         | Representation::Raster
@@ -83,6 +93,7 @@ pub async fn render(file: &Resolved, catalog: &Catalog) -> Result<SafeText, Prev
     match kind {
         TextKind::Plain => render_plain_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
         TextKind::Markdown => render_markdown_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
+        TextKind::Diagram => render_diagram_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
     }
 }
 
@@ -250,6 +261,22 @@ pub(crate) async fn render_plain_with_limits(
     Ok(SafeText {
         kind: TextKind::Plain,
         html: out.into_string(),
+        has_diagram: false,
+    })
+}
+
+pub(crate) async fn render_diagram_with_limits(
+    input: &str,
+    max_output: usize,
+    deadline: Instant,
+) -> Result<SafeText, PreviewError> {
+    let mut out = BoundedOutput::new(max_output, deadline);
+    out.push_escaped(input).await?;
+    let eligible = diagram::eligible(input);
+    Ok(SafeText {
+        kind: TextKind::Diagram,
+        html: out.into_string(),
+        has_diagram: eligible,
     })
 }
 
@@ -258,6 +285,37 @@ enum EmittedTag {
     Close(&'static str),
     TableHead,
     Table,
+    MermaidBlock,
+}
+
+fn is_mermaid_fence(kind: &CodeBlockKind<'_>) -> bool {
+    match kind {
+        CodeBlockKind::Fenced(info) => info
+            .split_whitespace()
+            .next()
+            .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid")),
+        CodeBlockKind::Indented => false,
+    }
+}
+
+async fn flush_mermaid_block(
+    out: &mut BoundedOutput,
+    source: &str,
+    has_diagram: &mut bool,
+) -> Result<(), PreviewError> {
+    if diagram::eligible(source) {
+        *has_diagram = true;
+        out.push_str(
+            "<div class=\"diagram-host\" data-diagram-host><pre class=\"preview-text diagram-source\" data-diagram-source><code>",
+        )?;
+        out.push_escaped(source).await?;
+        out.push_str("</code></pre></div>\n")?;
+    } else {
+        out.push_str("<pre class=\"preview-text diagram-source\"><code>")?;
+        out.push_escaped(source).await?;
+        out.push_str("</code></pre>\n")?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -283,6 +341,8 @@ pub(crate) async fn render_markdown_with_limits(
     let mut raw_drop_stack: Vec<&'static str> = Vec::new();
     let mut open_tags: Vec<EmittedTag> = Vec::new();
     let mut table_stack: Vec<TableState> = Vec::new();
+    let mut mermaid_block: Option<String> = None;
+    let mut has_diagram = false;
     let mut events_since_yield: usize = 0;
 
     for event in parser {
@@ -391,13 +451,20 @@ pub(crate) async fn render_markdown_with_limits(
                     "<blockquote>\n",
                     "</blockquote>\n",
                 )?,
-                Tag::CodeBlock(_) => push_simple_tag(
-                    &mut out,
-                    &mut open_tags,
-                    !suppressed,
-                    "<pre><code>",
-                    "</code></pre>\n",
-                )?,
+                Tag::CodeBlock(kind) => {
+                    if !suppressed && is_mermaid_fence(&kind) {
+                        mermaid_block = Some(String::new());
+                        open_tags.push(EmittedTag::MermaidBlock);
+                    } else {
+                        push_simple_tag(
+                            &mut out,
+                            &mut open_tags,
+                            !suppressed,
+                            "<pre><code>",
+                            "</code></pre>\n",
+                        )?;
+                    }
+                }
                 Tag::List(None) => {
                     push_simple_tag(&mut out, &mut open_tags, !suppressed, "<ul>\n", "</ul>\n")?
                 }
@@ -464,6 +531,10 @@ pub(crate) async fn render_markdown_with_limits(
                             out.push_str("</table>\n")?;
                         }
                     }
+                    Some(EmittedTag::MermaidBlock) => {
+                        let buf = mermaid_block.take().unwrap_or_default();
+                        flush_mermaid_block(&mut out, &buf, &mut has_diagram).await?;
+                    }
                     Some(EmittedTag::None) | None => {
                         if matches!(tag_end, TagEnd::Table) {
                             let _ = table_stack.pop();
@@ -478,7 +549,17 @@ pub(crate) async fn render_markdown_with_limits(
                 }
             }
             Event::Text(text) => {
-                if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty() {
+                if let Some(buf) = mermaid_block.as_mut() {
+                    if buf
+                        .len()
+                        .checked_add(text.len())
+                        .is_none_or(|n| n > MAX_INPUT_BYTES)
+                    {
+                        return Err(PreviewError::TooLarge);
+                    }
+                    buf.push_str(&text);
+                } else if metadata_depth == 0 && html_block_depth == 0 && raw_drop_stack.is_empty()
+                {
                     out.push_escaped(&text).await?;
                 }
             }
@@ -536,6 +617,10 @@ pub(crate) async fn render_markdown_with_limits(
                     out.push_str("</table>\n")?;
                 }
             }
+            EmittedTag::MermaidBlock => {
+                let buf = mermaid_block.take().unwrap_or_default();
+                flush_mermaid_block(&mut out, &buf, &mut has_diagram).await?;
+            }
             EmittedTag::None => {}
         }
     }
@@ -543,6 +628,7 @@ pub(crate) async fn render_markdown_with_limits(
     Ok(SafeText {
         kind: TextKind::Markdown,
         html: out.into_string(),
+        has_diagram,
     })
 }
 

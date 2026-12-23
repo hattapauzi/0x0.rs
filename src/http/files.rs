@@ -1,3 +1,5 @@
+#[path = "diagram.rs"]
+pub(crate) mod diagram;
 #[path = "preview.rs"]
 pub(crate) mod preview;
 #[cfg(test)]
@@ -78,7 +80,9 @@ pub async fn serve_file(
     if surface == Surface::Canonical
         && matches!(
             preview::choose(&resolved),
-            preview::Representation::Text | preview::Representation::Markdown
+            preview::Representation::Text
+                | preview::Representation::Markdown
+                | preview::Representation::Diagram
         )
     {
         match text::render(&resolved, &state.catalog).await {

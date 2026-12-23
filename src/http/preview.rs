@@ -15,6 +15,7 @@ pub enum Representation {
     Attachment,
     Text,
     Markdown,
+    Diagram,
     Csv,
     #[allow(dead_code)] // Reserved for Task 10 validated image previews.
     Raster,
@@ -31,6 +32,7 @@ struct PreviewTemplate<'a> {
     nonce: &'a str,
     preview_css: &'static str,
     content: &'a str,
+    has_diagram: bool,
 }
 
 #[derive(Template)]
@@ -42,6 +44,19 @@ struct TextTemplate<'a> {
     nonce: &'a str,
     preview_css: &'static str,
     content: &'a str,
+    has_diagram: bool,
+}
+
+#[derive(Template)]
+#[template(path = "diagram_preview.html")]
+struct DiagramTemplate<'a> {
+    filename: &'a str,
+    size_display: String,
+    download_url: String,
+    nonce: &'a str,
+    preview_css: &'static str,
+    content: &'a str,
+    has_diagram: bool,
 }
 
 /// Select the canonical representation solely from verified non-legacy byte facts
@@ -55,6 +70,7 @@ pub fn choose(file: &Resolved) -> Representation {
     let final_ext = final_extension(&file.link.extension);
     match final_ext.to_ascii_lowercase().as_str() {
         ".md" | ".markdown" => Representation::Markdown,
+        ".mmd" | ".mermaid" => Representation::Diagram,
         ".csv" => Representation::Csv,
         "" | ".txt" | ".text" | ".log" | ".nfo" | ".asc" | ".rst" | ".adoc" | ".org" | ".json"
         | ".toml" | ".yaml" | ".yml" | ".ini" | ".cfg" | ".conf" | ".diff" | ".patch" | ".sql"
@@ -105,6 +121,7 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
     let download_url = format!("/download/{}{}", file.link.id, file.link.extension);
     let size_display = format_size(file.size);
 
+    let has_diagram = safe.has_diagram();
     let rendered = match safe.kind() {
         TextKind::Plain => TextTemplate {
             filename: &file.canonical_name,
@@ -113,6 +130,7 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
             nonce: &nonce,
             preview_css: PREVIEW_CSS,
             content: safe.as_html(),
+            has_diagram: false,
         }
         .render(),
         TextKind::Markdown => PreviewTemplate {
@@ -122,6 +140,17 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
             nonce: &nonce,
             preview_css: PREVIEW_CSS,
             content: safe.as_html(),
+            has_diagram,
+        }
+        .render(),
+        TextKind::Diagram => DiagramTemplate {
+            filename: &file.canonical_name,
+            size_display,
+            download_url,
+            nonce: &nonce,
+            preview_css: PREVIEW_CSS,
+            content: safe.as_html(),
+            has_diagram,
         }
         .render(),
     };
@@ -144,8 +173,9 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
         }
     };
 
+    let frame_src = if has_diagram { "'self'" } else { "'none'" };
     let csp = format!(
-        "default-src 'none'; style-src 'self' 'nonce-{nonce}'; script-src 'self' 'nonce-{nonce}'; img-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-ancestors 'none'"
+        "default-src 'none'; style-src 'self' 'nonce-{nonce}'; script-src 'self' 'nonce-{nonce}'; img-src 'self'; media-src 'self'; frame-src {frame_src}; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-ancestors 'none'"
     );
     let content_len = html.len();
     let body = if is_head {

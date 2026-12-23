@@ -45,6 +45,13 @@ pub fn public(state: PublicState) -> Router {
         )
         .route("/assets/public.css", get(home::css))
         .route("/assets/upload.js", get(home::js))
+        .route("/assets/diagram.js", get(files::diagram::host_js))
+        .route("/assets/diagram-frame", get(files::diagram::frame_html))
+        .route("/assets/diagram-frame.js", get(files::diagram::frame_js))
+        .route(
+            "/assets/vendor/mermaid/mermaid.min.js",
+            get(files::diagram::mermaid_js),
+        )
         .fallback(public_dispatch)
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
