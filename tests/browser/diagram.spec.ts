@@ -165,6 +165,7 @@ test('standalone .mmd renders inside opaque-origin sandbox="allow-scripts" ifram
   });
   expect(isolation.origin).toBe('null');
   expect(isolation.parentBlocked).toBe(true);
+  expect(isolation.topNavBlocked).toBe(true);
   expect(page.url()).toBe(canonicalUrl);
 
   expect(external).toEqual([]);
@@ -215,7 +216,9 @@ test('exact 64 KiB diagram is eligible; 64 KiB + 1 byte falls back to escaped so
   const exact64k = makeSizedDiagram(65_536);
   const okUrl = await uploadFile(request, origin, 'exact.mmd', exact64k, 'text/plain');
   await page.goto(okUrl, { waitUntil: 'load' });
-  await expect(page.locator('[data-diagram-host]')).toHaveCount(1);
+  await expect(page.locator('[data-diagram-host]')).toHaveAttribute('data-diagram-state', 'rendered', {
+    timeout: 10_000,
+  });
   await expect(page.locator('[data-diagram-host] iframe')).toHaveAttribute('sandbox', 'allow-scripts');
   await expect(page.locator('svg')).toHaveCount(0);
 
@@ -241,13 +244,16 @@ test('2 s timeout destroys iframe and shows escaped source fallback', async ({ p
 
   const { external } = await installNetworkFence(page, origin);
   await page.route(`${origin}/assets/vendor/mermaid/mermaid.min.js`, async (route) => {
-    await new Promise((r) => setTimeout(r, 4_000));
+    await new Promise((r) => setTimeout(r, 6_000));
     await route.abort().catch(() => {});
   });
 
+  const startedAt = Date.now();
   await page.goto(canonicalUrl, { waitUntil: 'domcontentloaded' });
   const host = page.locator('[data-diagram-host]');
   await expect(host).toHaveAttribute('data-diagram-state', 'fallback', { timeout: 5_000 });
+  const elapsedMs = Date.now() - startedAt;
+  expect(elapsedMs).toBeLessThan(3_500);
   await expect(page.locator('iframe')).toHaveCount(0);
   await expect(page.locator('pre.diagram-source')).toBeVisible();
   await expect(page.locator('pre.diagram-source')).toContainText(
@@ -374,7 +380,7 @@ test('clickable links, javascript URLs, external images and fonts are neutralize
   expect(pageErrors).toEqual([]);
 });
 
-test('forged postMessage events are ignored and cannot inject SVG or flip state', async ({
+test('forged postMessage events are ignored while loading and cannot inject SVG or flip state', async ({
   page,
   request,
 }) => {
@@ -383,9 +389,18 @@ test('forged postMessage events are ignored and cannot inject SVG or flip state'
   const canonicalUrl = await uploadFile(request, origin, 'forged.mmd', diagram, 'text/plain');
 
   const { external } = await installNetworkFence(page, origin);
-  await page.goto(canonicalUrl, { waitUntil: 'load' });
+  let releaseMermaid: () => void = () => {};
+  const mermaidGate = new Promise<void>((resolve) => {
+    releaseMermaid = resolve;
+  });
+  await page.route(`${origin}/assets/vendor/mermaid/mermaid.min.js`, async (route) => {
+    await mermaidGate;
+    await route.continue();
+  });
+
+  await page.goto(canonicalUrl, { waitUntil: 'domcontentloaded' });
   const host = page.locator('[data-diagram-host]');
-  await expect(host).toHaveAttribute('data-diagram-state', 'rendered', { timeout: 10_000 });
+  await expect(host).toHaveAttribute('data-diagram-state', 'loading', { timeout: 5_000 });
 
   await page.evaluate(() => {
     window.postMessage(
@@ -407,13 +422,19 @@ test('forged postMessage events are ignored and cannot inject SVG or flip state'
     );
   });
 
-  // Give event loop a tick to process any listener.
+  // Give event loop a tick to process any active listener while still loading.
   await page.waitForTimeout(150);
 
-  await expect(host).toHaveAttribute('data-diagram-state', 'rendered');
+  await expect(host).toHaveAttribute('data-diagram-state', 'loading');
   await expect(host.locator('iframe')).toHaveCount(1);
   await expect(page.locator('svg')).toHaveCount(0);
   const pwned = await page.evaluate(() => (window as unknown as { __pwned?: unknown }).__pwned);
   expect(pwned).toBeUndefined();
+
+  // Release the real script and verify the legitimate frame still completes rendering.
+  releaseMermaid();
+  await expect(host).toHaveAttribute('data-diagram-state', 'rendered', { timeout: 10_000 });
+  await expect(host.locator('iframe')).toHaveCount(1);
+  await expect(page.locator('svg')).toHaveCount(0);
   expect(external).toEqual([]);
 });

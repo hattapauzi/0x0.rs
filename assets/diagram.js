@@ -126,7 +126,12 @@
     }
 
     function onMessage(event) {
-      if (finished || !iframe.contentWindow || event.source !== iframe.contentWindow) {
+      if (
+        finished ||
+        !iframe.contentWindow ||
+        event.source !== iframe.contentWindow ||
+        event.origin !== 'null'
+      ) {
         return;
       }
       var data = event.data;

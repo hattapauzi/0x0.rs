@@ -54,7 +54,7 @@ fn contains_directive(source: &str) -> bool {
             if j < bytes.len() && bytes[j] == b'{' {
                 return true;
             }
-            i = j;
+            i += 1;
         } else {
             i += 1;
         }
@@ -131,7 +131,7 @@ pub async fn frame_html(State(state): State<PublicState>) -> Response {
     };
 
     let csp = format!(
-        "default-src 'none'; script-src 'nonce-{nonce}' {origin}/assets/vendor/mermaid/mermaid.min.js {origin}/assets/diagram-frame.js; style-src 'nonce-{nonce}' 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+        "default-src 'none'; script-src 'nonce-{nonce}' {origin}/assets/vendor/mermaid/mermaid.min.js {origin}/assets/diagram-frame.js; style-src 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
     );
     let content_len = html.len();
 
@@ -193,6 +193,12 @@ mod tests {
         assert!(eligible("sequenceDiagram\n  Alice->>Bob: 100% done\n"));
         assert!(!eligible(
             "%%{init:{\"securityLevel\":\"loose\"}}%%\nflowchart LR\n  A --> B\n"
+        ));
+        assert!(!eligible(
+            "%%%{init:{\"securityLevel\":\"loose\"}}%%\nflowchart LR\n  A --> B\n"
+        ));
+        assert!(!eligible(
+            "%%%%%  {init:{\"securityLevel\":\"loose\"}}%%\nflowchart LR\n  A --> B\n"
         ));
         assert!(!eligible(
             "%%  {init:{\"themeCSS\":\"body{}\"}}%%\nflowchart LR\n  A --> B\n"
