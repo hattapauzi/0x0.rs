@@ -1,7 +1,9 @@
 mod ingest;
 mod publish;
+mod read;
 
 pub use publish::{ByteKind, CanonicalName, Link};
+pub use read::Opened;
 
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -85,7 +87,9 @@ pub enum Error {
     Unavailable,
     Stale,
     Integrity,
+    NotFound,
     Restricted,
+    Unsatisfiable { size: u64 },
     InvalidPolicy,
     Conflict,
 }
@@ -100,7 +104,9 @@ impl fmt::Display for Error {
             Self::Unavailable => "catalog or storage unavailable",
             Self::Stale => "stage lease lost",
             Self::Integrity => "object integrity verification failed",
-            Self::Restricted => "publication restricted",
+            Self::NotFound => "link not found",
+            Self::Restricted => "access restricted",
+            Self::Unsatisfiable { .. } => "unsatisfiable byte range",
             Self::InvalidPolicy => "invalid retention policy",
             Self::Conflict => "catalog transaction conflict",
         })

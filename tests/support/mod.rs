@@ -29,3 +29,28 @@ pub async fn wait_for_blocker(pool: &PgPool, pid: i32) {
             .bind(pid).fetch_one(pool).await.unwrap() {}
     }).await.unwrap();
 }
+
+// Only retrieval tests need an S3 HTTP fault endpoint.
+#[allow(dead_code)]
+pub async fn s3_endpoint(router: axum::Router) -> (Store, tokio::task::JoinHandle<()>) {
+    use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(1)))
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            }),
+    )
+    .unwrap();
+    (store, server)
+}
