@@ -35,6 +35,14 @@ pub async fn serve(
         return Err(io::Error::other("database schema is not ready"));
     }
 
+    let shutdown = match shutdown_signal() {
+        Ok(shutdown) => shutdown,
+        Err(err) => {
+            tracing::error!(error_kind = ?err.kind(), "failed to register shutdown signals");
+            return Err(err);
+        }
+    };
+
     let public_listener = match TcpListener::bind(public_bind).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -73,7 +81,7 @@ pub async fn serve(
             .await
     });
 
-    supervise(servers, stop, shutdown_signal(), pool).await
+    supervise(servers, stop, shutdown, pool).await
 }
 
 async fn healthz() -> Response {
@@ -96,33 +104,29 @@ async fn wait_for_stop(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopping| *stopping).await;
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            tracing::warn!("failed to install Ctrl-C handler");
-            std::future::pending::<()>().await;
-        }
-    };
-
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
             }
-            Err(_) => {
-                tracing::warn!("failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+        })
+    }
 
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+    {
+        Ok(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                tracing::warn!("failed to install Ctrl-C handler");
+                std::future::pending::<()>().await;
+            }
+        })
     }
 }
 
@@ -363,6 +367,12 @@ mod tests {
                 .is_ok()
         );
         assert!(TcpListener::bind(addr).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_registers_eagerly_and_waits() {
+        let shutdown = shutdown_signal().unwrap();
+        assert!(timeout(Duration::from_millis(20), shutdown).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
