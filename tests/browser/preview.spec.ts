@@ -1,6 +1,15 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { spawnServer, type SpawnedServer } from './server';
 
-const DEFAULT_ORIGIN = process.env.BASE_URL ?? 'http://127.0.0.1:8080';
+let server: SpawnedServer;
+
+test.beforeAll(async () => {
+  server = await spawnServer();
+});
+
+test.afterAll(async () => {
+  await server.stop();
+});
 
 async function uploadFile(
   request: APIRequestContext,
@@ -54,9 +63,8 @@ async function installNetworkFence(
 test('plain text preview isolates filename and body with strict CSP and no external requests', async ({
   page,
   request,
-  baseURL,
 }) => {
-  const origin = new URL(baseURL ?? DEFAULT_ORIGIN).origin;
+  const origin = server.origin;
   const evilName = '<img src=x onerror=window.__pwned=1>.txt';
   const evilBody =
     'plain line\n<script>window.__pwned=2</script>\n<img src="https://external.invalid/t.png" onerror="window.__pwned=3">';
@@ -107,9 +115,8 @@ test('plain text preview isolates filename and body with strict CSP and no exter
 test('markdown preview renders tables and strips raw HTML, remote images, embeds, and dangerous URLs', async ({
   page,
   request,
-  baseURL,
 }) => {
-  const origin = new URL(baseURL ?? DEFAULT_ORIGIN).origin;
+  const origin = server.origin;
   const md = [
     '# Report',
     '',
@@ -174,9 +181,8 @@ test('markdown preview renders tables and strips raw HTML, remote images, embeds
 
 test('pdf, html, svg, svgz, xml, and script-like uploads remain sandboxed attachments', async ({
   request,
-  baseURL,
 }) => {
-  const origin = new URL(baseURL ?? DEFAULT_ORIGIN).origin;
+  const origin = server.origin;
   const fixtures: Array<{ name: string; bytes: Buffer; mime: string }> = [
     { name: 'doc.pdf', bytes: Buffer.from('%PDF-1.7\n1 0 obj<<>>endobj\n'), mime: 'application/pdf' },
     { name: 'page.html', bytes: Buffer.from('<html><script>alert(1)</script></html>'), mime: 'text/html' },

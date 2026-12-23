@@ -212,11 +212,11 @@ impl BoundedOutput {
                 _ => {
                     if idx & 0x3fff == 0 {
                         self.check_deadline()?;
-                        if idx - last >= YIELD_INTERVAL_BYTES {
-                            self.push_str(&s[last..idx])?;
-                            last = idx;
-                            self.maybe_yield().await?;
-                        }
+                    }
+                    if idx - last >= YIELD_INTERVAL_BYTES && s.is_char_boundary(idx) {
+                        self.push_str(&s[last..idx])?;
+                        last = idx;
+                        self.maybe_yield().await?;
                     }
                     continue;
                 }

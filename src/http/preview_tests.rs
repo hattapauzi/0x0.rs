@@ -1006,6 +1006,23 @@ async fn disguised_active_documents_remain_attachments_on_both_routes(pool: PgPo
     }
 }
 
+#[tokio::test]
+async fn multibyte_utf8_over_yield_interval_does_not_panic() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for ch in ['é', '日', '😀'] {
+        let input: String = std::iter::repeat_n(ch, 70_000).collect();
+        let plain = text::render_plain_with_limits(&input, text::MAX_OUTPUT_BYTES, deadline)
+            .await
+            .expect("plain multibyte render");
+        assert_eq!(plain.as_html(), input);
+
+        let md = text::render_markdown_with_limits(&input, text::MAX_OUTPUT_BYTES, deadline)
+            .await
+            .expect("markdown multibyte render");
+        assert_eq!(md.as_html(), format!("<p>{input}</p>\n"));
+    }
+}
+
 #[sqlx::test]
 async fn slow_stream_hits_cooperative_budget_and_falls_back(pool: PgPool) {
     let payload = b"hello slow world";
