@@ -73,7 +73,7 @@ dc exec -T app sh -ec '
     test "$(id -u):$(id -g)" = "10001:10001"
     test "$(stat -c %d /var/lib/0x0/data)" != "$(stat -c %d /var/lib/0x0/scratch)"
     test "$(stat -f -c %T /var/lib/0x0/scratch)" = "tmpfs"
-    grep -qE " /var/lib/0x0/scratch .* - tmpfs " /proc/self/mountinfo
+    grep -qE " /var/lib/0x0/scratch .* - tmpfs .*size=" /proc/self/mountinfo
     printf "persist\n" > /var/lib/0x0/data/volume_marker
     printf "temp\n" > /var/lib/0x0/scratch/scratch_marker
     rm /var/lib/0x0/scratch/scratch_marker

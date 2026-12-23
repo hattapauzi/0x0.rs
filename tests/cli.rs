@@ -165,7 +165,11 @@ fn public_config_precedence() {
         String::from_utf8_lossy(&env_over_toml.stderr)
     );
 
-    // CLI overrides invalid env and TOML.
+    // CLI overrides invalid env and TOML (including storage S3 fields).
+    let ak_file = dir.path().join("ak");
+    let sk_file = dir.path().join("sk");
+    fs::write(&ak_file, "ak-fixture\n").unwrap();
+    fs::write(&sk_file, "sk-fixture\n").unwrap();
     let cli_over_env = run_0x0(
         dir.path(),
         &[
@@ -181,6 +185,14 @@ fn public_config_precedence() {
             "10",
             "--public-max-days",
             "20",
+            "--storage-backend",
+            "s3",
+            "--storage-bucket",
+            "cli-bucket",
+            "--storage-endpoint",
+            "https://s3.cli.example",
+            "--storage-region",
+            "us-west-2",
             "check",
         ],
         &[
@@ -189,6 +201,12 @@ fn public_config_precedence() {
             ("PUBLIC_UI", "not-a-bool"),
             ("PUBLIC_MAX_BYTES", "0"),
             ("PUBLIC_RETENTION", "bogus"),
+            ("STORAGE_BACKEND", "bogus"),
+            ("STORAGE_BUCKET", "env-bucket"),
+            ("STORAGE_ENDPOINT", "http://insecure.example"),
+            ("STORAGE_REGION", "eu-west-1"),
+            ("STORAGE_ACCESS_KEY_FILE", ak_file.to_str().unwrap()),
+            ("STORAGE_SECRET_KEY_FILE", sk_file.to_str().unwrap()),
         ],
     );
     assert!(
@@ -285,6 +303,50 @@ fn public_config_store_secrets_redacted() {
     );
     assert!(!combined.contains(SENTINEL_AK));
     assert!(!combined.contains(SENTINEL_SK));
+
+    let sk_conflict = run_0x0(
+        dir.path(),
+        &["check"],
+        &[
+            ("DATABASE_URL", DB),
+            ("STORAGE_BACKEND", "s3"),
+            ("STORAGE_BUCKET", "private-bucket"),
+            ("STORAGE_ENDPOINT", "https://s3.example"),
+            ("STORAGE_REGION", "us-east-1"),
+            ("STORAGE_ACCESS_KEY_FILE", ak_file.to_str().unwrap()),
+            ("STORAGE_SECRET_KEY", SENTINEL_SK),
+            ("STORAGE_SECRET_KEY_FILE", sk_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(sk_conflict.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&sk_conflict.stdout),
+        String::from_utf8_lossy(&sk_conflict.stderr)
+    );
+    assert!(!combined.contains(SENTINEL_AK));
+    assert!(!combined.contains(SENTINEL_SK));
+
+    // TOML must reject S3 secret keys without echoing sentinel values.
+    let config = dir.path().join("config.toml");
+    for (key, sentinel) in [("access_key", SENTINEL_AK), ("secret_key", SENTINEL_SK)] {
+        fs::write(
+            &config,
+            format!(
+                "[storage]\nbackend = \"s3\"\nbucket = \"private-bucket\"\nendpoint = \"https://s3.example\"\nregion = \"us-east-1\"\n{key} = \"{sentinel}\"\n"
+            ),
+        )
+        .unwrap();
+        let output = run_0x0(dir.path(), &["check"], &[("DATABASE_URL", DB)]);
+        assert_eq!(output.status.code(), Some(2), "TOML {key} must be rejected");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!combined.contains(sentinel));
+    }
+    fs::remove_file(&config).unwrap();
 
     // Secret CLI flags must not exist.
     for flag in ["--storage-access-key", "--storage-secret-key"] {

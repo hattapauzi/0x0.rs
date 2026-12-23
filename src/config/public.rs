@@ -95,8 +95,6 @@ pub(super) struct StorageFileConfig {
     bucket: Option<String>,
     endpoint: Option<String>,
     region: Option<String>,
-    access_key: Option<String>,
-    secret_key: Option<String>,
 }
 
 struct ParsedOrigin {
@@ -143,9 +141,9 @@ impl PublicSettings {
             StorageSettings::Local { root, scratch } => {
                 validate_path(root, "storage: root must be a non-empty valid path")?;
                 validate_path(scratch, "storage: scratch must be a non-empty valid path")?;
-                if same_lexical_path(root, scratch) {
+                if paths_overlap(root, scratch)? {
                     return Err(ConfigError(
-                        "storage: root and scratch must be separate directories",
+                        "storage: root and scratch must be separate non-overlapping directories",
                     ));
                 }
             }
@@ -262,49 +260,73 @@ pub(super) fn load_public(
         (None, None, None) => DEFAULT_MAX_BYTES,
     };
 
-    let retention_mode = cli
-        .public_retention
-        .clone()
-        .or_else(|| lookup("PUBLIC_RETENTION"))
-        .or(public_file.retention);
-    let fixed_days = match (
-        cli.public_fixed_days,
-        lookup("PUBLIC_FIXED_DAYS"),
-        public_file.fixed_days,
-    ) {
-        (Some(value), _, _) => Some(value),
-        (None, Some(value), _) => Some(parse_u32(
-            &value,
-            "public: fixed_days must be a positive integer",
-        )?),
-        (None, None, fallback) => fallback,
-    };
-    let min_days = match (
-        cli.public_min_days,
-        lookup("PUBLIC_MIN_DAYS"),
-        public_file.min_days,
-    ) {
-        (Some(value), _, _) => Some(value),
-        (None, Some(value), _) => Some(parse_u32(
-            &value,
-            "public: min_days must be a positive integer",
-        )?),
-        (None, None, fallback) => fallback,
-    };
-    let max_days = match (
-        cli.public_max_days,
-        lookup("PUBLIC_MAX_DAYS"),
-        public_file.max_days,
-    ) {
-        (Some(value), _, _) => Some(value),
-        (None, Some(value), _) => Some(parse_u32(
-            &value,
-            "public: max_days must be a positive integer",
-        )?),
-        (None, None, fallback) => fallback,
-    };
+    let mut mode = "dynamic".to_string();
+    let mut fixed_days: Option<DayValue> = None;
+    let mut min_days: Option<DayValue> = None;
+    let mut max_days: Option<DayValue> = None;
 
-    let retention = match retention_mode.as_deref().unwrap_or("dynamic") {
+    // Fold TOML -> env -> CLI so switching retention mode clears lower-tier mode-specific fields
+    // while keeping conflicts within the same tier or active mode as errors.
+    if let Some(m) = public_file.retention {
+        mode = m;
+    }
+    if let Some(v) = public_file.fixed_days {
+        fixed_days = Some(DayValue::Parsed(v));
+    }
+    if let Some(v) = public_file.min_days {
+        min_days = Some(DayValue::Parsed(v));
+    }
+    if let Some(v) = public_file.max_days {
+        max_days = Some(DayValue::Parsed(v));
+    }
+
+    if let Some(m) = lookup("PUBLIC_RETENTION") {
+        if m != mode {
+            fixed_days = None;
+            min_days = None;
+            max_days = None;
+        }
+        mode = m;
+    }
+    if let Some(v) = lookup("PUBLIC_FIXED_DAYS") {
+        fixed_days = Some(DayValue::Raw(v));
+    }
+    if let Some(v) = lookup("PUBLIC_MIN_DAYS") {
+        min_days = Some(DayValue::Raw(v));
+    }
+    if let Some(v) = lookup("PUBLIC_MAX_DAYS") {
+        max_days = Some(DayValue::Raw(v));
+    }
+
+    if let Some(m) = &cli.public_retention {
+        if *m != mode {
+            fixed_days = None;
+            min_days = None;
+            max_days = None;
+        }
+        mode = m.clone();
+    }
+    if let Some(v) = cli.public_fixed_days {
+        fixed_days = Some(DayValue::Parsed(v));
+    }
+    if let Some(v) = cli.public_min_days {
+        min_days = Some(DayValue::Parsed(v));
+    }
+    if let Some(v) = cli.public_max_days {
+        max_days = Some(DayValue::Parsed(v));
+    }
+
+    let fixed_days = fixed_days
+        .map(|v| v.resolve("public: fixed_days must be a positive integer"))
+        .transpose()?;
+    let min_days = min_days
+        .map(|v| v.resolve("public: min_days must be a positive integer"))
+        .transpose()?;
+    let max_days = max_days
+        .map(|v| v.resolve("public: max_days must be a positive integer"))
+        .transpose()?;
+
+    let retention = match mode.as_str() {
         "dynamic" => {
             if fixed_days.is_some() {
                 return Err(ConfigError(
@@ -355,49 +377,106 @@ pub(super) fn load_public(
     Ok(settings)
 }
 
+enum DayValue {
+    Parsed(u32),
+    Raw(String),
+}
+
+impl DayValue {
+    fn resolve(self, guidance: &'static str) -> Result<u32, ConfigError> {
+        match self {
+            Self::Parsed(value) => Ok(value),
+            Self::Raw(raw) => parse_u32(&raw, guidance),
+        }
+    }
+}
+
 fn load_storage(
     cli: &Cli,
     file: StorageFileConfig,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<StorageSettings, ConfigError> {
-    let backend = cli
-        .storage_backend
-        .clone()
-        .or_else(|| lookup("STORAGE_BACKEND"))
-        .or(file.backend);
-    let root = cli
-        .storage_root
-        .clone()
-        .or_else(|| lookup("STORAGE_ROOT"))
-        .or(file.root);
     let scratch = cli
         .storage_scratch
         .clone()
         .or_else(|| lookup("STORAGE_SCRATCH"))
         .or(file.scratch)
         .unwrap_or_else(|| DEFAULT_SCRATCH.to_string());
-    let bucket = cli
-        .storage_bucket
-        .clone()
-        .or_else(|| lookup("STORAGE_BUCKET"))
-        .or(file.bucket);
-    let endpoint = cli
-        .storage_endpoint
-        .clone()
-        .or_else(|| lookup("STORAGE_ENDPOINT"))
-        .or(file.endpoint);
-    let region = cli
-        .storage_region
-        .clone()
-        .or_else(|| lookup("STORAGE_REGION"))
-        .or(file.region);
 
-    let ak_env = lookup("STORAGE_ACCESS_KEY");
-    let ak_file = lookup("STORAGE_ACCESS_KEY_FILE");
-    let sk_env = lookup("STORAGE_SECRET_KEY");
-    let sk_file = lookup("STORAGE_SECRET_KEY_FILE");
+    // Fold TOML -> env -> CLI so switching storage backend clears lower-tier fields belonging
+    // to the other backend while still rejecting conflicts within the same tier or active mode.
+    let mut backend = file.backend.unwrap_or_else(|| "local".to_string());
+    let mut root = file.root;
+    let mut bucket = file.bucket;
+    let mut endpoint = file.endpoint;
+    let mut region = file.region;
+    if let Some(env_backend) = lookup("STORAGE_BACKEND") {
+        if env_backend != backend {
+            match env_backend.as_str() {
+                "local" => {
+                    bucket = None;
+                    endpoint = None;
+                    region = None;
+                }
+                "s3" => {
+                    root = None;
+                }
+                _ => {}
+            }
+        }
+        backend = env_backend;
+    }
+    if let Some(v) = lookup("STORAGE_ROOT") {
+        root = Some(v);
+    }
+    if let Some(v) = lookup("STORAGE_BUCKET") {
+        bucket = Some(v);
+    }
+    if let Some(v) = lookup("STORAGE_ENDPOINT") {
+        endpoint = Some(v);
+    }
+    if let Some(v) = lookup("STORAGE_REGION") {
+        region = Some(v);
+    }
+    let mut ak_env = lookup("STORAGE_ACCESS_KEY");
+    let mut ak_file = lookup("STORAGE_ACCESS_KEY_FILE");
+    let mut sk_env = lookup("STORAGE_SECRET_KEY");
+    let mut sk_file = lookup("STORAGE_SECRET_KEY_FILE");
 
-    match backend.as_deref().unwrap_or("local") {
+    if let Some(cli_backend) = &cli.storage_backend {
+        if *cli_backend != backend {
+            match cli_backend.as_str() {
+                "local" => {
+                    bucket = None;
+                    endpoint = None;
+                    region = None;
+                    ak_env = None;
+                    ak_file = None;
+                    sk_env = None;
+                    sk_file = None;
+                }
+                "s3" => {
+                    root = None;
+                }
+                _ => {}
+            }
+        }
+        backend = cli_backend.clone();
+    }
+    if let Some(v) = &cli.storage_root {
+        root = Some(v.clone());
+    }
+    if let Some(v) = &cli.storage_bucket {
+        bucket = Some(v.clone());
+    }
+    if let Some(v) = &cli.storage_endpoint {
+        endpoint = Some(v.clone());
+    }
+    if let Some(v) = &cli.storage_region {
+        region = Some(v.clone());
+    }
+
+    match backend.as_str() {
         "local" => {
             if bucket.is_some()
                 || endpoint.is_some()
@@ -406,8 +485,6 @@ fn load_storage(
                 || ak_file.is_some()
                 || sk_env.is_some()
                 || sk_file.is_some()
-                || file.access_key.is_some()
-                || file.secret_key.is_some()
             {
                 return Err(ConfigError(
                     "storage: S3 settings are only valid when backend is s3",
@@ -436,25 +513,23 @@ fn load_storage(
             let access_key = load_secret(
                 ak_env,
                 ak_file,
-                file.access_key,
                 SecretMessages {
                     conflict: "storage: set only one of STORAGE_ACCESS_KEY and STORAGE_ACCESS_KEY_FILE",
                     too_big: "storage: STORAGE_ACCESS_KEY_FILE exceeds 8192 bytes",
                     unreadable: "storage: provide a readable STORAGE_ACCESS_KEY_FILE",
                     invalid: "storage: access_key must be non-empty valid UTF-8",
-                    missing: "storage: set STORAGE_ACCESS_KEY, STORAGE_ACCESS_KEY_FILE, or [storage].access_key",
+                    missing: "storage: set STORAGE_ACCESS_KEY or STORAGE_ACCESS_KEY_FILE",
                 },
             )?;
             let secret_key = load_secret(
                 sk_env,
                 sk_file,
-                file.secret_key,
                 SecretMessages {
                     conflict: "storage: set only one of STORAGE_SECRET_KEY and STORAGE_SECRET_KEY_FILE",
                     too_big: "storage: STORAGE_SECRET_KEY_FILE exceeds 8192 bytes",
                     unreadable: "storage: provide a readable STORAGE_SECRET_KEY_FILE",
                     invalid: "storage: secret_key must be non-empty valid UTF-8",
-                    missing: "storage: set STORAGE_SECRET_KEY, STORAGE_SECRET_KEY_FILE, or [storage].secret_key",
+                    missing: "storage: set STORAGE_SECRET_KEY or STORAGE_SECRET_KEY_FILE",
                 },
             )?;
             Ok(StorageSettings::S3 {
@@ -481,7 +556,6 @@ struct SecretMessages {
 fn load_secret(
     direct: Option<String>,
     file: Option<String>,
-    fallback: Option<String>,
     messages: SecretMessages,
 ) -> Result<String, ConfigError> {
     let value = match (direct, file) {
@@ -493,7 +567,7 @@ fn load_secret(
             messages.unreadable,
             messages.invalid,
         )?,
-        (None, None) => fallback.ok_or(ConfigError(messages.missing))?,
+        (None, None) => return Err(ConfigError(messages.missing)),
     };
     validate_non_blank_token(&value, messages.invalid)?;
     Ok(value)
@@ -690,11 +764,40 @@ fn validate_path(path: &Path, guidance: &'static str) -> Result<(), ConfigError>
     Ok(())
 }
 
-fn same_lexical_path(a: &Path, b: &Path) -> bool {
+fn paths_overlap(a: &Path, b: &Path) -> Result<bool, ConfigError> {
+    let cwd = if a.is_relative() || b.is_relative() {
+        Some(std::env::current_dir().map_err(|_| {
+            ConfigError("storage: unable to resolve relative path against current directory")
+        })?)
+    } else {
+        None
+    };
+    let norm_a = normalize_lexical(a, cwd.as_deref());
+    let norm_b = normalize_lexical(b, cwd.as_deref());
+    Ok(norm_a.starts_with(&norm_b) || norm_b.starts_with(&norm_a))
+}
+
+fn normalize_lexical(path: &Path, cwd: Option<&Path>) -> PathBuf {
     use std::path::Component;
-    a.components()
-        .filter(|c| *c != Component::CurDir)
-        .eq(b.components().filter(|c| *c != Component::CurDir))
+    let mut out = PathBuf::new();
+    let prefix = if path.is_relative() { cwd } else { None };
+    for comp in prefix
+        .into_iter()
+        .flat_map(Path::components)
+        .chain(path.components())
+    {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(Component::RootDir);
+    }
+    out
 }
 
 fn validate_non_blank_token(value: &str, guidance: &'static str) -> Result<(), ConfigError> {

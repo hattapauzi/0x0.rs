@@ -433,6 +433,20 @@ mod tests {
             zero_host::retention::Retention::Fixed { days: 7 }
         );
 
+        // Env switching retention mode to dynamic ignores TOML fixed_days.
+        let env_dynamic_default = load(&path, &["check"], |key| match key {
+            "PUBLIC_RETENTION" => Some("dynamic".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(
+            env_dynamic_default.public.retention,
+            zero_host::retention::Retention::Dynamic {
+                min_days: 30,
+                max_days: 365,
+            }
+        );
+
         let from_env = load(&path, &["check"], |key| match key {
             "PUBLIC_ORIGIN" => Some("https://env.example:8443/".into()),
             "PUBLIC_UI" => Some("true".into()),
@@ -441,11 +455,97 @@ mod tests {
             "PUBLIC_MIN_DAYS" => Some("5".into()),
             "PUBLIC_MAX_DAYS" => Some("15".into()),
             _ => fixture_database(key),
-        });
-        assert!(
-            from_env.is_err(),
-            "TOML fixed_days conflicts with env dynamic"
+        })
+        .unwrap();
+        assert_eq!(
+            from_env.public.retention,
+            zero_host::retention::Retention::Dynamic {
+                min_days: 5,
+                max_days: 15,
+            }
         );
+
+        // Same-tier conflict is still rejected even when overriding a lower-tier mode.
+        let same_tier_conflict = load(&path, &["check"], |key| match key {
+            "PUBLIC_RETENTION" => Some("dynamic".into()),
+            "PUBLIC_FIXED_DAYS" => Some("14".into()),
+            _ => fixture_database(key),
+        });
+        assert!(same_tier_conflict.is_err());
+
+        // Switching backend from TOML local to env s3 ignores TOML root; CLI can switch back.
+        let ak_file = dir.path().join("ak");
+        let sk_file = dir.path().join("sk");
+        fs::write(&ak_file, "ak-fixture\n").unwrap();
+        fs::write(&sk_file, "sk-fixture\n").unwrap();
+        let env_s3 = load(&path, &["check"], |key| match key {
+            "STORAGE_BACKEND" => Some("s3".into()),
+            "STORAGE_BUCKET" => Some("env-bucket".into()),
+            "STORAGE_ENDPOINT" => Some("https://s3.env.example".into()),
+            "STORAGE_REGION" => Some("eu-west-1".into()),
+            "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+            "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert!(matches!(env_s3.public.storage, StorageSettings::S3 { .. }));
+
+        let cli_local = load(
+            &path,
+            &["--storage-backend", "local", "check"],
+            |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("env-bucket".into()),
+                "STORAGE_ENDPOINT" => Some("https://s3.env.example".into()),
+                "STORAGE_REGION" => Some("eu-west-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cli_local.public.storage,
+            StorageSettings::Local { .. }
+        ));
+
+        let cli_s3 = load(
+            &path,
+            &[
+                "--storage-backend",
+                "s3",
+                "--storage-bucket",
+                "cli-bucket",
+                "--storage-endpoint",
+                "https://s3.cli.example",
+                "--storage-region",
+                "us-west-2",
+                "check",
+            ],
+            |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("env-bucket".into()),
+                "STORAGE_ENDPOINT" => Some("http://insecure.example".into()),
+                "STORAGE_REGION" => Some("eu-west-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        match &cli_s3.public.storage {
+            StorageSettings::S3 {
+                bucket,
+                endpoint,
+                region,
+                ..
+            } => {
+                assert_eq!(bucket, "cli-bucket");
+                assert_eq!(endpoint, "https://s3.cli.example");
+                assert_eq!(region, "us-west-2");
+            }
+            StorageSettings::Local { .. } => panic!("expected s3"),
+        }
 
         let from_env_clean = load(&path, &["check"], |key| match key {
             "PUBLIC_ORIGIN" => Some("https://env.example:8443/".into()),
@@ -581,6 +681,18 @@ mod tests {
             &[("PUBLIC_MAX_BYTES", "0")][..],
             &[("PUBLIC_MAX_BYTES", "9223372036854775808")][..],
             &[("STORAGE_ROOT", "./data"), ("STORAGE_SCRATCH", "data")][..],
+            &[
+                ("STORAGE_ROOT", "./data"),
+                ("STORAGE_SCRATCH", "data/sub/.."),
+            ][..],
+            &[
+                ("STORAGE_ROOT", "./data"),
+                ("STORAGE_SCRATCH", "./data/scratch"),
+            ][..],
+            &[
+                ("STORAGE_ROOT", "./data/sub"),
+                ("STORAGE_SCRATCH", "./data"),
+            ][..],
         ] {
             let res = load(&path, &["check"], |key| {
                 vars.iter()
@@ -589,6 +701,34 @@ mod tests {
                     .or_else(|| fixture_database(key))
             });
             assert!(res.is_err(), "expected error for {vars:?}");
+        }
+
+        // Relative path matching equivalent absolute path must be rejected.
+        let abs_data = std::env::current_dir().unwrap().join("data");
+        let abs_overlap = load(&path, &["check"], |key| match key {
+            "STORAGE_ROOT" => Some("./data".into()),
+            "STORAGE_SCRATCH" => Some(abs_data.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        });
+        assert!(abs_overlap.is_err());
+
+        // Sibling prefix directories remain allowed.
+        let sibling_ok = load(&path, &["check"], |key| match key {
+            "STORAGE_ROOT" => Some("./data".into()),
+            "STORAGE_SCRATCH" => Some("./data2".into()),
+            _ => fixture_database(key),
+        });
+        assert!(sibling_ok.is_ok());
+
+        // TOML must reject S3 secrets without echoing sentinel values.
+        for key in ["access_key", "secret_key"] {
+            fs::write(
+                &path,
+                format!("[storage]\nbackend = \"s3\"\n{key} = \"toml-secret-sentinel\"\n"),
+            )
+            .unwrap();
+            let err = load(&path, &["check"], fixture_database).unwrap_err();
+            assert!(!err.to_string().contains("toml-secret-sentinel"));
         }
     }
 
