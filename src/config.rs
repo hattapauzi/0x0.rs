@@ -50,6 +50,8 @@ pub struct Cli {
     storage_endpoint: Option<String>,
     #[arg(long, global = true)]
     storage_region: Option<String>,
+    #[arg(long, global = true)]
+    media_sandbox_socket: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -62,6 +64,11 @@ pub enum Command {
     Migrate,
     /// Serve public traffic and private health endpoints.
     Serve,
+    /// Run the isolated read-only, networkless, secretless media sidecar.
+    MediaSandbox {
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 pub struct Settings {
@@ -69,6 +76,7 @@ pub struct Settings {
     pub admin_bind: SocketAddr,
     pub database: PgConnectOptions,
     pub public: PublicSettings,
+    pub media_sandbox_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for Settings {
@@ -100,6 +108,13 @@ struct FileConfig {
     database: DatabaseConfig,
     public: public::PublicFileConfig,
     storage: public::StorageFileConfig,
+    media: MediaFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaFileConfig {
+    sandbox_socket: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -121,7 +136,7 @@ impl Settings {
         let file = match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], and [storage] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], and [media] fields",
                 )
             })?,
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
@@ -168,11 +183,26 @@ impl Settings {
             file.database.url,
         )?;
         let public = public::load_public(cli, file.public, file.storage, &lookup)?;
+        let media_sandbox_socket = cli
+            .media_sandbox_socket
+            .clone()
+            .or_else(|| lookup("MEDIA_SANDBOX_SOCKET"))
+            .or(file.media.sandbox_socket)
+            .map(|raw| {
+                if raw.is_empty() || raw.chars().any(char::is_control) {
+                    return Err(ConfigError(
+                        "media: sandbox_socket must be a non-empty valid path",
+                    ));
+                }
+                Ok(PathBuf::from(raw))
+            })
+            .transpose()?;
         Ok(Self {
             public_bind,
             admin_bind,
             database,
             public,
+            media_sandbox_socket,
         })
     }
 }

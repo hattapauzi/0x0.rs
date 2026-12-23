@@ -350,10 +350,7 @@ async fn preview_choose_enforces_verified_text_and_safe_extensions(pool: PgPool)
 #[sqlx::test]
 async fn text_boundary_input_output_and_invalid_utf8(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState {
-        catalog: catalog.clone(),
-        settings,
-    });
+    let app = public(PublicState::for_test(catalog.clone(), settings));
 
     // 1. Exact 2 MiB plain ASCII input renders HTML preview.
     let exact_in = vec![b'a'; text::MAX_INPUT_BYTES];
@@ -758,10 +755,7 @@ async fn markdown_raw_html_does_not_desync_tag_state() {
 #[sqlx::test]
 async fn preview_csp_nonce_no_304_head_and_filename_escaping(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState {
-        catalog: catalog.clone(),
-        settings,
-    });
+    let app = public(PublicState::for_test(catalog.clone(), settings));
 
     let evil_name = "<script>alert(\"name\")</script>.txt";
     let link = publish_with_facts(
@@ -911,10 +905,7 @@ async fn preview_csp_nonce_no_304_head_and_filename_escaping(pool: PgPool) {
 #[sqlx::test]
 async fn disguised_active_documents_remain_attachments_on_both_routes(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState {
-        catalog: catalog.clone(),
-        settings,
-    });
+    let app = public(PublicState::for_test(catalog.clone(), settings));
 
     let cases: &[(&[u8], &str, &str, FileFacts)] = &[
         (

@@ -9,9 +9,23 @@ use config::{Cli, Command, Settings};
 use http::PublicState;
 use sqlx::postgres::PgConnectOptions;
 
+use zero_host::media::{self, sandbox::SandboxConfig};
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Run the secretless media sidecar BEFORE loading database/storage settings.
+    if let Command::MediaSandbox { socket } = cli.command {
+        let config = SandboxConfig::default();
+        return match media::sandbox::run_sidecar(&socket, &config).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let settings = match Settings::load(&cli, |key| {
         env::var_os(key).map(|value| value.into_string().unwrap_or_default())
     }) {
@@ -46,6 +60,7 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::MediaSandbox { .. } => unreachable!(),
     }
 }
 
@@ -68,9 +83,15 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         .public
         .catalog(pool.clone())
         .map_err(|_| "storage: failed to initialize catalog")?;
+    let media_config = Arc::new(SandboxConfig::with_socket(
+        settings.media_sandbox_socket,
+        settings.public.max_bytes,
+    ));
     let state = PublicState {
         catalog,
         settings: Arc::new(settings.public),
+        media_config,
+        poster_cache: media::PosterCache::default(),
     };
     http::serve(settings.public_bind, settings.admin_bind, pool, state)
         .await

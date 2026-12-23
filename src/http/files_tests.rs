@@ -354,10 +354,7 @@ async fn stream_failure_after_headers_terminates_without_error_body(pool: PgPool
             scratch: dir.path().join("scratch"),
         },
     };
-    let state = PublicState {
-        catalog,
-        settings: Arc::new(settings),
-    };
+    let state = PublicState::for_test(catalog, Arc::new(settings));
     let app = public(state);
 
     // First call succeeds cleanly.
@@ -442,10 +439,7 @@ async fn canonical_ignores_range_and_health_paths_stay_404_all_methods(pool: PgP
             scratch: dir.path().join("scratch"),
         },
     };
-    let app = public(PublicState {
-        catalog,
-        settings: Arc::new(settings),
-    });
+    let app = public(PublicState::for_test(catalog, Arc::new(settings)));
 
     // Canonical surface emits Accept-Ranges: none and serves full 200.
     let resp = app

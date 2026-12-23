@@ -6,6 +6,7 @@ mod headers;
 mod home;
 #[cfg(test)]
 mod home_tests;
+mod media;
 mod multipart;
 mod upload;
 #[cfg(test)]
@@ -23,7 +24,11 @@ use axum::{
 };
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
-use zero_host::{catalog::Catalog, csv::CsvCache};
+use zero_host::{
+    catalog::Catalog,
+    csv::CsvCache,
+    media::{PosterCache, sandbox::SandboxConfig},
+};
 
 use crate::{config::PublicSettings, db};
 
@@ -33,6 +38,20 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct PublicState {
     pub catalog: Catalog,
     pub settings: Arc<PublicSettings>,
+    pub media_config: Arc<SandboxConfig>,
+    pub poster_cache: PosterCache,
+}
+
+#[cfg(test)]
+impl PublicState {
+    pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
+        Self {
+            catalog,
+            media_config: Arc::new(SandboxConfig::with_socket(None, settings.max_bytes)),
+            settings,
+            poster_cache: PosterCache::default(),
+        }
+    }
 }
 
 pub fn public(state: PublicState) -> Router {
@@ -387,13 +406,7 @@ mod tests {
             },
         };
         let catalog = settings.catalog(pool.clone()).unwrap();
-        (
-            PublicState {
-                catalog,
-                settings: Arc::new(settings),
-            },
-            dir,
-        )
+        (PublicState::for_test(catalog, Arc::new(settings)), dir)
     }
 
     #[sqlx::test]

@@ -145,3 +145,23 @@ body {
 .diagram-frame[hidden] {
   display: none;
 }
+
+.preview-details {
+  font-size: 0.875rem;
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
+.preview-media {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.preview-image,
+.preview-video {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, Canvas 95%, CanvasText 5%);
+}

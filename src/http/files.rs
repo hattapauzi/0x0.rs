@@ -41,6 +41,11 @@ pub async fn serve_file(
     surface: Surface,
     head: Parts,
 ) -> Response {
+    // Poster routes allow a single `/poster.jpg` suffix and handle validation internally.
+    if surface == Surface::Poster {
+        return super::media::serve_poster(state, path, head).await;
+    }
+
     let method = head.method;
     let headers = head.headers;
     let accept = headers.get(header::ACCEPT);
@@ -72,53 +77,61 @@ pub async fn serve_file(
         Err(err) => return map_catalog_error(err, accept, surface, is_head),
     };
 
+    // Raw media route requires triple check (matching extension + byte verdict + validated MediaFacts).
+    if surface == Surface::Raw {
+        return super::media::serve_raw(state, &resolved, is_head, &headers).await;
+    }
+
     // Step 3 (representation eligibility):
-    // Only canonical and /download/ are served here; /raw/, /thumb/, /csv/ return 404.
+    // Only canonical and /download/ are served here; /csv/ returns 404.
     if !matches!(surface, Surface::Canonical | Surface::Download) {
         return error_response(PublicError::NotFound, accept, surface, is_head);
     }
 
-    // Step 4: On canonical routes, render bounded text / sanitized Markdown previews
-    // when verified non-legacy ByteClass::Text matches a safe extension allowlist.
-    // Excessive input/output, cooperative timeout, or invalid UTF-8 fall back cleanly
-    // to attachment download; authorization and storage failures propagate immediately.
-    if surface == Surface::Canonical && preview::choose(&resolved) == preview::Representation::Csv {
-        return csv::page(&resolved, is_head);
-    }
-
-    if surface == Surface::Canonical
-        && matches!(
-            preview::choose(&resolved),
+    // Step 4: On canonical routes, render validated image/video previews,
+    // seekable CSV grids, or bounded text / sanitized Markdown / isolated diagram previews.
+    if surface == Surface::Canonical {
+        match preview::choose(&resolved) {
+            preview::Representation::Raster | preview::Representation::Video => {
+                return preview::media_page(&resolved, &state.settings.origin, is_head);
+            }
+            preview::Representation::Csv => {
+                return csv::page(&resolved, is_head);
+            }
             preview::Representation::Text
-                | preview::Representation::Markdown
-                | preview::Representation::Diagram
-        )
-    {
-        match text::render(&resolved, &state.catalog).await {
-            Ok(safe) => return preview::page(&resolved, &safe, is_head),
-            Err(text::PreviewError::Restricted) => {
-                return error_response(PublicError::Restricted, accept, surface, is_head);
+            | preview::Representation::Markdown
+            | preview::Representation::Diagram => {
+                match text::render(&resolved, &state.catalog).await {
+                    Ok(safe) => return preview::page(&resolved, &safe, is_head),
+                    Err(text::PreviewError::Restricted) => {
+                        return error_response(PublicError::Restricted, accept, surface, is_head);
+                    }
+                    Err(text::PreviewError::NotFound) => {
+                        return error_response(PublicError::NotFound, accept, surface, is_head);
+                    }
+                    Err(text::PreviewError::Unavailable) => {
+                        return error_response(
+                            PublicError::Unavailable(
+                                "service temporarily unavailable",
+                                RETRY_AFTER_SECS,
+                            ),
+                            accept,
+                            surface,
+                            is_head,
+                        );
+                    }
+                    Err(text::PreviewError::Integrity) => {
+                        return error_response(PublicError::Integrity, accept, surface, is_head);
+                    }
+                    Err(
+                        text::PreviewError::TooLarge
+                        | text::PreviewError::Timeout
+                        | text::PreviewError::InvalidUtf8
+                        | text::PreviewError::Unsupported,
+                    ) => {}
+                }
             }
-            Err(text::PreviewError::NotFound) => {
-                return error_response(PublicError::NotFound, accept, surface, is_head);
-            }
-            Err(text::PreviewError::Unavailable) => {
-                return error_response(
-                    PublicError::Unavailable("service temporarily unavailable", RETRY_AFTER_SECS),
-                    accept,
-                    surface,
-                    is_head,
-                );
-            }
-            Err(text::PreviewError::Integrity) => {
-                return error_response(PublicError::Integrity, accept, surface, is_head);
-            }
-            Err(
-                text::PreviewError::TooLarge
-                | text::PreviewError::Timeout
-                | text::PreviewError::InvalidUtf8
-                | text::PreviewError::Unsupported,
-            ) => {}
+            preview::Representation::Attachment => {}
         }
     }
 

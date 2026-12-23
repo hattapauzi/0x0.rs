@@ -4,7 +4,10 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use zero_host::catalog::{ByteClass, Resolved};
+use zero_host::{
+    catalog::{ByteClass, MediaFacts, Resolved},
+    media,
+};
 
 use super::text::{SafeText, TextKind};
 
@@ -17,10 +20,28 @@ pub enum Representation {
     Markdown,
     Diagram,
     Csv,
-    #[allow(dead_code)] // Reserved for Task 10 validated image previews.
     Raster,
-    #[allow(dead_code)] // Reserved for Task 10 validated video previews.
     Video,
+}
+
+#[derive(Template)]
+#[template(path = "media.html")]
+struct MediaTemplate<'a> {
+    filename: &'a str,
+    size_display: String,
+    download_url: String,
+    raw_url: String,
+    poster_url: String,
+    og_type: &'static str,
+    og_media_url: String,
+    og_poster_url: String,
+    mime: &'static str,
+    is_video: bool,
+    width: u32,
+    height: u32,
+    duration_display: Option<String>,
+    nonce: &'a str,
+    preview_css: &'static str,
 }
 
 #[derive(Template)]
@@ -63,6 +84,14 @@ struct DiagramTemplate<'a> {
 /// and a strict case-folded extension allowlist. Active markup, document, script,
 /// style, feed, binary, and legacy records always remain opaque attachments.
 pub fn choose(file: &Resolved) -> Representation {
+    if let Some(mime) = media::validated_raw_mime(file) {
+        return if mime.starts_with("video/") {
+            Representation::Video
+        } else {
+            Representation::Raster
+        };
+    }
+
     if file.facts.is_legacy() || !matches!(file.facts.class, ByteClass::Text) {
         return Representation::Attachment;
     }
@@ -195,4 +224,115 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .body(body)
         .expect("valid preview response")
+}
+
+fn format_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let tenths = (ms % 1000) / 100;
+    if total_secs >= 3600 {
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        format!("{h}:{m:02}:{s:02}")
+    } else if total_secs >= 60 {
+        let m = total_secs / 60;
+        let s = total_secs % 60;
+        format!("{m}:{s:02}")
+    } else {
+        format!("{total_secs}.{tenths} s")
+    }
+}
+
+/// Build an HTML canonical preview response for validated raster images and videos
+/// with a strict per-response nonce CSP and safe local OpenGraph metadata.
+pub fn media_page(file: &Resolved, origin: &str, is_head: bool) -> Response {
+    let Some(mime) = media::validated_raw_mime(file) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .expect("valid 404 response");
+    };
+    let (is_video, width, height, duration_display) = match file.facts.media {
+        Some(MediaFacts::Image { width, height }) => (false, width, height, None),
+        Some(MediaFacts::Video {
+            width,
+            height,
+            duration_ms,
+        }) => (true, width, height, duration_ms.map(format_duration)),
+        _ => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .expect("valid 404 response");
+        }
+    };
+
+    let nonce = generate_nonce();
+    let suffix = format!("{}{}", file.link.id, file.link.extension);
+    let download_url = format!("/download/{suffix}");
+    let raw_url = format!("/raw/{suffix}");
+    let poster_url = format!("/thumb/{suffix}/poster.jpg");
+    let og_media_url = format!("{origin}{raw_url}");
+    let og_poster_url = format!("{origin}{poster_url}");
+
+    let rendered = MediaTemplate {
+        filename: &file.canonical_name,
+        size_display: format_size(file.size),
+        download_url,
+        raw_url,
+        poster_url,
+        og_type: if is_video { "video.other" } else { "image" },
+        og_media_url,
+        og_poster_url,
+        mime,
+        is_video,
+        width,
+        height,
+        duration_display,
+        nonce: &nonce,
+        preview_css: PREVIEW_CSS,
+    }
+    .render();
+
+    let html = match rendered {
+        Ok(html) => html,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                )
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header("referrer-policy", "no-referrer")
+                .header("x-robots-tag", "noindex")
+                .body(Body::empty())
+                .expect("valid error response");
+        }
+    };
+
+    let csp = format!(
+        "default-src 'none'; style-src 'self' 'nonce-{nonce}'; img-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-ancestors 'none'"
+    );
+    let content_len = html.len();
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(html)
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_SECURITY_POLICY, csp)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header("x-robots-tag", "noindex")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .body(body)
+        .expect("valid media preview response")
 }

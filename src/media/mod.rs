@@ -1,0 +1,441 @@
+pub mod sandbox;
+
+use std::{
+    collections::VecDeque,
+    env, fmt,
+    io::BufReader,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use image::{ImageFormat, ImageReader, Limits as ImageLimits};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
+
+use crate::{
+    catalog::{ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved},
+    storage::Scratch,
+};
+use sandbox::{SandboxConfig, VideoFormat};
+
+/// Maximum pixels per raster frame (40 MP).
+pub const MAX_RASTER_PIXELS: u64 = 40_000_000;
+/// Maximum raster decoder allocation (512 MiB).
+pub const MAX_RASTER_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum width or height for validated video dimensions.
+pub const MAX_MEDIA_DIMENSION: u32 = 16_384;
+/// Maximum raster header axis allowed before checking pixel count.
+const MAX_RASTER_AXIS: u32 = 65_535;
+/// Maximum byte length for extracted JPEG poster frames (2 MiB).
+pub const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum byte length for ffprobe JSON output (64 KiB).
+pub const MAX_PROBE_BYTES: usize = 64 * 1024;
+/// Wall-clock deadline for raster validation.
+pub const RASTER_DEADLINE: Duration = Duration::from_secs(5);
+/// Default concurrent poster jobs.
+pub const POSTER_CONCURRENCY: usize = 2;
+/// Maximum entries kept in the bounded poster cache.
+pub const POSTER_CACHE_MAX_ENTRIES: usize = 64;
+/// Maximum total bytes kept in the bounded poster cache.
+pub const POSTER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaError {
+    Unsupported,
+    Invalid,
+    TooLarge,
+    Timeout,
+    Busy,
+    SandboxUnavailable,
+    Restricted,
+    NotFound,
+    Integrity,
+    Unavailable,
+}
+
+impl fmt::Display for MediaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "unsupported media format",
+            Self::Invalid => "invalid media content",
+            Self::TooLarge => "media exceeds resource limits",
+            Self::Timeout => "media job timed out",
+            Self::Busy => "media worker busy",
+            Self::SandboxUnavailable => "media sandbox unavailable",
+            Self::Restricted => "media restricted",
+            Self::NotFound => "media not found",
+            Self::Integrity => "media integrity error",
+            Self::Unavailable => "media unavailable",
+        })
+    }
+}
+
+impl std::error::Error for MediaError {}
+
+impl From<CatalogError> for MediaError {
+    fn from(err: CatalogError) -> Self {
+        match err {
+            CatalogError::Restricted => Self::Restricted,
+            CatalogError::NotFound => Self::NotFound,
+            CatalogError::Integrity => Self::Integrity,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Returns `true` when `token` is a byte-class format token eligible for media validation.
+pub fn is_media_format_token(token: &str) -> bool {
+    matches!(token, "jpeg" | "png" | "gif" | "webp" | "mp4" | "webm")
+}
+
+/// Returns the exact safe serving MIME type for a media format token.
+pub fn raw_mime_for_format(token: &str) -> Option<&'static str> {
+    match token {
+        "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        _ => None,
+    }
+}
+
+fn final_extension(extension: &str) -> &str {
+    if extension.is_empty() {
+        return "";
+    }
+    match extension.rfind('.') {
+        Some(idx) => &extension[idx..],
+        None => "",
+    }
+}
+
+/// Case-insensitive extension check used solely for inline media eligibility.
+/// Link lookup itself remains strictly case-sensitive.
+pub fn extension_matches_format(extension: &str, token: &str) -> bool {
+    matches!(
+        (
+            final_extension(extension).to_ascii_lowercase().as_str(),
+            token,
+        ),
+        (".jpg" | ".jpeg", "jpeg")
+            | (".png" | ".apng", "png")
+            | (".gif", "gif")
+            | (".webp", "webp")
+            | (".mp4", "mp4")
+            | (".webm", "webm")
+    )
+}
+
+/// Triple-check required for `/raw/` and canonical media presentation:
+/// 1. Verified non-legacy `ByteClass::Format(token)`
+/// 2. Matching extension (case-insensitive eligibility only)
+/// 3. Persisted decoder-validated `MediaFacts` matching `token`
+pub fn validated_raw_mime(file: &Resolved) -> Option<&'static str> {
+    if file.facts.is_legacy() {
+        return None;
+    }
+    let ByteClass::Format(token) = &file.facts.class else {
+        return None;
+    };
+    if !extension_matches_format(&file.link.extension, token) {
+        return None;
+    }
+    let media = file.facts.media?;
+    match (token.as_str(), media) {
+        ("jpeg" | "png" | "gif" | "webp", MediaFacts::Image { width, height })
+            if width > 0 && height > 0 =>
+        {
+            raw_mime_for_format(token)
+        }
+        ("mp4" | "webm", MediaFacts::Video { width, height, .. }) if width > 0 && height > 0 => {
+            raw_mime_for_format(token)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` only when `file` passes the triple check as a validated video.
+pub fn is_validated_video(file: &Resolved) -> bool {
+    matches!(validated_raw_mime(file), Some("video/mp4" | "video/webm"))
+}
+
+/// Validate a staged media file using default sandbox configuration.
+pub async fn validate(input: &mut Scratch, facts: &FileFacts) -> Result<MediaFacts, MediaError> {
+    validate_with(input, facts, &SandboxConfig::default()).await
+}
+
+/// Validate a staged media file using explicit [`SandboxConfig`].
+/// Raster images are decoded directly with strict dimension/memory/time limits.
+/// Videos (`mp4`, `webm`) are probed exclusively inside the isolated sandbox.
+pub async fn validate_with(
+    input: &mut Scratch,
+    facts: &FileFacts,
+    config: &SandboxConfig,
+) -> Result<MediaFacts, MediaError> {
+    let ByteClass::Format(token) = &facts.class else {
+        return Err(MediaError::Unsupported);
+    };
+    match token.as_str() {
+        "jpeg" => validate_raster(input, ImageFormat::Jpeg).await,
+        "png" => validate_raster(input, ImageFormat::Png).await,
+        "gif" => validate_raster(input, ImageFormat::Gif).await,
+        "webp" => validate_raster(input, ImageFormat::WebP).await,
+        "mp4" | "webm" => {
+            let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
+            let probe = sandbox::probe_video(input, format, config).await?;
+            Ok(MediaFacts::Video {
+                width: probe.width,
+                height: probe.height,
+                duration_ms: probe.duration_ms,
+            })
+        }
+        _ => Err(MediaError::Unsupported),
+    }
+}
+
+async fn validate_raster(
+    input: &mut Scratch,
+    format: ImageFormat,
+) -> Result<MediaFacts, MediaError> {
+    let src = input.file_mut();
+    src.seek(SeekFrom::Start(0))
+        .await
+        .map_err(|_| MediaError::Unavailable)?;
+    let size = src
+        .metadata()
+        .await
+        .map_err(|_| MediaError::Unavailable)?
+        .len();
+    if size == 0 {
+        return Err(MediaError::Invalid);
+    }
+    let std_file = src.try_clone().await.map_err(|_| MediaError::Unavailable)?;
+    let mut std_file = std_file.into_std().await;
+    // Also read raw magic guard? image::ImageReader::with_format validates header+body strictly.
+    let _ = src.read(&mut []).await;
+
+    let decode_task = tokio::task::spawn_blocking(move || -> Result<MediaFacts, MediaError> {
+        use std::io::Seek;
+
+        let mut limits = ImageLimits::default();
+        limits.max_image_width = Some(MAX_RASTER_AXIS);
+        limits.max_image_height = Some(MAX_RASTER_AXIS);
+        limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
+
+        // Step 1: Check dimensions BEFORE allocating any pixel buffer.
+        std_file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|_| MediaError::Unavailable)?;
+        let mut dim_reader = ImageReader::with_format(BufReader::new(&mut std_file), format);
+        dim_reader.limits(limits.clone());
+        let (width, height) = dim_reader.into_dimensions().map_err(map_image_error)?;
+        if width == 0 || height == 0 {
+            return Err(MediaError::Invalid);
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(MediaError::TooLarge)?;
+        if pixels > MAX_RASTER_PIXELS {
+            return Err(MediaError::TooLarge);
+        }
+
+        // Step 2: Full decode to reject truncated or corrupt image bodies.
+        std_file
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|_| MediaError::Unavailable)?;
+        let mut full_reader = ImageReader::with_format(BufReader::new(&mut std_file), format);
+        full_reader.limits(limits);
+        let img = full_reader.decode().map_err(map_image_error)?;
+        if img.width() == 0 || img.height() == 0 || img.width() != width || img.height() != height {
+            return Err(MediaError::Invalid);
+        }
+        Ok(MediaFacts::Image { width, height })
+    });
+
+    match timeout(RASTER_DEADLINE, decode_task).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(MediaError::Unavailable),
+        Err(_) => Err(MediaError::Timeout),
+    }
+}
+
+fn map_image_error(err: image::ImageError) -> MediaError {
+    match err {
+        image::ImageError::Limits(_) => MediaError::TooLarge,
+        _ => MediaError::Invalid,
+    }
+}
+
+type CacheKey = (String, Option<u32>);
+
+struct CacheInner {
+    entries: VecDeque<(CacheKey, Bytes)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl CacheInner {
+    fn get(&self, key: &CacheKey) -> Option<Bytes> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn remove(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key)
+            && let Some((_, removed)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, value: Bytes) {
+        if value.len() > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        self.remove(&key);
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(value.len()) > self.max_bytes
+        {
+            if let Some((_, oldest)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(value.len());
+        self.entries.push_back((key, value));
+    }
+}
+
+/// Bounded in-memory poster cache with concurrency limiting.
+/// Authorization is ALWAYS re-verified via `Catalog::verify_resolved` on every hit.
+#[derive(Clone)]
+pub struct PosterCache {
+    inner: Arc<Mutex<CacheInner>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for PosterCache {
+    fn default() -> Self {
+        Self::new(
+            POSTER_CONCURRENCY,
+            POSTER_CACHE_MAX_ENTRIES,
+            POSTER_CACHE_MAX_BYTES,
+        )
+    }
+}
+
+impl PosterCache {
+    pub fn new(concurrency: usize, max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CacheInner {
+                entries: VecDeque::new(),
+                total_bytes: 0,
+                max_entries,
+                max_bytes,
+            })),
+            slots: Arc::new(Semaphore::new(concurrency.max(1))),
+        }
+    }
+
+    /// Expose a permit acquisition helper for concurrency/busy-slot tests.
+    pub fn acquire_test_permit(&self) -> Result<OwnedSemaphorePermit, MediaError> {
+        Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| MediaError::Busy)
+    }
+}
+
+fn default_poster_cache() -> &'static PosterCache {
+    static CACHE: OnceLock<PosterCache> = OnceLock::new();
+    CACHE.get_or_init(PosterCache::default)
+}
+
+/// Extract or return a cached JPEG poster for a validated video using defaults.
+pub async fn poster(file: &Resolved, catalog: &Catalog) -> Result<Bytes, MediaError> {
+    poster_with(
+        file,
+        catalog,
+        &SandboxConfig::default(),
+        default_poster_cache(),
+        &env::temp_dir(),
+    )
+    .await
+}
+
+/// Extract or return a cached JPEG poster for a validated video using explicit
+/// sandbox config, bounded cache, and scratch directory.
+pub async fn poster_with(
+    file: &Resolved,
+    catalog: &Catalog,
+    config: &SandboxConfig,
+    cache: &PosterCache,
+    scratch_root: &Path,
+) -> Result<Bytes, MediaError> {
+    if !is_validated_video(file) {
+        return Err(MediaError::Unsupported);
+    }
+    let ByteClass::Format(token) = &file.facts.class else {
+        return Err(MediaError::Unsupported);
+    };
+    let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
+    let key: CacheKey = (file.cache_version.clone(), file.facts.revision);
+
+    // Check cache FIRST, then re-verify authorization + backing object existence on EVERY hit.
+    let cached = cache
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key);
+    if let Some(bytes) = cached {
+        match catalog.verify_resolved(file).await {
+            Ok(()) => return Ok(bytes),
+            Err(err) => {
+                cache
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                return Err(err.into());
+            }
+        }
+    }
+
+    // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
+    let _permit = Arc::clone(&cache.slots)
+        .try_acquire_owned()
+        .map_err(|_| MediaError::Busy)?;
+
+    let opened = catalog.open_resolved(file, None).await?;
+    let mut scratch = Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
+        .await
+        .map_err(|err| match err {
+            crate::storage::StoreError::TooLarge => MediaError::TooLarge,
+            crate::storage::StoreError::Integrity | crate::storage::StoreError::Absent => {
+                MediaError::Integrity
+            }
+            _ => MediaError::Unavailable,
+        })?;
+
+    let jpeg = sandbox::extract_poster(&mut scratch, format, config).await?;
+
+    // Re-authorize before caching/returning so revocation during extraction never leaks bytes.
+    catalog.verify_resolved(file).await?;
+
+    cache
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, jpeg.clone());
+    Ok(jpeg)
+}

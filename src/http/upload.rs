@@ -4,8 +4,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use zero_host::{
-    catalog::{Error as CatalogError, InspectError},
+    catalog::{ByteClass, Error as CatalogError, InspectError},
+    media,
     names::{NameError, canonicalize},
+    storage::Scratch,
 };
 
 use super::{
@@ -53,7 +55,7 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
     let boundary = multipart::parse_boundary(request.headers())?;
     let (staged, raw_filename) = multipart::receive(request.into_body(), &boundary, &state).await?;
 
-    let facts = state
+    let mut facts = state
         .catalog
         .inspect(&staged)
         .await
@@ -61,6 +63,34 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
             InspectError::Prohibited => UploadError::UnsupportedMedia,
             InspectError::Unavailable | InspectError::Integrity => UploadError::Unavailable,
         })?;
+
+    // Validate media-signature uploads once before publication; never probe on page view.
+    // Failed validation leaves `facts.media = None` so the upload remains a safe attachment
+    // and `/raw/` denies it.
+    if let ByteClass::Format(token) = &facts.class
+        && media::is_media_format_token(token)
+        && let Ok(stream) = state.catalog.staged_stream(&staged).await
+        && let Ok(mut scratch) = Scratch::materialize(
+            state.settings.scratch_dir(),
+            stream,
+            state.settings.max_bytes,
+        )
+        .await
+    {
+        match media::validate_with(&mut scratch, &facts, &state.media_config).await {
+            Ok(media_facts) => {
+                facts.media = Some(media_facts);
+                state
+                    .catalog
+                    .save_staged_facts(&staged, &facts)
+                    .await
+                    .map_err(|_| UploadError::Unavailable)?;
+            }
+            Err(err) => {
+                tracing::warn!(format = %token, reason = %err, "media validation failed; storing as attachment only");
+            }
+        }
+    }
 
     let name = canonicalize(raw_filename.as_deref(), &facts).map_err(|err| match err {
         NameError::Invalid => UploadError::BadRequest,

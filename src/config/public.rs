@@ -118,6 +118,12 @@ impl ParsedOrigin {
 }
 
 impl PublicSettings {
+    pub fn scratch_dir(&self) -> &Path {
+        match &self.storage {
+            StorageSettings::Local { scratch, .. } | StorageSettings::S3 { scratch, .. } => scratch,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         let origin = parse_origin(
             &self.origin,

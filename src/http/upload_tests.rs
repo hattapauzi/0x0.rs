@@ -56,13 +56,7 @@ fn test_state(
         },
     };
     let catalog = settings.catalog(pool.clone()).unwrap();
-    (
-        PublicState {
-            catalog,
-            settings: Arc::new(settings),
-        },
-        dir,
-    )
+    (PublicState::for_test(catalog, Arc::new(settings)), dir)
 }
 
 fn ct_header(value: &str) -> HeaderMap {
