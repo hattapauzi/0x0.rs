@@ -14,6 +14,7 @@ fn main() -> ExitCode {
             Ok(Settings {
                 public_bind: _public_bind,
                 admin_bind: _admin_bind,
+                database: _database,
             }) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
