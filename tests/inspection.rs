@@ -331,7 +331,25 @@ async fn type_matrix(pool: PgPool) {
         Some(InspectError::Prohibited)
     );
 
-    // Ordinary ZIP (empty and non-empty)
+    // Redundant path segments in JAR entry names must still be rejected.
+    for evasive_entry in [
+        b"META-INF//MANIFEST.MF".as_slice(),
+        b"META-INF/./MANIFEST.MF",
+        b"x/../META-INF/MANIFEST.MF",
+        b"META-INF\\.\\MANIFEST.MF",
+        b"../META-INF/MANIFEST.MF",
+        b"x/../pkg/Main.CLASS",
+    ] {
+        let jar = make_zip(&[(evasive_entry, b"", b"inert")]);
+        let s = stage_bytes(&catalog, &jar).await;
+        assert_eq!(
+            catalog.inspect(&s).await.err(),
+            Some(InspectError::Prohibited),
+            "expected Prohibited for JAR entry {evasive_entry:?}"
+        );
+    }
+
+    // Ordinary ZIP (empty and non-empty, including small multi-chunk delivery)
     let empty_zip = make_zip(&[]);
     let s = stage_bytes(&catalog, &empty_zip).await;
     let f = catalog.inspect(&s).await.unwrap();
@@ -340,7 +358,8 @@ async fn type_matrix(pool: PgPool) {
     assert_eq!(f.media, None);
 
     let plain_zip = make_zip(&[(b"notes/hello.txt", b"", b"hello world")]);
-    let s = stage_bytes(&catalog, &plain_zip).await;
+    let zip_chunks: Vec<Vec<u8>> = plain_zip.chunks(16).map(|c| c.to_vec()).collect();
+    let s = stage_chunks(&catalog, zip_chunks).await;
     let f = catalog.inspect(&s).await.unwrap();
     assert_eq!(f.kind, ByteKind::Binary);
     assert_eq!(f.class, ByteClass::Format("zip".into()));
@@ -375,12 +394,33 @@ async fn type_matrix(pool: PgPool) {
         ),
         (b"  <script>console.log(1)</script>", ByteKind::Text, "html"),
         (
+            b"<!-- x --><script>alert(1)</script>",
+            ByteKind::Text,
+            "html",
+        ),
+        (b"<!DOCTYPE\n  html><html></html>", ByteKind::Text, "html"),
+        (
             b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
             ByteKind::Text,
             "svg",
         ),
+        (
+            b"<!-- note -->\n<!DOCTYPE\r\n  svg><svg></svg>",
+            ByteKind::Text,
+            "svg",
+        ),
         (b"<?xml version=\"1.0\"?><svg></svg>", ByteKind::Text, "svg"),
+        (
+            b"<?xml version=\"1.0\"?><!DOCTYPE\n  svg><svg/>",
+            ByteKind::Text,
+            "svg",
+        ),
         (b"<?xml version=\"1.0\"?><root/>", ByteKind::Text, "xml"),
+        (
+            b"<?xml-stylesheet type=\"text/xsl\" href=\"style.xsl\"?><root/>",
+            ByteKind::Text,
+            "xml",
+        ),
         (b"%PDF-1.7\n%inert\n", ByteKind::Binary, "pdf"),
         // Image signatures with invalid bodies -> format token recorded, NO media dimensions
         (
@@ -600,15 +640,26 @@ async fn prohibited_does_not_persist_facts_and_non_pe_large_mz_passes(pool: PgPo
         .unwrap();
     assert_eq!(fact_count, 0);
 
-    // Large file starting with "MZ" whose e_lfanew points past 64 KiB to non-PE bytes is allowed.
+    // Large file starting with "MZ" whose e_lfanew points past 64 KiB to non-PE bytes is allowed
+    // without requiring full-file scratch, including when chunk boundaries straddle e_lfanew.
     let mut non_pe = vec![b'A'; 70_008];
     non_pe[0] = b'M';
     non_pe[1] = b'Z';
     non_pe[0x3C..0x40].copy_from_slice(&70_000u32.to_le_bytes());
-    let s = stage_bytes(&catalog, &non_pe).await;
+    let non_pe_chunks = vec![non_pe[..70_002].to_vec(), non_pe[70_002..].to_vec()];
+    let s = stage_chunks(&catalog, non_pe_chunks).await;
     let f = catalog.inspect(&s).await.unwrap();
     assert_eq!(f.class, ByteClass::Binary);
     assert_eq!(f.kind, ByteKind::Binary);
+
+    // Large PE split right across the e_lfanew PE\0\0 signature is still caught.
+    let pe_split = make_pe(70_000);
+    let pe_chunks = vec![pe_split[..70_002].to_vec(), pe_split[70_002..].to_vec()];
+    let s = stage_chunks(&catalog, pe_chunks).await;
+    assert_eq!(
+        catalog.inspect(&s).await.err(),
+        Some(InspectError::Prohibited)
+    );
 
     // ZIP64 claiming more than 65,536 entries fails closed without allocation.
     let mut zip64_entries = Vec::new();

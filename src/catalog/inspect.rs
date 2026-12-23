@@ -228,16 +228,34 @@ fn is_webm(head: &[u8]) -> bool {
     window.windows(4).any(|w| w.eq_ignore_ascii_case(b"webm"))
 }
 
-fn trim_bom_and_ascii_ws(mut bytes: &[u8]) -> &[u8] {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        bytes = rest;
-    }
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
-        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+        if is_ascii_ws(first) {
             bytes = rest;
         } else {
             break;
         }
+    }
+    bytes
+}
+
+fn trim_bom_ws_and_comments(mut bytes: &[u8]) -> &[u8] {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        bytes = rest;
+    }
+    loop {
+        bytes = trim_ascii_ws(bytes);
+        let Some(after_open) = bytes.strip_prefix(b"<!--") else {
+            break;
+        };
+        let Some(close_pos) = after_open.windows(3).position(|w| w == b"-->") else {
+            break;
+        };
+        bytes = &after_open[close_pos + 3..];
     }
     bytes
 }
@@ -248,7 +266,23 @@ fn starts_with_tag(lower: &[u8], tag: &[u8]) -> bool {
     };
     match rest.first() {
         None => true,
-        Some(&b) => matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'),
+        Some(&b) => is_ascii_ws(b) || matches!(b, b'>' | b'/'),
+    }
+}
+
+fn doctype_kind(lower: &[u8]) -> Option<&'static str> {
+    let rest = lower.strip_prefix(b"<!doctype")?;
+    let first = *rest.first()?;
+    if !is_ascii_ws(first) {
+        return None;
+    }
+    let after_ws = trim_ascii_ws(rest);
+    if starts_with_tag(after_ws, b"svg") {
+        Some("svg")
+    } else if starts_with_tag(after_ws, b"html") {
+        Some("html")
+    } else {
+        None
     }
 }
 
@@ -262,8 +296,23 @@ fn contains_tag(lower: &[u8], tag: &[u8]) -> bool {
     })
 }
 
+fn contains_doctype_svg(lower: &[u8]) -> bool {
+    let needle = b"<!doctype";
+    lower
+        .windows(needle.len())
+        .enumerate()
+        .any(|(idx, win)| win == needle && doctype_kind(&lower[idx..]) == Some("svg"))
+}
+
+fn is_xml_pi(lower: &[u8]) -> bool {
+    let Some(rest) = lower.strip_prefix(b"<?xml") else {
+        return false;
+    };
+    matches!(rest.first(), Some(&b) if is_ascii_ws(b) || matches!(b, b'?' | b'-'))
+}
+
 fn sniff_markup(head: &[u8]) -> Option<&'static str> {
-    let trimmed = trim_bom_and_ascii_ws(head);
+    let trimmed = trim_bom_ws_and_comments(head);
     if !trimmed.starts_with(b"<") {
         return None;
     }
@@ -273,16 +322,16 @@ fn sniff_markup(head: &[u8]) -> Option<&'static str> {
         .map(u8::to_ascii_lowercase)
         .collect();
 
-    if starts_with_tag(&lower, b"<svg") || lower.starts_with(b"<!doctype svg") {
+    if starts_with_tag(&lower, b"<svg") || doctype_kind(&lower) == Some("svg") {
         return Some("svg");
     }
-    if lower.starts_with(b"<?xml") {
-        if contains_tag(&lower, b"<svg") || lower.windows(13).any(|w| w == b"<!doctype svg") {
+    if is_xml_pi(&lower) {
+        if contains_tag(&lower, b"<svg") || contains_doctype_svg(&lower) {
             return Some("svg");
         }
         return Some("xml");
     }
-    if starts_with_tag(&lower, b"<!doctype html")
+    if doctype_kind(&lower) == Some("html")
         || starts_with_tag(&lower, b"<html")
         || starts_with_tag(&lower, b"<head")
         || starts_with_tag(&lower, b"<body")
@@ -363,25 +412,31 @@ fn read_u64_le(buf: &[u8], offset: usize) -> u64 {
 }
 
 fn is_jar_entry_name(raw_name: &[u8]) -> bool {
-    if raw_name.len() >= 6 && raw_name[raw_name.len() - 6..].eq_ignore_ascii_case(b".class") {
+    // Normalize separators and collapse redundant `.`, `..`, and empty segments.
+    let normalized: Vec<u8> = raw_name
+        .iter()
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .collect();
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in normalized.split(|&b| b == b'/') {
+        if segment.is_empty() || segment == b"." {
+            continue;
+        }
+        if segment == b".." {
+            segments.pop();
+            continue;
+        }
+        segments.push(segment);
+    }
+    if let Some(last) = segments.last()
+        && last.len() >= 6
+        && last[last.len() - 6..].eq_ignore_ascii_case(b".class")
+    {
         return true;
     }
-    // Normalize separators and leading `./` or `/` to catch trivial path evasion.
-    let mut normalized = Vec::with_capacity(raw_name.len());
-    for &b in raw_name {
-        normalized.push(if b == b'\\' { b'/' } else { b });
-    }
-    let mut slice = normalized.as_slice();
-    loop {
-        if let Some(rest) = slice.strip_prefix(b"./") {
-            slice = rest;
-        } else if let Some(rest) = slice.strip_prefix(b"/") {
-            slice = rest;
-        } else {
-            break;
-        }
-    }
-    slice.eq_ignore_ascii_case(b"META-INF/MANIFEST.MF")
+    segments.len() == 2
+        && segments[0].eq_ignore_ascii_case(b"META-INF")
+        && segments[1].eq_ignore_ascii_case(b"MANIFEST.MF")
 }
 
 fn has_jar_extra_field(extra: &[u8]) -> Result<bool, InspectError> {
@@ -602,44 +657,23 @@ async fn inspect_zip_reader<R: AsyncRead + AsyncSeek + Unpin>(
     Ok(())
 }
 
-async fn check_pe_scratch(scratch: &mut Scratch, offset: u64) -> Result<bool, InspectError> {
-    let file = scratch.file_mut();
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|_| InspectError::Unavailable)?;
-    let mut sig = [0u8; 4];
-    file.read_exact(&mut sig)
-        .await
-        .map_err(|_| InspectError::Unavailable)?;
-    Ok(&sig == b"PE\0\0")
-}
-
-async fn scan_utf8_scratch(
-    scratch: &mut Scratch,
-    expected_size: u64,
-) -> Result<bool, InspectError> {
-    let file = scratch.file_mut();
-    file.seek(SeekFrom::Start(0))
-        .await
-        .map_err(|_| InspectError::Unavailable)?;
-    let mut tracker = Utf8TextTracker::new();
-    let mut buf = vec![0u8; HEAD_LIMIT];
-    let mut total: u64 = 0;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|_| InspectError::Unavailable)?;
-        if n == 0 {
-            break;
-        }
-        total = total.checked_add(n as u64).ok_or(InspectError::Integrity)?;
-        tracker.feed(&buf[..n]);
+fn capture_pe_bytes(
+    range_start: u64,
+    bytes: &[u8],
+    pe_offset: u64,
+    pe_sig: &mut [u8; 4],
+    pe_mask: &mut u8,
+) {
+    let range_end = range_start.saturating_add(bytes.len() as u64);
+    let pe_end = pe_offset.saturating_add(4);
+    let overlap_start = range_start.max(pe_offset);
+    let overlap_end = range_end.min(pe_end);
+    for pos in overlap_start..overlap_end {
+        let dst = (pos - pe_offset) as usize;
+        let src = (pos - range_start) as usize;
+        pe_sig[dst] = bytes[src];
+        *pe_mask |= 1 << dst;
     }
-    if total != expected_size {
-        return Err(InspectError::Integrity);
-    }
-    Ok(tracker.finish())
 }
 
 impl Catalog {
@@ -658,9 +692,12 @@ impl Catalog {
         let mut total_read: u64 = 0;
         let mut checked_prefix = false;
         let mut need_zip_scratch = false;
-        let mut need_pe_scratch: Option<u64> = None;
+        let mut pe_offset: Option<u64> = None;
+        let mut pe_sig = [0u8; 4];
+        let mut pe_mask: u8 = 0;
 
         while let Some(chunk) = stream.try_next().await? {
+            let chunk_start = total_read;
             total_read = total_read
                 .checked_add(chunk.len() as u64)
                 .ok_or(InspectError::Integrity)?;
@@ -673,22 +710,28 @@ impl Catalog {
                 if is_java_class(&head) {
                     return Err(InspectError::Prohibited);
                 }
-                if is_zip_signature(&head) {
-                    if staged.size > head.len() as u64 {
-                        need_zip_scratch = true;
-                        break;
-                    }
-                } else if let Some(offset) = pe_header_offset(&head, staged.size) {
-                    let end = offset.checked_add(4).ok_or(InspectError::Unavailable)?;
-                    if end <= head.len() as u64 {
-                        if &head[offset as usize..end as usize] == b"PE\0\0" {
-                            return Err(InspectError::Prohibited);
-                        }
-                    } else {
-                        need_pe_scratch = Some(offset);
-                        break;
-                    }
+                if !is_zip_signature(&head)
+                    && let Some(offset) = pe_header_offset(&head, staged.size)
+                {
+                    pe_offset = Some(offset);
+                    capture_pe_bytes(0, &head, offset, &mut pe_sig, &mut pe_mask);
                 }
+            }
+            if let Some(offset) = pe_offset {
+                capture_pe_bytes(chunk_start, &chunk, offset, &mut pe_sig, &mut pe_mask);
+                if pe_mask == 0b1111 {
+                    if &pe_sig == b"PE\0\0" {
+                        return Err(InspectError::Prohibited);
+                    }
+                    pe_offset = None;
+                }
+            }
+            if (head.len() == HEAD_LIMIT || total_read == staged.size)
+                && is_zip_signature(&head)
+                && staged.size > head.len() as u64
+            {
+                need_zip_scratch = true;
+                break;
             }
             tracker.feed(&chunk);
         }
@@ -699,21 +742,19 @@ impl Catalog {
             let mut scratch =
                 Scratch::materialize(&std::env::temp_dir(), scratch_stream, self.limits.bytes)
                     .await?;
-            inspect_zip_reader(scratch.file_mut(), staged.size).await?;
-            (ByteKind::Binary, ByteClass::Format("zip".into()))
-        } else if let Some(offset) = need_pe_scratch {
-            drop(stream);
-            let scratch_stream = self.staged_stream(staged).await?;
-            let mut scratch =
-                Scratch::materialize(&std::env::temp_dir(), scratch_stream, self.limits.bytes)
-                    .await?;
-            if check_pe_scratch(&mut scratch, offset).await? {
-                return Err(InspectError::Prohibited);
+            let actual_len = scratch
+                .file_mut()
+                .metadata()
+                .await
+                .map_err(|_| InspectError::Unavailable)?
+                .len();
+            if actual_len != staged.size {
+                return Err(InspectError::Integrity);
             }
-            let is_text = scan_utf8_scratch(&mut scratch, staged.size).await?;
-            classify_head(&head, is_text)
+            inspect_zip_reader(scratch.file_mut(), actual_len).await?;
+            (ByteKind::Binary, ByteClass::Format("zip".into()))
         } else {
-            if total_read != staged.size {
+            if total_read != staged.size || pe_offset.is_some() {
                 return Err(InspectError::Integrity);
             }
             if is_zip_signature(&head) {
