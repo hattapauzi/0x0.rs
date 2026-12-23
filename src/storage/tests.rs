@@ -362,3 +362,63 @@ async fn s3_version_metadata_blocks_verification_and_key_delete() {
     assert_eq!(deleted, Err(StoreError::Integrity));
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn s3_delete_distinguishes_missing_from_denied_head() {
+    use axum::{
+        Router,
+        extract::Path,
+        http::{Method, StatusCode},
+        routing::any,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let missing = Uuid::new_v4();
+    let denied = Uuid::new_v4();
+    let heads = Arc::new(AtomicUsize::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route(
+        "/test-bucket/private/{id}",
+        any({
+            let heads = heads.clone();
+            let deletes = deletes.clone();
+            move |method: Method, Path(id): Path<String>| async move {
+                match method {
+                    Method::HEAD => {
+                        heads.fetch_add(1, Ordering::Relaxed);
+                        match Uuid::parse_str(&id).ok() {
+                            Some(id) if id == missing => StatusCode::NOT_FOUND,
+                            Some(id) if id == denied => StatusCode::FORBIDDEN,
+                            _ => StatusCode::BAD_REQUEST,
+                        }
+                    }
+                    Method::DELETE => {
+                        deletes.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::NO_CONTENT
+                    }
+                    _ => StatusCode::METHOD_NOT_ALLOWED,
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_disable_bulk_delete(true)
+            .with_allow_http(true)
+            .with_skip_signature(true),
+    )
+    .unwrap();
+    let absent = store.delete(missing).await;
+    let forbidden = store.delete(denied).await;
+    server.abort();
+    assert_eq!(absent, Ok(()));
+    assert_eq!(forbidden, Err(StoreError::Unavailable));
+    assert_eq!(heads.load(Ordering::Relaxed), 2);
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+}

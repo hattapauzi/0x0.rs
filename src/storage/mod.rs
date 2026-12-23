@@ -82,6 +82,9 @@ impl Store {
     /// The caller must use a private bucket that has never had versioning enabled
     /// (a versioning-suspended bucket is not supported), and must not enable it.
     /// Require a lifecycle rule to abort stale incomplete multipart uploads.
+    /// On AWS, grant the storage principal `s3:ListBucket` on this bucket so
+    /// `HeadObject` can distinguish a missing key (404) from denied access (403).
+    /// Recovery does not list the bucket; it fails closed on denied access.
     /// Object metadata can reveal versioning but cannot prove the bucket is safe:
     /// a delete marker can hide an older version from a HEAD request.
     pub fn s3(builder: AmazonS3Builder) -> Result<Self, StoreError> {
