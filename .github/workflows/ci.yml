@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   rust:
-    name: Rust format, lint, offline build and tests
+    name: Rust format, lint, offline build, tests and contract
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -38,6 +38,13 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Install media sandbox and client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
+          command -v bwrap ffmpeg ffprobe psql curl python3 openssl
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -57,8 +64,26 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/storage-s3.sh
 
+      - name: Run media sandbox verification (host bwrap and Compose sidecar)
+        run: bash tests/media-sandbox.sh
+
+      - name: Run full public contract (local and private S3, 16 MiB vs 512 MiB RSS)
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: bash tests/public-contract.sh
+
+      - name: Run Playwright browser suite
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: |
+          set -euo pipefail
+          command -v node npm >/dev/null
+          npm ci --prefix tests/browser
+          npx --prefix tests/browser playwright install --with-deps chromium
+          npm test --prefix tests/browser
+
   licenses:
-    name: Dependency policy and license check
+    name: Dependency policy, vendor provenance and license check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -69,6 +94,17 @@ jobs:
         with:
           toolchain: 1.95.0
 
+      - name: Verify vendored Mermaid asset license and checksums
+        run: |
+          set -euo pipefail
+          test -f assets/vendor/mermaid/LICENSE
+          test -f assets/vendor/mermaid/PROVENANCE.md
+          test -f assets/vendor/mermaid/mermaid.min.js
+          sha_js=$(awk -F'`' '/^- `mermaid\.min\.js`:/{print $4}' assets/vendor/mermaid/PROVENANCE.md)
+          sha_lic=$(awk -F'`' '/^- `LICENSE`:/{print $4}' assets/vendor/mermaid/PROVENANCE.md)
+          test -n "$sha_js" && test -n "$sha_lic"
+          printf '%s  assets/vendor/mermaid/mermaid.min.js\n%s  assets/vendor/mermaid/LICENSE\n' "$sha_js" "$sha_lic" | sha256sum -c -
+
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.22.3 --locked
 
@@ -78,7 +114,7 @@ jobs:
       - name: Run cargo-deny policy checks
         run: |
           test -f deny.toml
-          cargo deny check
+          cargo deny --locked check
 
       - name: Verify negative license rejection
         run: |
@@ -96,7 +132,7 @@ jobs:
           fi
 
   compose:
-    name: Docker Compose smoke test
+    name: Docker Compose smoke test and runtime image check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -104,3 +140,19 @@ jobs:
 
       - name: Run Compose smoke test
         run: bash tests/compose.sh
+
+      - name: Verify runtime and media images exclude Node and Playwright
+        run: |
+          set -euo pipefail
+          for target in runtime media; do
+            docker build --target "$target" -t "0x0-ci-check:$target" .
+            docker run --rm --entrypoint /bin/sh "0x0-ci-check:$target" -ec '
+              for bin in node npm npx playwright chromium chromium-browser google-chrome; do
+                if command -v "$bin" >/dev/null 2>&1; then
+                  echo "ERROR: unexpected $bin in image" >&2
+                  exit 1
+                fi
+              done
+            '
+            docker image rm -f "0x0-ci-check:$target" >/dev/null
+          done

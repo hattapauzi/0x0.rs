@@ -767,3 +767,132 @@ async fn safe_headers(pool: PgPool) {
         Some("default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
     );
 }
+
+#[sqlx::test]
+async fn stream_failure_truncates_after_headers(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    let scratch = dir.path().join("scratch");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    let store = Store::local(&root).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+
+    const PAYLOAD: &[u8] = &[b'x'; 100];
+    let (link, _digest) = publish_file(&catalog, PAYLOAD, "trunc.bin", ".bin").await;
+
+    // Mock S3 listener: HEAD succeeds with full Content-Length (100),
+    // while GET sends HTTP 200 headers + only 10 bytes and abruptly closes the socket.
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = s3_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                if req_buf.starts_with(b"HEAD ") {
+                    let resp = "HTTP/1.1 200 OK\r\n\
+Content-Length: 100\r\n\
+ETag: \"mock-etag\"\r\n\
+Content-Type: application/octet-stream\r\n\
+Connection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\n\
+Content-Length: 100\r\n\
+ETag: \"mock-etag\"\r\n\
+Content-Type: application/octet-stream\r\n\
+Connection: close\r\n\r\n\
+xxxxxxxxxx";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let s3_endpoint = format!("http://{s3_addr}");
+    let server = spawn_server(
+        &pool,
+        &[
+            ("--storage-backend", "s3"),
+            ("--storage-bucket", "test-bucket"),
+            ("--storage-endpoint", &s3_endpoint),
+            ("--storage-region", "us-east-1"),
+            ("--storage-scratch", scratch.to_str().unwrap()),
+        ],
+        &[
+            ("STORAGE_ACCESS_KEY", "test-access"),
+            ("STORAGE_SECRET_KEY", "test-secret"),
+        ],
+    )
+    .await;
+
+    let target = format!("/download/{}{}", link.id, link.extension);
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let req = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        server.addr
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            // Reset/abort after headers is the expected fail-closed truncation behavior.
+            Err(_) => break,
+        }
+    }
+
+    drop(server);
+    s3_task.abort();
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("expected HTTP response headers");
+    let head = std::str::from_utf8(&raw[..split]).expect("UTF-8 headers");
+    let status_line = head.lines().next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = &raw[split + 4..];
+
+    if status == 200 {
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case("content-length: 100")),
+            "expected Content-Length: 100 in headers:\n{head}"
+        );
+        assert!(
+            body.len() < 100,
+            "truncated upstream stream must not deliver full 100 bytes (got {})",
+            body.len()
+        );
+        assert!(
+            body.iter().all(|&b| b == b'x'),
+            "truncated stream must not append error text: {:?}",
+            String::from_utf8_lossy(body)
+        );
+    } else {
+        // If object_store failed before headers flushed, server must fail cleanly (503/500), never 200-with-error-body.
+        assert!(
+            matches!(status, 500 | 502 | 503),
+            "unexpected status {status} with headers:\n{head}"
+        );
+    }
+}

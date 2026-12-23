@@ -7,6 +7,7 @@ export default defineConfig({
   timeout: 30_000,
   retries: 0,
   workers: 1,
+  forbidOnly: !!process.env.CI,
   reporter: [['list']],
   use: {
     headless: true,
