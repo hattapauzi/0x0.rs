@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use image::{ImageFormat, ImageReader, Limits as ImageLimits};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
+    io::{AsyncSeekExt, SeekFrom},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
@@ -218,8 +218,6 @@ async fn validate_raster(
     }
     let std_file = src.try_clone().await.map_err(|_| MediaError::Unavailable)?;
     let mut std_file = std_file.into_std().await;
-    // Also read raw magic guard? image::ImageReader::with_format validates header+body strictly.
-    let _ = src.read(&mut []).await;
 
     let decode_task = tokio::task::spawn_blocking(move || -> Result<MediaFacts, MediaError> {
         use std::io::Seek;

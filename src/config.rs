@@ -68,6 +68,9 @@ pub enum Command {
     MediaSandbox {
         #[arg(long)]
         socket: PathBuf,
+        /// Maximum accepted video input bytes (must fit inside the sidecar `/tmp` tmpfs).
+        #[arg(long, default_value_t = zero_host::media::sandbox::SIDECAR_DEFAULT_MAX_INPUT)]
+        max_input_bytes: u64,
     },
 }
 

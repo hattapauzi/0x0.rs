@@ -38,7 +38,12 @@ const STATUS_TOO_LARGE: u8 = 5;
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_FSIZE_BYTES: u64 = 8 * 1024 * 1024;
-const SIDECAR_DEFAULT_MAX_INPUT: u64 = 536_870_912;
+// Calibrated on host ffmpeg n9.1 (shared vulkan/placebo/llvm libs) and Debian ffmpeg 5.1.9
+// for 720p MP4/WebM probing and poster extraction.
+const MAX_VIRTUAL_MEM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default sidecar max input (96 MiB), leaving headroom inside Compose's 128 MiB `/tmp` tmpfs
+/// and 512 MiB container `mem_limit`.
+pub const SIDECAR_DEFAULT_MAX_INPUT: u64 = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -205,24 +210,30 @@ pub async fn extract_poster(
 }
 
 fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
-    vec![
+    let mut args = vec![
         "-v",
         "error",
         "-protocol_whitelist",
         "file,pipe",
         "-f",
         format.demuxer(),
+    ];
+    if format == VideoFormat::Mp4 {
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    args.extend([
         "-show_entries",
         "format=duration:stream=codec_type,width,height,codec_name",
         "-of",
         "json",
         "-i",
         input_path,
-    ]
+    ]);
+    args
 }
 
 fn ffmpeg_poster_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
-    vec![
+    let mut args = vec![
         "-v",
         "error",
         "-nostdin",
@@ -230,6 +241,11 @@ fn ffmpeg_poster_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
         "file,pipe",
         "-f",
         format.demuxer(),
+    ];
+    if format == VideoFormat::Mp4 {
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    args.extend([
         "-threads",
         "1",
         "-i",
@@ -250,7 +266,8 @@ fn ffmpeg_poster_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
         "-q:v",
         "5",
         "pipe:1",
-    ]
+    ]);
+    args
 }
 
 fn validate_poster_jpeg(bytes: &[u8]) -> Result<(), MediaError> {
@@ -450,6 +467,10 @@ async fn spawn_and_collect(
             set_rlimit(libc::RLIMIT_CPU, cpu_secs)?;
             set_rlimit(libc::RLIMIT_FSIZE, MAX_FSIZE_BYTES)?;
             set_rlimit(libc::RLIMIT_NOFILE, 128)?;
+            set_rlimit(libc::RLIMIT_AS, MAX_VIRTUAL_MEM_BYTES)?;
+            // RLIMIT_NPROC is accounted per real UID on Linux and would collide with sibling
+            // host processes/threads under the same UID; Docker Compose enforces `pids_limit: 64`
+            // on the dedicated `media` sidecar, and ffmpeg runs with `-threads 1`.
             Ok(())
         });
     }
@@ -466,15 +487,32 @@ async fn spawn_and_collect(
     let stderr = child.stderr.take().ok_or(MediaError::Unavailable)?;
 
     let job = async {
-        let (out_res, err_res, status_res) = tokio::join!(
-            read_bounded(stdout, max_stdout),
-            read_bounded_truncate(stderr, MAX_STDERR_BYTES),
-            child.wait()
-        );
-        let status = status_res.map_err(|_| MediaError::Unavailable)?;
-        let out = out_res?;
-        let err = err_res.map_err(|_| MediaError::Unavailable)?;
-        Ok::<_, MediaError>((status, out, err))
+        let out_fut = read_bounded(stdout, max_stdout);
+        let err_fut = read_bounded_truncate(stderr, MAX_STDERR_BYTES);
+        tokio::pin!(out_fut);
+        tokio::pin!(err_fut);
+
+        let mut out_done: Option<Vec<u8>> = None;
+        let mut err_done: Option<Vec<u8>> = None;
+
+        // Abort immediately if stdout exceeds `max_stdout` rather than waiting for wall_timeout.
+        while out_done.is_none() || err_done.is_none() {
+            tokio::select! {
+                res = &mut out_fut, if out_done.is_none() => {
+                    out_done = Some(res?);
+                }
+                res = &mut err_fut, if err_done.is_none() => {
+                    err_done = Some(res.map_err(|_| MediaError::Unavailable)?);
+                }
+            }
+        }
+
+        let status = child.wait().await.map_err(|_| MediaError::Unavailable)?;
+        Ok::<_, MediaError>((
+            status,
+            out_done.unwrap_or_default(),
+            err_done.unwrap_or_default(),
+        ))
     };
 
     match timeout(wall_timeout, job).await {
@@ -938,8 +976,14 @@ async fn handle_sidecar_conn(
         fs::set_permissions(&input_path, fs::Permissions::from_mode(0o400))?;
         Ok::<_, io::Error>(())
     };
-    if !matches!(timeout(config.timeout, receive).await, Ok(Ok(()))) {
-        return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+    match timeout(config.timeout, receive).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if err.raw_os_error() == Some(libc::ENOSPC) => {
+            return write_sidecar_response(&mut stream, STATUS_TOO_LARGE, &[]).await;
+        }
+        _ => {
+            return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+        }
     }
 
     let input_str = match input_path.to_str() {

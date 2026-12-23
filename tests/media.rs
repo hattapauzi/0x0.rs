@@ -693,31 +693,122 @@ async fn timeout_kills_process_tree() {
 
 #[tokio::test]
 async fn corrupt_probe_output_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input.mp4");
-    fs::write(&input, b"fake").unwrap();
-
-    for payload in [
+    let invalid_cases = [
         "not json at all",
+        "",
         r#"{"streams":[],"format":{"duration":"1.0"}}"#,
         r#"{"streams":[{"codec_type":"audio","codec_name":"aac"}]}"#,
         r#"{"streams":[{"codec_type":"video","width":0,"height":48}]}"#,
-        r#"{"streams":[{"codec_type":"video","width":20000,"height":48}]}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":0}]}"#,
         r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"-1"}}"#,
-    ] {
-        let script = dir.path().join("fake-probe.sh");
-        fs::write(&script, format!("#!/bin/sh\nprintf '%s' '{payload}'\n")).unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"NaN"}}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"inf"}}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"1e30"}}"#,
+    ];
+    for payload in invalid_cases {
+        assert_eq!(
+            sandbox::parse_probe_json(payload.as_bytes()),
+            Err(MediaError::Invalid),
+            "expected MediaError::Invalid for {payload:?}"
+        );
+    }
 
-        let cfg = SandboxConfig {
-            ffprobe_bin: PathBuf::from(&script),
-            ..SandboxConfig::default()
-        };
-        let mut scratch = scratch_from(b"fake", dir.path()).await;
-        let res = sandbox::probe_video(&mut scratch, VideoFormat::Mp4, &cfg).await;
-        assert!(res.is_err(), "corrupt probe must fail closed: {payload}");
+    assert_eq!(
+        sandbox::parse_probe_json(
+            br#"{"streams":[{"codec_type":"video","width":20000,"height":48}]}"#
+        ),
+        Err(MediaError::TooLarge)
+    );
+    assert_eq!(
+        sandbox::parse_probe_json(
+            br#"{"streams":[{"codec_type":"video","width":64,"height":20000}]}"#
+        ),
+        Err(MediaError::TooLarge)
+    );
+
+    let oversized = vec![b' '; media::MAX_PROBE_BYTES + 1];
+    assert_eq!(
+        sandbox::parse_probe_json(&oversized),
+        Err(MediaError::Invalid)
+    );
+
+    // Confirm real bwrap sandbox rejects a corrupt probe executed from /in/input (not masked host /tmp).
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad-probe.sh");
+    fs::write(&input, "#!/bin/sh\nprintf 'not-json'\n").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let res = sandbox::run_bwrap_command(
+        &SandboxConfig::default(),
+        &input,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &["/in/input"],
+        media::MAX_PROBE_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sandbox::parse_probe_json(&res.stdout),
+        Err(MediaError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn stdout_overflow_kills_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_file = dir.path().join("input.bin");
+    fs::write(&input_file, b"x").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let start = Instant::now();
+    let err = sandbox::run_bwrap_command(
+        &SandboxConfig::default(),
+        &input_file,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &["-c", "head -c 4096 /dev/zero; sleep 10"],
+        1024,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect_err("stdout overflow must fail closed");
+    assert_eq!(err, MediaError::TooLarge);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "stdout overflow waited too long ({:?}); process was not killed promptly",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn playlist_and_secondary_resources_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("secret.txt");
+    fs::write(&secret, "DO_NOT_READ").unwrap();
+    let cfg = SandboxConfig::default();
+
+    // HLS playlist / concat manifest / external reference payloads must never probe as video.
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nfile://{}\n#EXT-X-ENDLIST\n",
+        secret.display()
+    );
+    let concat = format!("ffconcat version 1.0\nfile 'file://{}'\n", secret.display());
+
+    for (token, format, payload) in [
+        ("mp4", VideoFormat::Mp4, hls.as_bytes()),
+        ("mp4", VideoFormat::Mp4, concat.as_bytes()),
+        ("webm", VideoFormat::Webm, hls.as_bytes()),
+        ("webm", VideoFormat::Webm, concat.as_bytes()),
+    ] {
+        let mut scratch = scratch_from(payload, dir.path()).await;
+        let res = sandbox::probe_video(&mut scratch, format, &cfg).await;
+        assert!(
+            res.is_err(),
+            "playlist/concat unexpectedly succeeded for {token}"
+        );
     }
 }
 

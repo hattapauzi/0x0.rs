@@ -36,7 +36,15 @@ services:
     build:
       context: .
       target: media
-    command: ["media-sandbox", "--socket", "/run/0x0-media/sandbox.sock"]
+    # 96 MiB input cap leaves headroom inside the 128 MiB /tmp tmpfs and 512 MiB mem_limit.
+    command:
+      [
+        "media-sandbox",
+        "--socket",
+        "/run/0x0-media/sandbox.sock",
+        "--max-input-bytes",
+        "100663296",
+      ]
     read_only: true
     network_mode: none
     cap_drop:

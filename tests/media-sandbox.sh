@@ -38,7 +38,7 @@ probe_json=$(bwrap \
     --ro-bind "$tmp/sample.mp4" /in/input \
     --bind "$tmp/out" /out \
     -- /usr/bin/ffprobe -v error -protocol_whitelist file,pipe \
-       -f mov,mp4,m4a,3gp,3g2,mj2 \
+       -f mov,mp4,m4a,3gp,3g2,mj2 -enable_drefs 0 -use_absolute_path 0 \
        -show_entries format=duration:stream=codec_type,width,height,codec_name \
        -of json -i /in/input)
 echo "$probe_json" | grep -q '"codec_type": "video"'
@@ -55,13 +55,15 @@ bwrap \
     --ro-bind "$tmp/sample.mp4" /in/input \
     --bind "$tmp/out" /out \
     -- /usr/bin/ffmpeg -v error -nostdin -protocol_whitelist file,pipe \
-       -f mov,mp4,m4a,3gp,3g2,mj2 -threads 1 -i /in/input \
+       -f mov,mp4,m4a,3gp,3g2,mj2 -enable_drefs 0 -use_absolute_path 0 -threads 1 -i /in/input \
        -map 0:v:0 -sn -dn -an -frames:v 1 -vf "scale='min(640,iw)':-2" \
        -f image2pipe -vcodec mjpeg -q:v 5 pipe:1 > "$tmp/poster.jpg"
 test -s "$tmp/poster.jpg"
 python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert d[:3]==b'\xff\xd8\xff', d[:8]" "$tmp/poster.jpg"
 
-# Negative isolation checks (secret file, env, extra FD, network)
+# Negative isolation checks (secret file, env, extra FD closed by launcher, network).
+# Note: bwrap itself does not scrub inherited FDs; our Rust launcher calls close_range(3, MAX, CLOSE_RANGE_CLOEXEC)
+# (verified directly in tests/media.rs::sandbox_denies_access).
 exec 9<"$tmp/secret.txt"
 export ZERO_SANDBOX_SECRET="MUST_NOT_LEAK"
 neg_out=$(bwrap \
@@ -77,13 +79,15 @@ neg_out=$(bwrap \
         echo "ENV=$(printenv ZERO_SANDBOX_SECRET 2>/dev/null || echo ABSENT)"
         echo "SECRET=$(test -e "'"$tmp/secret.txt"'" && echo VISIBLE || echo HIDDEN)"
         echo "IN=$(ls /in | tr "\n" " ")"
+        echo "FD=$(test -e /proc/self/fd/9 && echo OPEN || echo CLOSED)"
         echo "NET=$(python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((\"192.0.2.1\", 9)); print(\"OPEN\")" 2>/dev/null || echo DENIED)"
-    ')
+    ' 9<&-)
 exec 9<&-
 unset ZERO_SANDBOX_SECRET
 echo "$neg_out" | grep -q 'ENV=ABSENT'
 echo "$neg_out" | grep -q 'SECRET=HIDDEN'
 echo "$neg_out" | grep -q 'IN=input '
+echo "$neg_out" | grep -q 'FD=CLOSED'
 echo "$neg_out" | grep -q 'NET=DENIED'
 
 # Deliberately absent bwrap must fail closed
@@ -129,6 +133,10 @@ test -n "$media_cid"
 [[ $(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$media_cid") == true ]]
 [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$media_cid") == none ]]
 [[ $(docker inspect -f '{{.HostConfig.Privileged}}' "$media_cid") == false ]]
+docker inspect -f '{{json .HostConfig.CapDrop}}' "$media_cid" | grep -q '"ALL"'
+docker inspect -f '{{json .HostConfig.SecurityOpt}}' "$media_cid" | grep -q 'no-new-privileges:true'
+[[ $(docker inspect -f '{{.HostConfig.Memory}}' "$media_cid") == 536870912 ]]
+[[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$media_cid") == 64 ]]
 dc exec -T media sh -ec '
     test "$(id -u):$(id -g)" = "10001:10001"
     test ! -e /run/secrets

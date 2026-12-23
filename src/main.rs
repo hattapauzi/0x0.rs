@@ -15,8 +15,19 @@ use zero_host::media::{self, sandbox::SandboxConfig};
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     // Run the secretless media sidecar BEFORE loading database/storage settings.
-    if let Command::MediaSandbox { socket } = cli.command {
-        let config = SandboxConfig::default();
+    if let Command::MediaSandbox {
+        socket,
+        max_input_bytes,
+    } = cli.command
+    {
+        if max_input_bytes == 0 {
+            eprintln!("media-sandbox: max_input_bytes must be greater than 0");
+            return ExitCode::from(2);
+        }
+        let config = SandboxConfig {
+            max_input_bytes,
+            ..SandboxConfig::default()
+        };
         return match media::sandbox::run_sidecar(&socket, &config).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
