@@ -50,7 +50,12 @@ async fn private_round_trip_contract(store: &Store) {
 
     assert_eq!(read(store, id, BOUNDARY - 1..BOUNDARY + 2).await, b"abc");
     assert_eq!(read(store, id, BOUNDARY + 1..BOUNDARY + 2).await, b"c");
-    for (start, end) in [(1, 1), (2, 1)] {
+    for (start, end) in [
+        (1, 1),
+        (2, 1),
+        (BOUNDARY + 2, BOUNDARY + 3),
+        (BOUNDARY + 3, BOUNDARY + 4),
+    ] {
         assert!(matches!(
             store.range(id, start..end).await,
             Err(StoreError::InvalidRange)
@@ -173,4 +178,44 @@ async fn storage_errors() {
     for error in [denied, timeout] {
         assert_eq!(StoreError::from(error), StoreError::Unavailable);
     }
+}
+
+#[tokio::test]
+async fn failed_local_rename_removes_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::local(root.path()).unwrap();
+    let id = Uuid::new_v4();
+    let mut writer = store.begin(id).await.unwrap();
+    writer.push(Bytes::from_static(b"staged")).await.unwrap();
+    let destination = root.path().join(key(id));
+    std::fs::create_dir(&destination).unwrap();
+    assert_eq!(
+        writer.finish(6, Sha256::digest(b"staged").into()).await,
+        Err(StoreError::Unavailable)
+    );
+    std::fs::remove_dir(destination).unwrap();
+    assert_eq!(root.path().join("private").read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn local_range_fails_on_premature_eof() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::local(root.path()).unwrap();
+    let id = Uuid::new_v4();
+    let mut writer = store.begin(id).await.unwrap();
+    writer.push(Bytes::from_static(b"abc")).await.unwrap();
+    writer
+        .finish(3, Sha256::digest(b"abc").into())
+        .await
+        .unwrap();
+    let mut stream = store.range(id, 0..3).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.path().join(key(id)))
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    assert_eq!(stream.next().await, Some(Ok(Bytes::from_static(b"a"))));
+    assert_eq!(stream.next().await, Some(Err(StoreError::Integrity)));
+    assert_eq!(stream.next().await, None);
 }

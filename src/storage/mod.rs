@@ -2,15 +2,24 @@ mod scratch;
 #[cfg(test)]
 mod tests;
 
-use std::{fmt, ops::Range, path::Path, sync::Arc};
+use std::{
+    fmt,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use bytes::{Bytes, BytesMut};
-use futures_util::{TryStreamExt, stream::BoxStream};
+use futures_util::{
+    TryStreamExt,
+    stream::{self, BoxStream},
+};
 use object_store::{
-    GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, aws::AmazonS3Builder,
-    local::LocalFileSystem, path::Path as ObjectPath,
+    GetOptions, GetRange, GetResult, MultipartUpload, ObjectStore, ObjectStoreExt,
+    aws::AmazonS3Builder, local::LocalFileSystem, path::Path as ObjectPath,
 };
 use sha2::{Digest, Sha256};
+use tokio::{fs::File, io::AsyncWriteExt, task::spawn_blocking};
 use uuid::Uuid;
 
 pub use scratch::Scratch;
@@ -52,27 +61,39 @@ impl From<object_store::Error> for StoreError {
 }
 
 #[derive(Clone)]
-pub struct Store(Arc<dyn ObjectStore>);
+pub struct Store {
+    backend: Arc<dyn ObjectStore>,
+    local_root: Option<PathBuf>,
+}
 
 impl Store {
     /// The caller supplies an existing directory not accessible to untrusted users.
     pub fn local(root: &Path) -> Result<Self, StoreError> {
-        let backend = LocalFileSystem::new_with_prefix(root)
-            .map_err(|_| StoreError::Unavailable)?
-            .with_fsync(true);
-        Ok(Self(Arc::new(backend)))
+        let root = root.canonicalize().map_err(|_| StoreError::Unavailable)?;
+        let backend =
+            LocalFileSystem::new_with_prefix(&root).map_err(|_| StoreError::Unavailable)?;
+        Ok(Self {
+            backend: Arc::new(backend),
+            local_root: Some(root),
+        })
     }
 
     /// The caller configures the builder for a private bucket.
     pub fn s3(builder: AmazonS3Builder) -> Result<Self, StoreError> {
         let backend = builder.build().map_err(|_| StoreError::Unavailable)?;
-        Ok(Self(Arc::new(backend)))
+        Ok(Self {
+            backend: Arc::new(backend),
+            local_root: None,
+        })
     }
 
     /// Start writing to a fresh generation UUID reserved by the catalog. Never reuse it.
     pub async fn begin(&self, id: Uuid) -> Result<Writer, StoreError> {
         let path = ObjectPath::from(key(id));
-        let upload = self.0.put_multipart(&path).await?;
+        let upload = match &self.local_root {
+            Some(root) => Upload::Local(LocalUpload::begin(root.clone(), id).await?),
+            None => Upload::Remote(self.backend.put_multipart(&path).await?),
+        };
         Ok(Writer {
             store: self.clone(),
             path,
@@ -86,16 +107,21 @@ impl Store {
         if span.is_empty() {
             return Err(StoreError::InvalidRange);
         }
+        let path = ObjectPath::from(key(id));
+        // Some backends reject an unsatisfiable range with an opaque service error.
+        if span.end > self.backend.head(&path).await?.size {
+            return Err(StoreError::InvalidRange);
+        }
         let options = GetOptions::new().with_range(Some(GetRange::Bounded(span.clone())));
-        let result = self.0.get_opts(&ObjectPath::from(key(id)), options).await?;
+        let result = self.backend.get_opts(&path, options).await?;
         if result.range != span {
             return Err(StoreError::InvalidRange);
         }
-        Ok(Box::pin(result.into_stream().map_err(StoreError::from)))
+        Ok(checked_stream(result, span.end - span.start))
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<(), StoreError> {
-        match self.0.delete(&ObjectPath::from(key(id))).await {
+        match self.backend.delete(&ObjectPath::from(key(id))).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -109,7 +135,7 @@ fn key(id: Uuid) -> String {
 pub struct Writer {
     store: Store,
     path: ObjectPath,
-    upload: Option<Box<dyn MultipartUpload>>,
+    upload: Option<Upload>,
     part: BytesMut,
     sent_part: bool,
 }
@@ -135,38 +161,57 @@ impl Writer {
         if !self.part.is_empty() || !self.sent_part {
             self.send_part().await?;
         }
-        self.upload.as_mut().unwrap().complete().await?;
-        self.upload = None;
+        match self.upload.as_mut().unwrap() {
+            Upload::Local(_) => {
+                let Some(Upload::Local(local)) = self.upload.take() else {
+                    unreachable!()
+                };
+                local.complete().await?;
+            }
+            Upload::Remote(remote) => {
+                remote.complete().await?;
+                self.upload = None;
+            }
+        }
 
-        let result = self.store.0.get(&self.path).await?;
+        let result = self.store.backend.get(&self.path).await?;
         if result.meta.size != size {
             return Err(StoreError::Integrity);
         }
-        let mut stream = result.into_stream();
+        let mut stream = checked_stream(result, size);
         let mut hasher = Sha256::new();
-        let mut left = size;
         while let Some(chunk) = stream.try_next().await? {
-            left = left
-                .checked_sub(chunk.len() as u64)
-                .ok_or(StoreError::Integrity)?;
             hasher.update(&chunk);
         }
         let actual: [u8; 32] = hasher.finalize().into();
-        if left != 0 || actual != digest {
+        if actual != digest {
             return Err(StoreError::Integrity);
         }
         Ok(())
     }
 
     pub async fn abort(mut self) -> Result<(), StoreError> {
-        self.upload.as_mut().unwrap().abort().await?;
-        self.upload = None;
+        match self.upload.as_mut().unwrap() {
+            Upload::Local(_) => {
+                let Some(Upload::Local(local)) = self.upload.take() else {
+                    unreachable!()
+                };
+                local.abort().await?;
+            }
+            Upload::Remote(remote) => {
+                remote.abort().await?;
+                self.upload = None;
+            }
+        }
         Ok(())
     }
 
     async fn send_part(&mut self) -> Result<(), StoreError> {
         let part = std::mem::take(&mut self.part).freeze();
-        self.upload.as_mut().unwrap().put_part(part.into()).await?;
+        match self.upload.as_mut().unwrap() {
+            Upload::Local(local) => local.write(&part).await?,
+            Upload::Remote(remote) => remote.put_part(part.into()).await?,
+        }
         self.sent_part = true;
         Ok(())
     }
@@ -174,7 +219,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if let (Some(mut upload), Ok(runtime)) =
+        if let (Some(Upload::Remote(mut upload)), Ok(runtime)) =
             (self.upload.take(), tokio::runtime::Handle::try_current())
         {
             // Drop can't await a remote abort; a bucket lifecycle rule is the fallback.
@@ -182,5 +227,91 @@ impl Drop for Writer {
                 let _ = upload.abort().await;
             });
         }
+    }
+}
+
+// Check progress as well as length: a truncated local file can repeatedly
+// yield an empty chunk rather than reaching the backend stream's end.
+fn checked_stream(result: GetResult, size: u64) -> ByteStream {
+    Box::pin(stream::try_unfold(
+        (result.into_stream(), size),
+        |(mut stream, left)| async move {
+            match stream.try_next().await? {
+                Some(chunk) if !chunk.is_empty() && chunk.len() as u64 <= left => {
+                    let left = left - chunk.len() as u64;
+                    Ok(Some((chunk, (stream, left))))
+                }
+                None if left == 0 => Ok(None),
+                _ => Err(StoreError::Integrity),
+            }
+        },
+    ))
+}
+
+enum Upload {
+    Local(LocalUpload),
+    Remote(Box<dyn MultipartUpload>),
+}
+
+struct LocalUpload {
+    file: File,
+    staging: tempfile::TempPath,
+    root: PathBuf,
+    destination: PathBuf,
+}
+
+impl LocalUpload {
+    async fn begin(root: PathBuf, id: Uuid) -> Result<Self, StoreError> {
+        spawn_blocking(move || {
+            let parent = root.join("private");
+            std::fs::create_dir_all(&parent).map_err(|_| StoreError::Unavailable)?;
+            let (file, staging) = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|_| StoreError::Unavailable)?
+                .into_parts();
+            let destination = root.join(key(id));
+            Ok(Self {
+                file: File::from_std(file),
+                staging,
+                root,
+                destination,
+            })
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        self.file
+            .write_all(bytes)
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        self.file.flush().await.map_err(|_| StoreError::Unavailable)
+    }
+
+    async fn complete(self) -> Result<(), StoreError> {
+        self.file
+            .sync_all()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        drop(self.file);
+        spawn_blocking(move || {
+            // A failed persist returns the TempPath, which still owns cleanup.
+            self.staging
+                .persist_noclobber(&self.destination)
+                .map_err(|_| StoreError::Unavailable)?;
+            std::fs::File::open(self.root.join("private"))
+                .and_then(|dir| dir.sync_all())
+                .and_then(|()| std::fs::File::open(self.root)?.sync_all())
+                .map_err(|_| StoreError::Unavailable)
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+    }
+
+    async fn abort(self) -> Result<(), StoreError> {
+        drop(self.file);
+        spawn_blocking(move || self.staging.close().map_err(|_| StoreError::Unavailable))
+            .await
+            .map_err(|_| StoreError::Unavailable)?
     }
 }
