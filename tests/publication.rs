@@ -3,7 +3,7 @@ mod support;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
-use support::{WAIT, catalog, session};
+use support::{WAIT, catalog, session, wait_for_blocker};
 use tokio::{sync::Barrier, time::timeout};
 use zero_host::{
     catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, Staged},
@@ -43,6 +43,42 @@ async fn submit(
     policy: Retention,
 ) -> Result<Link, Error> {
     publish(catalog, stage(catalog).await, basename, ext, policy).await
+}
+
+#[sqlx::test]
+async fn publish_rejects_stage_from_another_catalog(pool: PgPool) {
+    let (origin_root, origin) = catalog(&pool, Limits::default());
+    let (other_root, other) = catalog(&pool, Limits::default());
+    let staged = stage(&origin).await;
+    let key: String = sqlx::query_scalar("SELECT storage_key FROM fhost.generations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(origin_root.path().join(&key).is_file());
+    assert!(!other_root.path().join(&key).exists());
+    assert_eq!(
+        publish(&other, staged, "hello.txt", ".txt", FIXED)
+            .await
+            .unwrap_err(),
+        Error::Stale
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let state: String = sqlx::query_scalar("SELECT state FROM fhost.generations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "verified");
+
+    let staged = stage(&origin).await;
+    assert!(
+        publish(&origin.clone(), staged, "hello.txt", ".txt", FIXED)
+            .await
+            .is_ok()
+    );
 }
 
 #[sqlx::test]
@@ -133,13 +169,6 @@ async fn db_time_ms(pool: &PgPool) -> i64 {
 async fn expiry(pool: &PgPool, id: &str) -> Option<i64> {
     sqlx::query_scalar("SELECT floor(extract(epoch FROM expires_at) * 1000)::bigint FROM fhost.links WHERE id = $1")
         .bind(id).fetch_one(pool).await.unwrap()
-}
-
-async fn wait_for_blocker(pool: &PgPool, pid: i32) {
-    timeout(WAIT, async {
-        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))")
-            .bind(pid).fetch_one(pool).await.unwrap() {}
-    }).await.unwrap();
 }
 
 #[sqlx::test]

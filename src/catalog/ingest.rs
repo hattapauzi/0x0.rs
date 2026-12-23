@@ -83,6 +83,7 @@ impl Catalog {
             return Err(Error::Empty);
         }
         let staged = Staged {
+            origin: self.origin.clone(),
             generation,
             owner_token,
             digest: hasher.finalize().into(),

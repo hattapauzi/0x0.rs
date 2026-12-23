@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use sqlx::{
     Postgres, Transaction,
     types::chrono::{DateTime, Utc},
@@ -73,6 +75,9 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
     ) -> Result<Link, Error> {
+        if !Arc::ptr_eq(&self.origin, &staged.origin) {
+            return Err(Error::Stale);
+        }
         for _ in 0..ATTEMPTS {
             match self.publish_attempt(&staged, &name, kind, policy).await {
                 Err(Error::Conflict) => continue,

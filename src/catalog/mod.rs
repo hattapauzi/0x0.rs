@@ -3,7 +3,7 @@ mod publish;
 
 pub use publish::{ByteKind, CanonicalName, Link};
 
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -29,6 +29,8 @@ impl Default for Limits {
 
 #[derive(Clone)]
 pub struct Catalog {
+    // Clones share the capability to publish uploads staged in this catalog's store.
+    origin: Arc<()>,
     pool: PgPool,
     store: Store,
     limits: Limits,
@@ -47,6 +49,7 @@ impl Catalog {
             return Err(Error::Unavailable);
         }
         Ok(Self {
+            origin: Arc::new(()),
             pool,
             store,
             limits,
@@ -56,6 +59,7 @@ impl Catalog {
 }
 
 pub struct Staged {
+    origin: Arc<()>,
     generation: Uuid,
     owner_token: Uuid,
     digest: [u8; 32],
