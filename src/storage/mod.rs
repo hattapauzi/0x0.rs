@@ -230,19 +230,23 @@ impl Drop for Writer {
     }
 }
 
-// Check progress as well as length: a truncated local file can repeatedly
-// yield an empty chunk rather than reaching the backend stream's end.
 fn checked_stream(result: GetResult, size: u64) -> ByteStream {
+    let local_file = matches!(&result.payload, object_store::GetResultPayload::File(..));
     Box::pin(stream::try_unfold(
         (result.into_stream(), size),
-        |(mut stream, left)| async move {
-            match stream.try_next().await? {
-                Some(chunk) if !chunk.is_empty() && chunk.len() as u64 <= left => {
-                    let left = left - chunk.len() as u64;
-                    Ok(Some((chunk, (stream, left))))
+        move |(mut stream, left)| async move {
+            loop {
+                match stream.try_next().await? {
+                    // HTTP bodies can carry empty frames. For local files, an
+                    // empty chunk means truncation and the backend can repeat it.
+                    Some(chunk) if chunk.is_empty() && !local_file => continue,
+                    Some(chunk) if !chunk.is_empty() && chunk.len() as u64 <= left => {
+                        let left = left - chunk.len() as u64;
+                        return Ok(Some((chunk, (stream, left))));
+                    }
+                    None if left == 0 => return Ok(None),
+                    _ => return Err(StoreError::Integrity),
                 }
-                None if left == 0 => Ok(None),
-                _ => Err(StoreError::Integrity),
             }
         },
     ))

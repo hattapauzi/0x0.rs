@@ -219,3 +219,27 @@ async fn local_range_fails_on_premature_eof() {
     assert_eq!(stream.next().await, Some(Err(StoreError::Integrity)));
     assert_eq!(stream.next().await, None);
 }
+
+#[tokio::test]
+async fn remote_stream_skips_empty_frames_but_checks_length() {
+    for (size, tail) in [(3, None), (4, Some(Err(StoreError::Integrity)))] {
+        let payload = stream::iter([Ok(Bytes::from_static(b"abc")), Ok(Bytes::new())]).boxed();
+        let result = GetResult {
+            payload: object_store::GetResultPayload::Stream(payload),
+            meta: object_store::ObjectMeta {
+                location: ObjectPath::from("private/test"),
+                last_modified: Default::default(),
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        let mut stream = checked_stream(result, size);
+        assert_eq!(stream.next().await, Some(Ok(Bytes::from_static(b"abc"))));
+        assert_eq!(stream.next().await, tail);
+        assert_eq!(stream.next().await, None);
+    }
+}
