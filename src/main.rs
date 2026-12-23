@@ -2,10 +2,11 @@ mod config;
 mod db;
 mod http;
 
-use std::{env, io, net::SocketAddr, process::ExitCode};
+use std::{env, io, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use config::{Cli, Command, Settings};
+use http::PublicState;
 use sqlx::postgres::PgConnectOptions;
 
 #[tokio::main]
@@ -37,7 +38,7 @@ async fn main() -> ExitCode {
                 .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
                 .try_init();
-            match run_serve(settings.public_bind, settings.admin_bind, settings.database).await {
+            match run_serve(settings).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(message) => {
                     eprintln!("{message}");
@@ -59,15 +60,19 @@ async fn run_migrate(options: PgConnectOptions) -> Result<(), &'static str> {
     result
 }
 
-async fn run_serve(
-    public_bind: SocketAddr,
-    admin_bind: SocketAddr,
-    options: PgConnectOptions,
-) -> Result<(), &'static str> {
-    let pool = db::connect(options)
+async fn run_serve(settings: Settings) -> Result<(), &'static str> {
+    let pool = db::connect(settings.database)
         .await
         .map_err(|_| "database: failed to connect to PostgreSQL")?;
-    http::serve(public_bind, admin_bind, pool)
+    let catalog = settings
+        .public
+        .catalog(pool.clone())
+        .map_err(|_| "storage: failed to initialize catalog")?;
+    let state = PublicState {
+        catalog,
+        settings: Arc::new(settings.public),
+    };
+    http::serve(settings.public_bind, settings.admin_bind, pool, state)
         .await
         .map_err(|_| "server: failed to run listeners")
 }

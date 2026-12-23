@@ -1,4 +1,4 @@
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -9,13 +9,22 @@ use axum::{
 };
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use zero_host::catalog::Catalog;
 
-use crate::db;
+use crate::{config::PublicSettings, db};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn public() -> Router {
-    Router::new()
+#[derive(Clone)]
+pub struct PublicState {
+    // Read by public handlers added in later v0.3 tasks.
+    #[allow(dead_code)]
+    pub catalog: Catalog,
+    pub settings: Arc<PublicSettings>,
+}
+
+pub fn public(state: PublicState) -> Router {
+    Router::new().with_state(state)
 }
 
 pub fn internal(pool: PgPool) -> Router {
@@ -29,7 +38,16 @@ pub async fn serve(
     public_bind: SocketAddr,
     admin_bind: SocketAddr,
     pool: PgPool,
+    state: PublicState,
 ) -> io::Result<()> {
+    if state.settings.validate().is_err() {
+        tracing::error!("invalid public settings");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid public settings",
+        ));
+    }
+
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
         return Err(io::Error::other("database schema is not ready"));
@@ -68,7 +86,7 @@ pub async fn serve(
 
     let public_stop = stop.subscribe();
     servers.spawn(async move {
-        axum::serve(public_listener, public())
+        axum::serve(public_listener, public(state))
             .with_graceful_shutdown(wait_for_stop(public_stop))
             .await
     });
@@ -243,10 +261,44 @@ mod tests {
             .unwrap()
     }
 
+    fn test_public_state(pool: &PgPool) -> (PublicState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = PublicSettings {
+            origin: "http://127.0.0.1:8080".into(),
+            ui: true,
+            max_bytes: 536_870_912,
+            retention: zero_host::retention::Retention::default(),
+            storage: crate::config::StorageSettings::Local {
+                root: data,
+                scratch: dir.path().join("scratch"),
+            },
+        };
+        let catalog = settings.catalog(pool.clone()).unwrap();
+        (
+            PublicState {
+                catalog,
+                settings: Arc::new(settings),
+            },
+            dir,
+        )
+    }
+
     #[sqlx::test]
     async fn private_health_survives_database_loss(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
-            assert_eq!(status(public(), path).await, StatusCode::NOT_FOUND);
+            assert_eq!(
+                status(public(state.clone()), path).await,
+                StatusCode::NOT_FOUND
+            );
+        }
+        for path in ["/", "/download/abc", "/raw/abc", "/thumb/abc", "/csv/abc"] {
+            assert_eq!(
+                status(internal(pool.clone()), path).await,
+                StatusCode::NOT_FOUND
+            );
         }
         let ready_ok = get_response(internal(pool.clone()), "/readyz").await;
         assert_eq!(ready_ok.status(), StatusCode::OK);
@@ -262,14 +314,35 @@ mod tests {
         }
     }
 
+    #[sqlx::test]
+    async fn invalid_settings_fail_before_bind(pool: PgPool) {
+        let (mut state, _dir) = test_public_state(&pool);
+        let mut bad = (*state.settings).clone();
+        bad.origin = "ftp://invalid".into();
+        state.settings = Arc::new(bad);
+        let public_addr = free_addr().await;
+        let admin_addr = free_addr().await;
+        let err = timeout(
+            Duration::from_secs(5),
+            serve(public_addr, admin_addr, pool, state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(TcpListener::bind(public_addr).await.is_ok());
+        assert!(TcpListener::bind(admin_addr).await.is_ok());
+    }
+
     #[sqlx::test(migrations = false)]
     async fn reject_unmigrated_startup(empty_pool: PgPool) {
+        let (state, _dir) = test_public_state(&empty_pool);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
         assert!(
             timeout(
                 Duration::from_secs(5),
-                serve(public_addr, admin_addr, empty_pool),
+                serve(public_addr, admin_addr, empty_pool, state),
             )
             .await
             .unwrap()
@@ -280,13 +353,17 @@ mod tests {
 
     #[sqlx::test]
     async fn second_bind_releases_first(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         let guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let busy_addr = guard.local_addr().unwrap();
         let public_addr = free_addr().await;
-        let error = timeout(Duration::from_secs(5), serve(public_addr, busy_addr, pool))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = timeout(
+            Duration::from_secs(5),
+            serve(public_addr, busy_addr, pool, state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AddrInUse);
         assert!(TcpListener::bind(public_addr).await.is_ok());
         drop(guard);
@@ -300,7 +377,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let sibling_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(sibling_listener, public())
+            axum::serve(sibling_listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(sibling_stop))
                 .await
         });
@@ -323,7 +400,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let sibling_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(sibling_listener, public())
+            axum::serve(sibling_listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(sibling_stop))
                 .await
         });
@@ -347,7 +424,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let server_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(listener, public())
+            axum::serve(listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(server_stop))
                 .await
         });

@@ -12,7 +12,8 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /var/lib/0x0/data /var/lib/0x0/scratch
 
 COPY --from=builder /app/target/release/0x0 /usr/local/bin/0x0
 

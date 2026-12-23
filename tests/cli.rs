@@ -116,3 +116,250 @@ fn database_inputs_are_exclusive_and_redacted() {
         );
     }
 }
+
+fn run_0x0(dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn public_config_precedence() {
+    const DB: &str = "postgres://user:fixture@127.0.0.1:1/db";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+
+    // TOML alone succeeds.
+    fs::write(
+        &config,
+        "[public]\norigin = \"https://toml.example\"\nui = false\nmax_bytes = 1024\nretention = \"fixed\"\nfixed_days = 7\n",
+    )
+    .unwrap();
+    let toml_only = run_0x0(dir.path(), &["check"], &[("DATABASE_URL", DB)]);
+    assert!(
+        toml_only.status.success(),
+        "TOML public config should pass: {}",
+        String::from_utf8_lossy(&toml_only.stderr)
+    );
+
+    // Env overrides invalid TOML.
+    fs::write(&config, "[public]\norigin = \"ftp://invalid\"\n").unwrap();
+    let env_over_toml = run_0x0(
+        dir.path(),
+        &["check"],
+        &[
+            ("DATABASE_URL", DB),
+            ("PUBLIC_ORIGIN", "https://env.example:8443/"),
+            ("PUBLIC_UI", "false"),
+            ("PUBLIC_MAX_BYTES", "2048"),
+            ("PUBLIC_RETENTION", "permanent"),
+        ],
+    );
+    assert!(
+        env_over_toml.status.success(),
+        "env should override TOML: {}",
+        String::from_utf8_lossy(&env_over_toml.stderr)
+    );
+
+    // CLI overrides invalid env and TOML.
+    let cli_over_env = run_0x0(
+        dir.path(),
+        &[
+            "--public-origin",
+            "http://[::1]:8080",
+            "--public-ui",
+            "true",
+            "--public-max-bytes",
+            "4096",
+            "--public-retention",
+            "dynamic",
+            "--public-min-days",
+            "10",
+            "--public-max-days",
+            "20",
+            "check",
+        ],
+        &[
+            ("DATABASE_URL", DB),
+            ("PUBLIC_ORIGIN", "ftp://invalid"),
+            ("PUBLIC_UI", "not-a-bool"),
+            ("PUBLIC_MAX_BYTES", "0"),
+            ("PUBLIC_RETENTION", "bogus"),
+        ],
+    );
+    assert!(
+        cli_over_env.status.success(),
+        "CLI should override env and TOML: {}",
+        String::from_utf8_lossy(&cli_over_env.stderr)
+    );
+}
+
+#[test]
+fn public_config_reject_unsafe_origin() {
+    const DB: &str = "postgres://user:fixture@127.0.0.1:1/db";
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [
+        "ftp://files.example",
+        "javascript:alert(1)",
+        "http://user:pass@files.example",
+        "http://@files.example",
+        "https://files.example?x=1",
+        "https://files.example?",
+        "https://files.example#frag",
+        "https://files.example#",
+        "https://files.example/sub",
+        "https://files.example//",
+        "https://files.example/\n",
+        "https://files.example\r",
+        " https://files.example",
+        "https://files.example:0",
+        "https://files.example:99999",
+        "https://files.example:",
+        "https://files.example\\foo",
+        "https://999.999.999.999",
+        "",
+    ] {
+        let output = run_0x0(
+            dir.path(),
+            &["check"],
+            &[("DATABASE_URL", DB), ("PUBLIC_ORIGIN", bad)],
+        );
+        assert_eq!(output.status.code(), Some(2), "should reject {bad:?}");
+    }
+    for good in [
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/",
+        "https://files.example:8443",
+        "http://[::1]:8080",
+        "https://[2001:db8::1]:8443/",
+        "https://files.example",
+    ] {
+        let output = run_0x0(
+            dir.path(),
+            &["check"],
+            &[("DATABASE_URL", DB), ("PUBLIC_ORIGIN", good)],
+        );
+        assert!(
+            output.status.success(),
+            "should accept {good:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn public_config_store_secrets_redacted() {
+    const DB: &str = "postgres://user:fixture@127.0.0.1:1/db";
+    const SENTINEL_AK: &str = "ak-sentinel-do-not-leak";
+    const SENTINEL_SK: &str = "sk-sentinel-do-not-leak";
+    let dir = tempfile::tempdir().unwrap();
+    let ak_file = dir.path().join("ak");
+    let sk_file = dir.path().join("sk");
+    fs::write(&ak_file, format!("{SENTINEL_AK}\n")).unwrap();
+    fs::write(&sk_file, format!("{SENTINEL_SK}\n")).unwrap();
+
+    // Conflicting env + _FILE must fail without leaking sentinel values.
+    let conflict = run_0x0(
+        dir.path(),
+        &["check"],
+        &[
+            ("DATABASE_URL", DB),
+            ("STORAGE_BACKEND", "s3"),
+            ("STORAGE_BUCKET", "private-bucket"),
+            ("STORAGE_ENDPOINT", "https://s3.example"),
+            ("STORAGE_REGION", "us-east-1"),
+            ("STORAGE_ACCESS_KEY", SENTINEL_AK),
+            ("STORAGE_ACCESS_KEY_FILE", ak_file.to_str().unwrap()),
+            ("STORAGE_SECRET_KEY_FILE", sk_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&conflict.stdout),
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    assert!(!combined.contains(SENTINEL_AK));
+    assert!(!combined.contains(SENTINEL_SK));
+
+    // Secret CLI flags must not exist.
+    for flag in ["--storage-access-key", "--storage-secret-key"] {
+        let output = run_0x0(
+            dir.path(),
+            &[flag, SENTINEL_AK, "check"],
+            &[("DATABASE_URL", DB)],
+        );
+        assert_eq!(output.status.code(), Some(2), "{flag} should be rejected");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!combined.contains(SENTINEL_AK));
+    }
+
+    // Non-loopback plaintext HTTP S3 endpoint must be rejected.
+    let insecure_s3 = run_0x0(
+        dir.path(),
+        &["check"],
+        &[
+            ("DATABASE_URL", DB),
+            ("STORAGE_BACKEND", "s3"),
+            ("STORAGE_BUCKET", "private-bucket"),
+            ("STORAGE_ENDPOINT", "http://s3.example"),
+            ("STORAGE_REGION", "us-east-1"),
+            ("STORAGE_ACCESS_KEY_FILE", ak_file.to_str().unwrap()),
+            ("STORAGE_SECRET_KEY_FILE", sk_file.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(insecure_s3.status.code(), Some(2));
+}
+
+#[test]
+fn public_config_invalid_fails_before_bind() {
+    use std::net::TcpListener;
+
+    let public_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let public_addr = public_guard.local_addr().unwrap();
+    drop(public_guard);
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_0x0(
+        dir.path(),
+        &[
+            "serve",
+            "--public-bind",
+            &public_addr.to_string(),
+            "--public-origin",
+            "ftp://invalid",
+        ],
+        &[("DATABASE_URL", "postgres://user:fixture@127.0.0.1:1/db")],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("public: origin"),
+        "expected validation error, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(TcpListener::bind(public_addr).is_ok());
+
+    let missing_data = dir.path().join("does-not-exist-data");
+    let missing_scratch = dir.path().join("does-not-exist-scratch");
+    let offline = run_0x0(
+        dir.path(),
+        &[
+            "check",
+            "--storage-root",
+            missing_data.to_str().unwrap(),
+            "--storage-scratch",
+            missing_scratch.to_str().unwrap(),
+        ],
+        &[("DATABASE_URL", "postgres://user:fixture@127.0.0.1:1/db")],
+    );
+    assert!(offline.status.success());
+    assert!(!missing_data.exists());
+    assert!(!missing_scratch.exists());
+}
