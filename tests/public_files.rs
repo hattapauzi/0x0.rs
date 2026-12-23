@@ -308,10 +308,14 @@ async fn exact_path_first(pool: PgPool) {
         assert_eq!(resp.status, 404, "{path}");
         assert_error_headers(&resp);
     }
-    // Root currently serves POST uploads only (GET / is added in Task 6).
+    // Root serves negotiated plain-text instructions by default.
     let root_get = raw_request(server.addr, "GET", "/", &[]).await;
-    assert_eq!(root_get.status, 405);
-    assert!(root_get.header("allow").is_some_and(|v| v.contains("POST")));
+    assert_eq!(root_get.status, 200);
+    assert_eq!(
+        root_get.header("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(root_get.header("vary"), Some("Accept"));
 
     // Restricted expired tombstone: wrong spellings MUST return 404 before 451!
     let (tomb, _) = publish_file(&catalog, b"secret-blocked", "doc.Tar.GZ", ".Tar.GZ").await;

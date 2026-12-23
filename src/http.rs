@@ -3,6 +3,9 @@ mod files;
 #[cfg(test)]
 mod files_tests;
 mod headers;
+mod home;
+#[cfg(test)]
+mod home_tests;
 mod multipart;
 mod upload;
 #[cfg(test)]
@@ -34,7 +37,14 @@ pub struct PublicState {
 
 pub fn public(state: PublicState) -> Router {
     Router::new()
-        .route("/", post(upload::upload).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/",
+            get(home::index)
+                .options(home::options)
+                .merge(post(upload::upload).layer(DefaultBodyLimit::disable())),
+        )
+        .route("/assets/public.css", get(home::css))
+        .route("/assets/upload.js", get(home::js))
         .fallback(public_dispatch)
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)

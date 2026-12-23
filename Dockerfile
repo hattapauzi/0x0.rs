@@ -5,6 +5,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY templates ./templates
+COPY assets ./assets
 COPY migrations ./migrations
 
 RUN cargo build --locked --release

@@ -168,7 +168,7 @@ fn json_error_body(code: u16, message: &str) -> String {
 
 /// Returns `true` only when `Accept` explicitly prefers `text/html` over `text/plain`.
 /// Ties, absent, malformed, or wildcard-only headers default to plain text.
-fn prefers_html(accept: Option<&HeaderValue>) -> bool {
+pub(crate) fn prefers_html(accept: Option<&HeaderValue>) -> bool {
     let Some(raw) = accept.and_then(|v| v.to_str().ok()) else {
         return false;
     };
