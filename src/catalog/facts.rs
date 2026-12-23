@@ -59,13 +59,15 @@ impl FileFacts {
         self.revision.is_none() || matches!(self.class, ByteClass::Legacy(_))
     }
 
-    /// Returns `true` when facts do not establish safe inline presentation.
+    /// Returns `true` when facts alone cannot establish safe inline presentation.
+    /// Note that `ByteClass::Format(_)` still requires an explicit HTTP inline
+    /// allowlist; no byte signature alone permits inline display.
     pub fn download_only(&self) -> bool {
         self.is_legacy() || matches!(self.class, ByteClass::Binary)
     }
 }
 
-struct EncodedFacts<'a> {
+pub(super) struct EncodedFacts<'a> {
     revision: i32,
     byte_kind: &'static str,
     byte_class: &'a str,
@@ -94,7 +96,7 @@ fn is_valid_format_token(token: &str) -> bool {
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
 }
 
-fn encode_facts(facts: &FileFacts) -> Result<EncodedFacts<'_>, Error> {
+pub(super) fn encode_facts(facts: &FileFacts) -> Result<EncodedFacts<'_>, Error> {
     let revision = facts
         .revision
         .filter(|&rev| rev > 0)
@@ -103,7 +105,7 @@ fn encode_facts(facts: &FileFacts) -> Result<EncodedFacts<'_>, Error> {
     let byte_class = match &facts.class {
         ByteClass::Legacy(_) => return Err(Error::Input),
         ByteClass::Text => {
-            if facts.kind != ByteKind::Text {
+            if facts.kind != ByteKind::Text || facts.media.is_some() {
                 return Err(Error::Input);
             }
             "text"
@@ -253,6 +255,9 @@ pub(super) fn decode_facts(coarse_kind: Option<&str>, db: DbFacts) -> Result<Fil
         }
         Some(_) => return Err(Error::Integrity),
     };
+    if matches!(class, ByteClass::Text) && media.is_some() {
+        return Err(Error::Integrity);
+    }
     Ok(FileFacts {
         kind,
         class,
@@ -329,4 +334,39 @@ impl Catalog {
         tx.commit().await?;
         Ok(())
     }
+}
+
+pub(super) async fn verify_generation_facts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    generation: uuid::Uuid,
+    expected: &FileFacts,
+) -> Result<(), Error> {
+    use sqlx::Row;
+
+    let row = sqlx::query(
+        "SELECT revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms
+         FROM fhost.generation_facts
+         WHERE generation = $1
+         FOR SHARE",
+    )
+    .bind(generation)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Input)?;
+    let actual = decode_facts(
+        None,
+        DbFacts {
+            revision: row.try_get("revision")?,
+            byte_kind: row.try_get("byte_kind")?,
+            byte_class: row.try_get("byte_class")?,
+            media_kind: row.try_get("media_kind")?,
+            media_width: row.try_get("media_width")?,
+            media_height: row.try_get("media_height")?,
+            media_duration_ms: row.try_get("media_duration_ms")?,
+        },
+    )?;
+    if actual != *expected {
+        return Err(Error::Input);
+    }
+    Ok(())
 }

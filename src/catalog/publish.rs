@@ -6,12 +6,17 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use super::{Catalog, Error, Staged};
+use super::{
+    Catalog, Error, Staged,
+    facts::{FileFacts, encode_facts, verify_generation_facts},
+};
 use crate::{
+    names::is_prohibited_extension,
     retention::{Retention, later},
     storage::StoreError,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalName {
     basename: String,
     extension: String,
@@ -24,6 +29,14 @@ impl CanonicalName {
             basename: basename.into(),
             extension: extension.into(),
         }
+    }
+
+    pub fn basename(&self) -> &str {
+        &self.basename
+    }
+
+    pub fn extension(&self) -> &str {
+        &self.extension
     }
 }
 
@@ -75,11 +88,50 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
     ) -> Result<Link, Error> {
+        self.publish_with_facts(staged, name, kind, policy, None)
+            .await
+    }
+
+    /// Publish a staged upload using inspected [`FileFacts`] verified for that exact generation.
+    ///
+    /// Rejects legacy or malformed facts, prohibited extensions (defense in depth),
+    /// and facts that do not match the row persisted in `fhost.generation_facts` for
+    /// `staged`'s generation. On deduplication, the winning generation's facts are
+    /// preserved and never overwritten.
+    pub async fn publish_inspected(
+        &self,
+        staged: Staged,
+        name: CanonicalName,
+        facts: FileFacts,
+        policy: Retention,
+    ) -> Result<Link, Error> {
+        if !Arc::ptr_eq(&self.origin, &staged.origin) {
+            return Err(Error::Stale);
+        }
+        if facts.is_legacy() || is_prohibited_extension(&name.extension) {
+            return Err(Error::Input);
+        }
+        encode_facts(&facts)?;
+        self.publish_with_facts(staged, name, facts.kind, policy, Some(&facts))
+            .await
+    }
+
+    async fn publish_with_facts(
+        &self,
+        staged: Staged,
+        name: CanonicalName,
+        kind: ByteKind,
+        policy: Retention,
+        expected_facts: Option<&FileFacts>,
+    ) -> Result<Link, Error> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
             return Err(Error::Stale);
         }
         for _ in 0..ATTEMPTS {
-            match self.publish_attempt(&staged, &name, kind, policy).await {
+            match self
+                .publish_attempt(&staged, &name, kind, policy, expected_facts)
+                .await
+            {
                 Err(Error::Conflict) => continue,
                 result => return result,
             }
@@ -93,6 +145,7 @@ impl Catalog {
         name: &CanonicalName,
         kind: ByteKind,
         policy: Retention,
+        expected_facts: Option<&FileFacts>,
     ) -> Result<Link, Error> {
         let digest = staged.digest.as_slice();
         let size = staged.size as i64;
@@ -158,6 +211,9 @@ impl Catalog {
             .await?;
         if lease.is_none_or(|lease| lease <= now) {
             return Err(Error::Stale);
+        }
+        if let Some(expected) = expected_facts {
+            verify_generation_facts(&mut tx, staged.generation, expected).await?;
         }
         if blocked || restricted {
             return Err(Error::Restricted);

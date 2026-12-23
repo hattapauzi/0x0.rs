@@ -1,10 +1,12 @@
 mod cleanup;
 mod facts;
 mod ingest;
+mod inspect;
 mod publish;
 mod read;
 
 pub use facts::{ByteClass, FileFacts, MediaFacts};
+pub use inspect::InspectError;
 pub use publish::{ByteKind, CanonicalName, Link};
 pub use read::{Opened, Resolved};
 
