@@ -1,0 +1,112 @@
+mod ingest;
+
+use std::{fmt, time::Duration};
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::storage::{Store, StoreError};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub bytes: u64,
+    pub idle: Duration,
+    pub total: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            bytes: 536_870_912,
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Catalog {
+    pool: PgPool,
+    store: Store,
+    limits: Limits,
+    stage_lease_ms: i64,
+}
+
+impl Catalog {
+    pub fn new(pool: PgPool, store: Store, limits: Limits) -> Result<Self, Error> {
+        let stage_lease_ms = ingest::stage_lease_ms(limits.total).ok_or(Error::Unavailable)?;
+        if limits.bytes == 0
+            || limits.bytes > i64::MAX as u64
+            || limits.idle.is_zero()
+            || limits.total.is_zero()
+            || std::time::Instant::now().checked_add(limits.idle).is_none()
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(Self {
+            pool,
+            store,
+            limits,
+            stage_lease_ms,
+        })
+    }
+}
+
+pub struct Staged {
+    generation: Uuid,
+    owner_token: Uuid,
+    digest: [u8; 32],
+    size: u64,
+}
+
+impl Staged {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Empty,
+    TooLarge,
+    Timeout,
+    Input,
+    Unavailable,
+    Stale,
+    Integrity,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "empty input",
+            Self::TooLarge => "input exceeds size limit",
+            Self::Timeout => "stage timed out",
+            Self::Input => "input failed",
+            Self::Unavailable => "catalog or storage unavailable",
+            Self::Stale => "stage lease lost",
+            Self::Integrity => "object integrity verification failed",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<StoreError> for Error {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Integrity | StoreError::Absent => Self::Integrity,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
