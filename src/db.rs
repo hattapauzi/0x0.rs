@@ -18,19 +18,23 @@ pub async fn connect(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
 
 pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
     let mut conn = PgConnection::connect_with(&pool.connect_options()).await?;
-    let result = MIGRATOR.run(&mut conn).await;
+    let result = match sqlx::query("SET search_path TO public")
+        .execute(&mut conn)
+        .await
+    {
+        Ok(_) => MIGRATOR.run(&mut conn).await,
+        Err(err) => Err(err.into()),
+    };
     let _ = conn.close().await;
     result
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn ready(pool: &PgPool) -> bool {
     tokio::time::timeout(Duration::from_secs(2), check_ready(pool))
         .await
         .unwrap_or(false)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 async fn check_ready(pool: &PgPool) -> bool {
     let Ok(mut conn) = pool.acquire().await else {
         return false;
@@ -172,5 +176,30 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn repeat_migrations_ignore_fhost_search_path(pool: PgPool) {
+        let fhost_first = connect(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", "fhost,public")]),
+        )
+        .await
+        .unwrap();
+        migrate(&fhost_first).await.unwrap();
+        migrate(&fhost_first).await.unwrap();
+        assert!(ready(&fhost_first).await);
+        assert!(
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT to_regclass('fhost._sqlx_migrations')::text"
+            )
+            .fetch_one(&fhost_first)
+            .await
+            .unwrap()
+            .is_none()
+        );
+        fhost_first.close().await;
     }
 }
