@@ -1,3 +1,4 @@
+mod cleanup;
 mod ingest;
 mod publish;
 mod read;

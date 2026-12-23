@@ -5,6 +5,7 @@ mod tests;
 use std::{
     fmt,
     ops::Range,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -78,7 +79,8 @@ impl Store {
         })
     }
 
-    /// The caller configures the builder for a private bucket.
+    /// The caller must configure a private bucket with a lifecycle rule to abort
+    /// stale incomplete multipart uploads (including sessions lost in a crash).
     pub fn s3(builder: AmazonS3Builder) -> Result<Self, StoreError> {
         let backend = builder.build().map_err(|_| StoreError::Unavailable)?;
         Ok(Self {
@@ -143,6 +145,19 @@ impl Store {
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<(), StoreError> {
+        if let Some(root) = self.local_root.clone() {
+            return spawn_blocking(move || {
+                remove_owned(&root.join(partial_key(id)))?;
+                remove_owned(&root.join(key(id)))?;
+                match std::fs::File::open(root.join("private")) {
+                    Ok(dir) => dir.sync_all().map_err(|_| StoreError::Unavailable),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err(StoreError::Unavailable),
+                }
+            })
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        }
         match self.backend.delete(&ObjectPath::from(key(id))).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
@@ -150,8 +165,20 @@ impl Store {
     }
 }
 
-fn key(id: Uuid) -> String {
+pub(crate) fn key(id: Uuid) -> String {
     format!("private/{id}")
+}
+
+fn partial_key(id: Uuid) -> String {
+    format!("{}.partial", key(id))
+}
+
+fn remove_owned(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(StoreError::Unavailable),
+    }
 }
 
 pub struct Writer {
@@ -245,7 +272,8 @@ impl Drop for Writer {
         {
             // Drop can't await a remote abort; a bucket lifecycle rule is the fallback.
             runtime.spawn(async move {
-                let _ = upload.abort().await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), upload.abort()).await;
             });
         }
     }
@@ -290,9 +318,15 @@ impl LocalUpload {
         spawn_blocking(move || {
             let parent = root.join("private");
             std::fs::create_dir_all(&parent).map_err(|_| StoreError::Unavailable)?;
-            let (file, staging) = tempfile::NamedTempFile::new_in(parent)
-                .map_err(|_| StoreError::Unavailable)?
-                .into_parts();
+            let partial = root.join(partial_key(id));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&partial)
+                .map_err(|_| StoreError::Unavailable)?;
+            let staging =
+                tempfile::TempPath::try_from_path(partial).map_err(|_| StoreError::Unavailable)?;
             let destination = root.join(key(id));
             Ok(Self {
                 file: File::from_std(file),

@@ -30,7 +30,7 @@ pub async fn wait_for_blocker(pool: &PgPool, pid: i32) {
     }).await.unwrap();
 }
 
-// Only retrieval tests need an S3 HTTP fault endpoint.
+// Retrieval and recovery use a local S3 HTTP fault endpoint.
 #[allow(dead_code)]
 pub async fn s3_endpoint(router: axum::Router) -> (Store, tokio::task::JoinHandle<()>) {
     use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder};
@@ -42,6 +42,7 @@ pub async fn s3_endpoint(router: axum::Router) -> (Store, tokio::task::JoinHandl
         AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name("test-bucket")
+            .with_disable_bulk_delete(true)
             .with_region("us-east-1")
             .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(1)))
             .with_allow_http(true)
