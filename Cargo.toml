@@ -14,11 +14,12 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+getrandom = "0.4.4"
 num-bigint = "0.4.6"
 object_store = { version = "0.14.3", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10.9"
-sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono"] }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 toml = "1"

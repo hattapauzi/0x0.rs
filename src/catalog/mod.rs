@@ -1,4 +1,7 @@
 mod ingest;
+mod publish;
+
+pub use publish::{ByteKind, CanonicalName, Link};
 
 use std::{fmt, time::Duration};
 
@@ -78,6 +81,9 @@ pub enum Error {
     Unavailable,
     Stale,
     Integrity,
+    Restricted,
+    InvalidPolicy,
+    Conflict,
 }
 
 impl fmt::Display for Error {
@@ -90,6 +96,9 @@ impl fmt::Display for Error {
             Self::Unavailable => "catalog or storage unavailable",
             Self::Stale => "stage lease lost",
             Self::Integrity => "object integrity verification failed",
+            Self::Restricted => "publication restricted",
+            Self::InvalidPolicy => "invalid retention policy",
+            Self::Conflict => "catalog transaction conflict",
         })
     }
 }
@@ -106,7 +115,14 @@ impl From<StoreError> for Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Unavailable
+    fn from(error: sqlx::Error) -> Self {
+        match error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref()
+        {
+            Some("23505" | "40001") => Self::Conflict,
+            _ => Self::Unavailable,
+        }
     }
 }

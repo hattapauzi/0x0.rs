@@ -96,7 +96,7 @@ impl Store {
         };
         Ok(Writer {
             store: self.clone(),
-            path,
+            id,
             upload: Some(upload),
             part: BytesMut::new(),
             sent_part: false,
@@ -120,6 +120,28 @@ impl Store {
         Ok(checked_stream(result, span.end - span.start))
     }
 
+    pub(crate) async fn verify(
+        &self,
+        id: Uuid,
+        size: u64,
+        digest: [u8; 32],
+    ) -> Result<(), StoreError> {
+        let result = self.backend.get(&ObjectPath::from(key(id))).await?;
+        if result.meta.size != size {
+            return Err(StoreError::Integrity);
+        }
+        let mut stream = checked_stream(result, size);
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = stream.try_next().await? {
+            hasher.update(&chunk);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != digest {
+            return Err(StoreError::Integrity);
+        }
+        Ok(())
+    }
+
     pub async fn delete(&self, id: Uuid) -> Result<(), StoreError> {
         match self.backend.delete(&ObjectPath::from(key(id))).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -134,7 +156,7 @@ fn key(id: Uuid) -> String {
 
 pub struct Writer {
     store: Store,
-    path: ObjectPath,
+    id: Uuid,
     upload: Option<Upload>,
     part: BytesMut,
     sent_part: bool,
@@ -183,20 +205,7 @@ impl Writer {
             }
         }
 
-        let result = self.store.backend.get(&self.path).await?;
-        if result.meta.size != size {
-            return Err(StoreError::Integrity);
-        }
-        let mut stream = checked_stream(result, size);
-        let mut hasher = Sha256::new();
-        while let Some(chunk) = stream.try_next().await? {
-            hasher.update(&chunk);
-        }
-        let actual: [u8; 32] = hasher.finalize().into();
-        if actual != digest {
-            return Err(StoreError::Integrity);
-        }
-        Ok(())
+        self.store.verify(self.id, size, digest).await
     }
 
     pub async fn abort(mut self) -> Result<(), StoreError> {
