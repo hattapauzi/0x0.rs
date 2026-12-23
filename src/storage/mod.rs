@@ -158,6 +158,15 @@ impl Writer {
     /// Complete the private object, then verify bytes read from storage, not from the input.
     /// The reserved generation remains the catalog's responsibility if verification fails.
     pub async fn finish(mut self, size: u64, digest: [u8; 32]) -> Result<(), StoreError> {
+        self.finish_in_place(size, digest).await
+    }
+
+    // The catalog keeps the writer available for a bounded abort if completion fails.
+    pub(crate) async fn finish_in_place(
+        &mut self,
+        size: u64,
+        digest: [u8; 32],
+    ) -> Result<(), StoreError> {
         if !self.part.is_empty() || !self.sent_part {
             self.send_part().await?;
         }
@@ -191,7 +200,10 @@ impl Writer {
     }
 
     pub async fn abort(mut self) -> Result<(), StoreError> {
-        match self.upload.as_mut().unwrap() {
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(());
+        };
+        match upload {
             Upload::Local(_) => {
                 let Some(Upload::Local(local)) = self.upload.take() else {
                     unreachable!()

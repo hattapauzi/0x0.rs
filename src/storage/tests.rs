@@ -243,3 +243,73 @@ async fn remote_stream_skips_empty_frames_but_checks_length() {
         assert_eq!(stream.next().await, None);
     }
 }
+
+#[sqlx::test]
+async fn stage_awaits_abort_after_final_part_failure(pool: sqlx::PgPool) {
+    use crate::catalog::{Catalog, Error, Limits};
+    use axum::{
+        Router,
+        http::{Method, StatusCode, Uri},
+        routing::any,
+    };
+    use std::time::Duration;
+    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+    let abort_started = Arc::new(Notify::new());
+    let abort_release = Arc::new(Notify::new());
+    let router = Router::new().fallback(any({
+        let abort_started = Arc::clone(&abort_started);
+        let abort_release = Arc::clone(&abort_release);
+        move |method: Method, uri: Uri, body: Bytes| async move {
+            match (method, uri.query()) {
+                (Method::POST, Some("uploads=")) => (
+                    StatusCode::OK,
+                    "<InitiateMultipartUploadResult><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>",
+                ),
+                (Method::PUT, Some("partNumber=1&uploadId=upload-id")) => {
+                    assert_eq!(body.as_ref(), b"last part");
+                    (StatusCode::FORBIDDEN, "")
+                }
+                (Method::DELETE, Some("uploadId=upload-id")) => {
+                    abort_started.notify_one();
+                    abort_release.notified().await;
+                    (StatusCode::NO_CONTENT, "")
+                }
+                _ => panic!("unexpected multipart request"),
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .with_skip_signature(true),
+    )
+    .unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let input = stream::iter([Ok(Bytes::from_static(b"last part"))]).boxed();
+    let mut stage = Box::pin(catalog.stage(input));
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            result = &mut stage => panic!("stage returned before abort: {:?}", result.err()),
+            () = abort_started.notified() => {}
+        }
+        assert!(futures_util::poll!(&mut stage).is_pending());
+        abort_release.notify_one();
+        assert!(matches!(stage.await, Err(Error::Unavailable)));
+    })
+    .await
+    .unwrap();
+    let state = sqlx::query_scalar::<_, String>("SELECT state FROM fhost.generations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending");
+    server.abort();
+}

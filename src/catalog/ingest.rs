@@ -88,11 +88,10 @@ impl Catalog {
             digest: hasher.finalize().into(),
             size,
         };
-        writer
-            .take()
-            .unwrap()
-            .finish(staged.size, staged.digest)
+        writer_ref
+            .finish_in_place(staged.size, staged.digest)
             .await?;
+        *writer = None;
         self.mark_verified(&staged).await?;
         Ok(staged)
     }
