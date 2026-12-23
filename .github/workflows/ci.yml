@@ -52,6 +52,11 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: cargo test --locked
 
+      - name: Run private S3 storage contract
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: bash tests/storage-s3.sh
+
   licenses:
     name: Dependency policy and license check
     runs-on: ubuntu-latest

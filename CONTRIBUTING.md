@@ -29,7 +29,7 @@ CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --versio
 
 ## Local Verification
 
-Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; pass `DATABASE_URL` inline only to `cargo test --locked` rather than storing `.env` or exposing it to `clippy`/`build`:
+Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; supply `DATABASE_URL` only to test commands rather than storing `.env` or exposing it to `clippy`/`build`:
 
 ```bash
 cargo fmt --all -- --check
@@ -40,6 +40,19 @@ cargo deny --version
 cargo deny check
 bash tests/compose.sh
 ```
+
+### Storage parity and recovery
+
+With `DATABASE_URL` set to the disposable SQLx test database URL, run:
+
+```bash
+cargo test --locked --test storage_contract # local parity
+cargo test --locked --test recovery        # lease, cancellation and delayed-deletion races
+bash tests/storage-s3.sh                    # same storage contract against private S3
+bash tests/storage-s3.sh --memory           # Linux: 16 MiB baseline, then 512 MiB + one-byte overflow
+```
+
+The S3 harness needs a local Docker daemon, OpenSSL, and curl with SigV4 support. It runs an Apache-2.0 RustFS fixture by image digest, generates test-only credentials, and removes its own container and volume. It creates a fresh private, never-versioned bucket, installs and verifies an incomplete-multipart abort rule, checks that the configured principal gets `404` (not `403`) for a signed HEAD on a known-absent key, and checks that anonymous GET is denied for an existing key. Do not substitute a real bucket or production database. The S3 tests are explicitly selected: selecting them without the fixture fails rather than skips. The memory run reads peak RSS from each test process, not Cargo or the storage server; its input reuses one 256 KiB buffer.
 
 Verify the negative license policy check (disallowed license must fail with `error[rejected]`):
 

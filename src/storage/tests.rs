@@ -37,6 +37,38 @@ async fn private_round_trip() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires the private fixture from tests/storage-s3.sh"]
+async fn private_s3_round_trip() {
+    let required = |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .expect("missing private S3 fixture; run bash tests/storage-s3.sh")
+    };
+    let endpoint = required("STORAGE_S3_ENDPOINT");
+    assert!(
+        matches!(
+            endpoint
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok()),
+            Some(1..)
+        ),
+        "S3 fixture must use HTTP on a loopback port"
+    );
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("storage-contract")
+            .with_region("us-east-1")
+            .with_access_key_id(required("STORAGE_S3_ACCESS"))
+            .with_secret_access_key(required("STORAGE_S3_SECRET"))
+            .with_allow_http(true),
+    )
+    .unwrap();
+    private_round_trip_contract(&store).await;
+}
+
 async fn private_round_trip_contract(store: &Store) {
     const BOUNDARY: u64 = 8 * 1024 * 1024;
     let id = Uuid::new_v4();
