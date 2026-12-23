@@ -71,7 +71,9 @@ jobs:
         run: cargo deny --version
 
       - name: Run cargo-deny policy checks
-        run: cargo deny check
+        run: |
+          test -f deny.toml
+          cargo deny check
 
       - name: Verify negative license rejection
         run: |
@@ -83,7 +85,10 @@ jobs:
             cat "$scratch/result"
             exit 1
           fi
-          grep -Fq 'error[rejected]' "$scratch/result"
+          if ! grep -Fq 'error[rejected]' "$scratch/result"; then
+            cat "$scratch/result"
+            exit 1
+          fi
 
   compose:
     name: Docker Compose smoke test

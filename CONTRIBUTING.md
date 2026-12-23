@@ -29,13 +29,13 @@ CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --versio
 
 ## Local Verification
 
-Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes:
+Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; pass `DATABASE_URL` inline only to `cargo test --locked` rather than storing `.env` or exposing it to `clippy`/`build`:
 
 ```bash
 cargo fmt --all -- --check
 env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- -D warnings
 env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
-cargo test --locked
+DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost cargo test --locked
 cargo deny --version
 cargo deny check
 bash tests/compose.sh
@@ -52,8 +52,12 @@ Verify the negative license policy check (disallowed license must fail with `err
   trap 'rm -f "$scratch/deny.toml" "$scratch/result"; rmdir "$scratch"' EXIT
   printf '[licenses]\nversion = 2\nallow = []\n' > "$scratch/deny.toml"
   if cargo deny --color never --config "$scratch/deny.toml" check licenses >"$scratch/result" 2>&1; then
+    cat "$scratch/result"
     exit 1
   fi
-  grep -Fq 'error[rejected]' "$scratch/result"
+  if ! grep -Fq 'error[rejected]' "$scratch/result"; then
+    cat "$scratch/result"
+    exit 1
+  fi
 )
 ```
