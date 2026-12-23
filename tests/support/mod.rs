@@ -113,12 +113,13 @@ impl S3Fixture {
         .unwrap()
     }
 
-    fn get(&self, suffix: &str, signed: bool) -> (u16, String) {
+    fn get(&self, suffix: &str, signed: bool, query: Option<&str>) -> (u16, String) {
         use std::{
             io::Write,
             process::{Command, Stdio},
         };
-        let mut command = Command::new("curl")
+        let mut command = Command::new("curl");
+        command
             .args([
                 "-q",
                 "--silent",
@@ -133,9 +134,11 @@ impl S3Fixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
-            .args(["--config", "-"])
-            .spawn()
-            .expect("run fixture curl");
+            .args(["--config", "-"]);
+        if let Some(query) = query {
+            command.args(["--get", "--data-urlencode", query]);
+        }
+        let mut command = command.spawn().expect("run fixture curl");
         if signed {
             writeln!(
                 command.stdin.take().unwrap(),
@@ -154,18 +157,49 @@ impl S3Fixture {
         (status.parse().unwrap(), body.to_owned())
     }
 
-    pub fn has_upload(&self, id: uuid::Uuid) -> bool {
-        let (status, body) = self.get(&format!("?uploads&prefix=private%2F{id}"), true);
+    pub fn upload_id(&self, id: uuid::Uuid) -> Option<String> {
+        let (status, body) = self.get(&format!("?uploads&prefix=private%2F{id}"), true, None);
         assert_eq!(status, 200);
         assert!(
             body.contains("ListMultipartUploadsResult"),
             "expected multipart inventory"
         );
-        body.contains(&format!("<Key>private/{id}</Key>"))
+        body.split("<Upload>").skip(1).find_map(|entry| {
+            let (upload, _) = entry.split_once("</Upload>").expect("multipart entry");
+            upload
+                .contains(&format!("<Key>private/{id}</Key>"))
+                .then(|| {
+                    let (_, upload_id) = upload.split_once("<UploadId>").expect("upload ID");
+                    upload_id
+                        .split_once("</UploadId>")
+                        .expect("upload ID end")
+                        .0
+                        .to_owned()
+                })
+        })
+    }
+
+    pub fn assert_first_part(&self, id: uuid::Uuid, upload_id: &str, size: u64) {
+        let (status, body) = self.get(
+            &format!("/private/{id}"),
+            true,
+            Some(&format!("uploadId={upload_id}")),
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("ListPartsResult"));
+        let mut parts = body.split("<Part>").skip(1);
+        let (part, _) = parts
+            .next()
+            .expect("uploaded part")
+            .split_once("</Part>")
+            .expect("part end");
+        assert!(part.contains("<PartNumber>1</PartNumber>"));
+        assert!(part.contains(&format!("<Size>{size}</Size>")));
+        assert!(parts.next().is_none());
     }
 
     pub fn assert_private(&self, id: uuid::Uuid) {
-        let (status, _) = self.get(&format!("/private/{id}"), false);
+        let (status, _) = self.get(&format!("/private/{id}"), false, None);
         assert!(
             matches!(status, 401 | 403),
             "anonymous GET was not denied: {status}"

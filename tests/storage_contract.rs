@@ -131,7 +131,7 @@ async fn multipart_recovery(
         .unwrap();
         seen.push(id);
         if let Some(fixture) = fixture {
-            assert!(fixture.has_upload(id));
+            fixture.assert_first_part(id, &fixture.upload_id(id).expect("multipart upload"), PART);
         }
         if canceled {
             drop(writing);
@@ -140,7 +140,7 @@ async fn multipart_recovery(
             assert_eq!(writing.await.err(), Some(Error::Input));
             if let Some(fixture) = fixture {
                 assert!(
-                    !fixture.has_upload(id),
+                    fixture.upload_id(id).is_none(),
                     "signaled failure left an incomplete upload"
                 );
             }
@@ -343,4 +343,108 @@ async fn local_stream_memory(pool: PgPool) {
 #[ignore = "Linux memory measurement with private fixture; see CONTRIBUTING.md"]
 async fn s3_stream_memory(pool: PgPool) {
     memory_contract(pool, S3Fixture::from_env().store()).await;
+}
+
+#[sqlx::test]
+async fn s3_cancel_during_multipart_completion(pool: PgPool) {
+    use axum::{
+        Router,
+        http::{Method, StatusCode, Uri},
+        response::IntoResponse,
+        routing::any,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let root = Arc::new(tempfile::tempdir().unwrap());
+    std::fs::create_dir(root.path().join("private")).unwrap();
+    let completing = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completed = Arc::new(Notify::new());
+    let aborted = Arc::new(Notify::new());
+    let router = Router::new().fallback(any({
+        let (root, completing, release, completed, aborted) = (root.clone(), completing.clone(), release.clone(), completed.clone(), aborted.clone());
+        move |method: Method, uri: Uri, body: Bytes| async move {
+            let path = root.path().join(uri.path().strip_prefix("/test-bucket/").unwrap());
+            let content = "<CompleteMultipartUploadResult><ETag>fixture</ETag></CompleteMultipartUploadResult>";
+            match (method, uri.query()) {
+                (Method::POST, Some("uploads=")) => (StatusCode::OK, "<InitiateMultipartUploadResult><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>").into_response(),
+                (Method::PUT, Some("partNumber=1&uploadId=upload-id")) => {
+                    assert_eq!(body.as_ref(), b"abc");
+                    (StatusCode::OK, [("etag", "\"fixture\"")]).into_response()
+                }
+                (Method::POST, Some("uploadId=upload-id")) => {
+                    // The accepted server operation survives disconnect and can race a successful abort.
+                    let operation = tokio::spawn(async move {
+                        completing.notify_one();
+                        release.notified().await;
+                        std::fs::write(path, b"abc").unwrap();
+                        completed.notify_one();
+                    });
+                    operation.await.unwrap();
+                    (StatusCode::OK, content).into_response()
+                }
+                (Method::DELETE, Some("uploadId=upload-id")) => {
+                    aborted.notify_one();
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                (Method::HEAD, None) if path.is_file() => (StatusCode::OK, [
+                    ("content-length", "3"), ("etag", "\"fixture\""),
+                    ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+                ]).into_response(),
+                (Method::HEAD, None) => StatusCode::NOT_FOUND.into_response(),
+                (Method::DELETE, None) => {
+                    std::fs::remove_file(path).unwrap();
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => panic!("unexpected multipart request"),
+            }
+        }
+    }));
+    let (store, server) = support::s3_endpoint(router).await;
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let mut stage = Box::pin(catalog.stage(stream::iter([Ok(Bytes::from_static(b"abc"))]).boxed()));
+    timeout(WAIT, async {
+        tokio::select! {
+            _ = &mut stage => panic!("stage returned before completion was released"),
+            _ = completing.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    drop(stage);
+    timeout(WAIT, aborted.notified()).await.unwrap();
+    let key: String = sqlx::query_scalar(
+        "SELECT storage_key FROM fhost.generations WHERE state = 'pending' AND digest IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key = root.path().join(key);
+    let due = || {
+        sqlx::query("UPDATE fhost.generations SET lease_until = clock_timestamp()").execute(&pool)
+    };
+    due().await.unwrap();
+    assert!(catalog.reconcile_one().await.unwrap());
+    assert!(!key.exists());
+    release.notify_one();
+    timeout(WAIT, completed.notified()).await.unwrap();
+    assert!(key.is_file());
+    due().await.unwrap();
+    assert!(catalog.reconcile_one().await.unwrap());
+    assert!(!key.exists());
+    due().await.unwrap();
+    assert!(
+        catalog.reconcile_one().await.unwrap(),
+        "ambiguous completion needs recurring sweeps"
+    );
+    assert!(!catalog.reconcile_one().await.unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fhost.links")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    server.abort();
 }

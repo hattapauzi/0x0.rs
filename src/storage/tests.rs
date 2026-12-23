@@ -278,10 +278,20 @@ async fn remote_stream_skips_empty_frames_but_checks_length() {
 
 #[sqlx::test]
 async fn stage_awaits_abort_after_final_part_failure(pool: sqlx::PgPool) {
+    stage_awaits_abort_after_remote_failure(pool, false).await;
+}
+
+#[sqlx::test]
+async fn stage_preserves_ambiguity_after_completion_failure(pool: sqlx::PgPool) {
+    stage_awaits_abort_after_remote_failure(pool, true).await;
+}
+
+async fn stage_awaits_abort_after_remote_failure(pool: sqlx::PgPool, completing: bool) {
     use crate::catalog::{Catalog, Error, Limits};
     use axum::{
         Router,
         http::{Method, StatusCode, Uri},
+        response::IntoResponse,
         routing::any,
     };
     use std::time::Duration;
@@ -300,15 +310,19 @@ async fn stage_awaits_abort_after_final_part_failure(pool: sqlx::PgPool) {
                 ),
                 (Method::PUT, Some("partNumber=1&uploadId=upload-id")) => {
                     assert_eq!(body.as_ref(), b"last part");
+                    if completing {
+                        return (StatusCode::OK, [("etag", "\"fixture\"")]).into_response();
+                    }
                     (StatusCode::FORBIDDEN, "")
                 }
+                (Method::POST, Some("uploadId=upload-id")) if completing => (StatusCode::FORBIDDEN, ""),
                 (Method::DELETE, Some("uploadId=upload-id")) => {
                     abort_started.notify_one();
                     abort_release.notified().await;
                     (StatusCode::NO_CONTENT, "")
                 }
                 _ => panic!("unexpected multipart request"),
-            }
+            }.into_response()
         }
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -338,11 +352,13 @@ async fn stage_awaits_abort_after_final_part_failure(pool: sqlx::PgPool) {
     })
     .await
     .unwrap();
-    let state = sqlx::query_scalar::<_, String>("SELECT state FROM fhost.generations")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let (state, sweep_pending): (String, bool) =
+        sqlx::query_as("SELECT state, sweep_pending FROM fhost.generations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(state, "pending");
+    assert_eq!(sweep_pending, completing);
     server.abort();
 }
 

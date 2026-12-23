@@ -416,3 +416,63 @@ async fn corrupt_generation_cannot_refresh_alias(pool: PgPool) {
         assert_eq!(expiry(&pool, &link.id).await, link.expires_ms);
     }
 }
+
+#[sqlx::test]
+async fn missing_staged_object_cannot_become_authoritative(pool: PgPool) {
+    let (root, catalog) = catalog(&pool, Limits::default());
+    let mut original = None;
+    for repairing in [false, true] {
+        if repairing {
+            let link = submit(&catalog, "first", ".txt", FIXED).await.unwrap();
+            let (generation, key): (uuid::Uuid, String) = sqlx::query_as(
+                "SELECT generation, storage_key FROM fhost.generations WHERE state = 'present'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            tokio::fs::remove_file(root.path().join(key)).await.unwrap();
+            original = Some((generation, link));
+        }
+        let staged = stage(&catalog).await;
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT storage_key FROM fhost.generations WHERE state = 'verified'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let key = keys
+            .into_iter()
+            .map(|key| root.path().join(key))
+            .find(|path| path.is_file())
+            .unwrap();
+        tokio::fs::remove_file(key).await.unwrap();
+        assert_eq!(
+            publish(&catalog, staged, "new", ".txt", Retention::Permanent)
+                .await
+                .unwrap_err(),
+            Error::Integrity
+        );
+        let pointer: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT generation FROM fhost.payloads")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(
+            pointer,
+            original.as_ref().map(|(generation, _)| *generation)
+        );
+        let links: Vec<String> = sqlx::query_scalar("SELECT id FROM fhost.links")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            links,
+            original
+                .as_ref()
+                .map(|(_, link)| link.id.clone())
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+}

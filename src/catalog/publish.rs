@@ -100,15 +100,15 @@ impl Catalog {
             "SELECT generation FROM fhost.payloads JOIN fhost.generations USING (digest, generation)
              WHERE digest = $1 AND state = 'present' AND zone = 'ordinary'",
         ).bind(digest).fetch_optional(&self.pool).await?;
-        let verified = if let Some(generation) = observed {
-            tokio::time::timeout(
-                self.limits.total,
-                self.store.verify(generation, staged.size, staged.digest),
-            )
-            .await
-            .unwrap_or(Err(StoreError::Unavailable))
+        let existing = match observed {
+            Some(generation) => self.verify_for_publish(generation, staged).await,
+            None => Err(StoreError::Absent),
+        };
+        let use_candidate = existing == Err(StoreError::Absent);
+        let storage_check = if use_candidate {
+            self.verify_for_publish(staged.generation, staged).await
         } else {
-            Ok(())
+            existing
         };
 
         let mut tx = self.pool.begin().await?;
@@ -168,6 +168,7 @@ impl Catalog {
         if current != observed {
             return Err(Error::Conflict);
         }
+        storage_check?;
         let deadline = policy
             .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
             .map_err(|_| Error::InvalidPolicy)?;
@@ -183,20 +184,18 @@ impl Catalog {
         .execute(&mut *tx)
         .await?;
 
-        match (current, verified) {
-            (Some(_), Ok(())) => mark_deleting(&mut tx, staged.generation, now).await?,
-            (missing, Ok(()) | Err(StoreError::Absent)) => {
-                if let Some(missing) = missing {
-                    mark_deleting(&mut tx, missing, now).await?;
-                }
-                sqlx::query("UPDATE fhost.generations SET state = 'present' WHERE generation = $1")
-                    .bind(staged.generation)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("UPDATE fhost.payloads SET generation = $2, size = $3, kind = COALESCE(kind, $4) WHERE digest = $1")
-                    .bind(digest).bind(staged.generation).bind(size).bind(kind.as_str()).execute(&mut *tx).await?;
+        if use_candidate {
+            if let Some(missing) = current {
+                mark_deleting(&mut tx, missing, now).await?;
             }
-            (_, Err(error)) => return Err(error.into()),
+            sqlx::query("UPDATE fhost.generations SET state = 'present' WHERE generation = $1")
+                .bind(staged.generation)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE fhost.payloads SET generation = $2, size = $3, kind = COALESCE(kind, $4) WHERE digest = $1")
+                .bind(digest).bind(staged.generation).bind(size).bind(kind.as_str()).execute(&mut *tx).await?;
+        } else {
+            mark_deleting(&mut tx, staged.generation, now).await?;
         }
 
         let alias: Option<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -240,6 +239,19 @@ impl Catalog {
             extension: name.extension.clone(),
             expires_ms,
         })
+    }
+
+    async fn verify_for_publish(
+        &self,
+        generation: Uuid,
+        staged: &Staged,
+    ) -> Result<(), StoreError> {
+        tokio::time::timeout(
+            self.limits.total,
+            self.store.verify(generation, staged.size, staged.digest),
+        )
+        .await
+        .unwrap_or(Err(StoreError::Unavailable))
     }
 }
 

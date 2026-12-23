@@ -143,7 +143,7 @@ impl Catalog {
                 WHERE generation = $1 AND delete_token = $2 FOR UPDATE
              )
              UPDATE fhost.generations g SET state = 'absent', delete_token = NULL, delete_failures = 0,
-                sweep_pending = g.state = 'deleting' OR g.digest IS NULL,
+                sweep_pending = g.sweep_pending AND (g.state = 'deleting' OR g.digest IS NULL),
                 lease_until = clock_timestamp() + CASE WHEN g.state = 'deleting' THEN $3::bigint
                     ELSE $4::bigint END * interval '1 millisecond'
              FROM owned WHERE g.generation = owned.generation AND owned.lease_until > clock_timestamp()",
@@ -151,8 +151,8 @@ impl Catalog {
         .bind(claim.generation).bind(claim.token)
         .bind(self.stage_lease_ms.max(SECOND_SWEEP_MIN_MS)).bind(INDETERMINATE_SWEEP_MS)
         .execute(&self.pool).await?;
-        // A pre-verification write can have an indeterminate remote outcome;
-        // keep re-sweeping its key even after a second successful deletion.
+        // Unless abort was confirmed before completion, pre-verification writes
+        // can have an indeterminate outcome even after a second deletion.
         if changed.rows_affected() == 0 {
             return Err(Error::Stale);
         }

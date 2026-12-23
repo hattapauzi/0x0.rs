@@ -266,3 +266,41 @@ async fn simultaneous_fresh_migration(pool: PgPool) {
     let (_root, catalog) = catalog(&pool, Limits::default());
     assert_eq!(catalog.stage(chunks(&[b"x"])).await.unwrap().size(), 1);
 }
+
+#[sqlx::test]
+async fn confirmed_abort_needs_no_recurring_sweep(pool: PgPool) {
+    let (_root, catalog) = catalog(
+        &pool,
+        Limits {
+            bytes: 3,
+            ..Limits::default()
+        },
+    );
+    assert!(matches!(
+        catalog.stage(chunks(&[])).await,
+        Err(Error::Empty)
+    ));
+    assert!(matches!(
+        catalog.stage(chunks(&[b"abcd"])).await,
+        Err(Error::TooLarge)
+    ));
+    for _ in 0..2 {
+        sqlx::query("UPDATE fhost.generations SET lease_until = clock_timestamp()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        while catalog.reconcile_one().await.unwrap() {}
+    }
+    sqlx::query("UPDATE fhost.generations SET lease_until = clock_timestamp()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!catalog.reconcile_one().await.unwrap());
+    let retired: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.generations WHERE state = 'absent' AND NOT sweep_pending",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retired, 2);
+}

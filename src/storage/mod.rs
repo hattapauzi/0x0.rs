@@ -108,6 +108,7 @@ impl Store {
             upload: Some(upload),
             part: BytesMut::new(),
             sent_part: false,
+            completion_attempted: false,
         })
     }
 
@@ -200,6 +201,7 @@ pub struct Writer {
     upload: Option<Upload>,
     part: BytesMut,
     sent_part: bool,
+    completion_attempted: bool,
 }
 
 impl Writer {
@@ -232,6 +234,7 @@ impl Writer {
         if !self.part.is_empty() || !self.sent_part {
             self.send_part().await?;
         }
+        self.completion_attempted = true;
         match self.upload.as_mut().unwrap() {
             Upload::Local(_) => {
                 let Some(Upload::Local(local)) = self.upload.take() else {
@@ -246,6 +249,10 @@ impl Writer {
         }
 
         self.store.verify(self.id, size, digest).await
+    }
+
+    pub(crate) fn completion_attempted(&self) -> bool {
+        self.completion_attempted
     }
 
     pub async fn abort(mut self) -> Result<(), StoreError> {

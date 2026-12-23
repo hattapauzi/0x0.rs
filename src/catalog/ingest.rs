@@ -22,12 +22,32 @@ pub(super) fn stage_lease_ms(total: Duration) -> Option<i64> {
 impl Catalog {
     /// Reserve and verify a private object without making it visible.
     pub async fn stage(&self, mut input: ByteStream) -> Result<Staged, Error> {
+        let generation = Uuid::new_v4();
+        let owner_token = Uuid::new_v4();
         let mut writer = None;
-        let result = timeout(self.limits.total, self.stage_inner(&mut input, &mut writer))
-            .await
-            .unwrap_or(Err(Error::Timeout));
+        let result = timeout(
+            self.limits.total,
+            self.stage_inner(&mut input, &mut writer, generation, owner_token),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout));
         if let Some(writer) = writer {
-            let _ = timeout(ABORT, writer.abort()).await;
+            let completion_attempted = writer.completion_attempted();
+            let _ = timeout(ABORT, async {
+                if writer.abort().await.is_ok() && !completion_attempted {
+                    // A successful abort cannot rule out an already attempted completion.
+                    sqlx::query(
+                        "UPDATE fhost.generations SET sweep_pending = false
+                         WHERE generation = $1 AND owner_token = $2 AND state = 'pending'",
+                    )
+                    .bind(generation)
+                    .bind(owner_token)
+                    .execute(&self.pool)
+                    .await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await;
         }
         result
     }
@@ -36,9 +56,9 @@ impl Catalog {
         &self,
         input: &mut ByteStream,
         writer: &mut Option<Writer>,
+        generation: Uuid,
+        owner_token: Uuid,
     ) -> Result<Staged, Error> {
-        let generation = Uuid::new_v4();
-        let owner_token = Uuid::new_v4();
         // The committed row remains the recovery record even if an object operation
         // is canceled or completes after the caller stops waiting.
         sqlx::query(
