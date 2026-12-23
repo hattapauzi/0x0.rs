@@ -89,7 +89,7 @@ fn final_extension(extension: &str) -> &str {
     }
 }
 
-fn generate_nonce() -> String {
+pub(super) fn generate_nonce() -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("CSPRNG failure generating CSP nonce");
@@ -101,7 +101,7 @@ fn generate_nonce() -> String {
     out
 }
 
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     if bytes < 1024 {

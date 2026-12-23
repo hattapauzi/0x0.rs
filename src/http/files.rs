@@ -1,3 +1,8 @@
+#[path = "csv.rs"]
+pub(crate) mod csv;
+#[cfg(test)]
+#[path = "csv_tests.rs"]
+mod csv_tests;
 #[path = "diagram.rs"]
 pub(crate) mod diagram;
 #[path = "preview.rs"]
@@ -77,6 +82,10 @@ pub async fn serve_file(
     // when verified non-legacy ByteClass::Text matches a safe extension allowlist.
     // Excessive input/output, cooperative timeout, or invalid UTF-8 fall back cleanly
     // to attachment download; authorization and storage failures propagate immediately.
+    if surface == Surface::Canonical && preview::choose(&resolved) == preview::Representation::Csv {
+        return csv::page(&resolved, is_head);
+    }
+
     if surface == Surface::Canonical
         && matches!(
             preview::choose(&resolved),
@@ -206,14 +215,14 @@ pub async fn serve_file(
     builder.body(body).expect("valid file response")
 }
 
-fn is_exact_raw_path(path: &str) -> bool {
+pub(crate) fn is_exact_raw_path(path: &str) -> bool {
     !path.is_empty()
         && !path.bytes().any(|b| {
             matches!(b, b'%' | b'/' | b'\\' | b'\0' | b'?' | b'#') || b < 0x20 || b == 0x7f
         })
 }
 
-fn options_response() -> Response {
+pub(crate) fn options_response() -> Response {
     Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(header::ALLOW, ALLOW_FILE_METHODS)
@@ -225,7 +234,7 @@ fn options_response() -> Response {
         .expect("valid OPTIONS response")
 }
 
-fn not_modified(etag: HeaderValue) -> Response {
+pub(crate) fn not_modified(etag: HeaderValue) -> Response {
     Response::builder()
         .status(StatusCode::NOT_MODIFIED)
         .header(header::CACHE_CONTROL, "no-cache")
@@ -253,7 +262,7 @@ pub(crate) fn error_response(
     }
 }
 
-fn map_catalog_error(
+pub(crate) fn map_catalog_error(
     error: CatalogError,
     accept: Option<&HeaderValue>,
     surface: Surface,

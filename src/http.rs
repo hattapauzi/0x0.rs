@@ -14,7 +14,7 @@ mod upload_tests;
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{DefaultBodyLimit, Request, State},
     http::{Method, StatusCode, Uri, header},
     middleware::Next,
@@ -23,7 +23,7 @@ use axum::{
 };
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
-use zero_host::catalog::Catalog;
+use zero_host::{catalog::Catalog, csv::CsvCache};
 
 use crate::{config::PublicSettings, db};
 
@@ -36,6 +36,7 @@ pub struct PublicState {
 }
 
 pub fn public(state: PublicState) -> Router {
+    let csv_cache = Arc::new(CsvCache::new(state.settings.scratch_dir().to_path_buf()));
     Router::new()
         .route(
             "/",
@@ -52,9 +53,15 @@ pub fn public(state: PublicState) -> Router {
             "/assets/vendor/mermaid/mermaid.min.js",
             get(files::diagram::mermaid_js),
         )
+        .route("/assets/grid.js", get(grid_js))
         .fallback(public_dispatch)
+        .layer(Extension(csv_cache))
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
+}
+
+async fn grid_js() -> Response {
+    home::static_asset("text/javascript; charset=utf-8", files::csv::GRID_JS)
 }
 
 fn surface_for_path(raw_path: &str) -> errors::Surface {
@@ -92,7 +99,11 @@ async fn enforce_uri_length(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Response {
+async fn public_dispatch(
+    State(state): State<PublicState>,
+    Extension(csv_cache): Extension<Arc<CsvCache>>,
+    req: Request,
+) -> Response {
     // Drop the request body immediately before awaiting catalog/storage I/O.
     let (head, _body) = req.into_parts();
     let (surface, rest) = {
@@ -121,6 +132,9 @@ async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Resp
             );
         }
     };
+    if surface == errors::Surface::Csv {
+        return files::csv::serve(&state, &csv_cache, &rest, head).await;
+    }
     files::serve_file(&state, &rest, surface, head).await
 }
 

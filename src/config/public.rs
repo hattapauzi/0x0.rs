@@ -179,6 +179,14 @@ impl PublicSettings {
         Ok(())
     }
 
+    pub fn scratch_dir(&self) -> &Path {
+        match &self.storage {
+            StorageSettings::Local { scratch, .. } | StorageSettings::S3 { scratch, .. } => {
+                scratch.as_path()
+            }
+        }
+    }
+
     pub fn catalog(&self, pool: PgPool) -> Result<Catalog, ConfigError> {
         self.validate()?;
         let store = match &self.storage {

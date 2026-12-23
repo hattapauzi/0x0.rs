@@ -96,7 +96,7 @@ pub async fn js() -> Response {
     static_asset("text/javascript; charset=utf-8", UPLOAD_JS)
 }
 
-fn static_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
+pub(crate) fn static_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
