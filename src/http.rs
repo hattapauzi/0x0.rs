@@ -1,11 +1,16 @@
+mod multipart;
+mod upload;
+#[cfg(test)]
+mod upload_tests;
+
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
@@ -24,7 +29,9 @@ pub struct PublicState {
 }
 
 pub fn public(state: PublicState) -> Router {
-    Router::new().with_state(state)
+    Router::new()
+        .route("/", post(upload::upload).layer(DefaultBodyLimit::disable()))
+        .with_state(state)
 }
 
 pub fn internal(pool: PgPool) -> Router {

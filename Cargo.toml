@@ -10,7 +10,7 @@ name = "0x0"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"

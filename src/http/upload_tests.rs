@@ -1,0 +1,716 @@
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use sqlx::{
+    PgPool,
+    types::chrono::{DateTime, Utc},
+};
+use tokio::{
+    sync::oneshot,
+    time::{sleep, timeout},
+};
+use tower::ServiceExt;
+use zero_host::{
+    catalog::{ByteKind, CanonicalName, Catalog, Limits},
+    retention::Retention,
+    storage::Store,
+};
+
+use super::{
+    PublicState,
+    multipart::{self, MultipartLimits},
+    public,
+    upload::UploadError,
+};
+
+const B: &str = "bound123";
+
+fn test_state(
+    pool: &PgPool,
+    max_bytes: u64,
+    retention: Retention,
+) -> (PublicState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let settings = crate::config::PublicSettings {
+        origin: "https://upload.example.test".into(),
+        ui: true,
+        max_bytes,
+        retention,
+        storage: crate::config::StorageSettings::Local {
+            root: data,
+            scratch: dir.path().join("scratch"),
+        },
+    };
+    let catalog = settings.catalog(pool.clone()).unwrap();
+    (
+        PublicState {
+            catalog,
+            settings: Arc::new(settings),
+        },
+        dir,
+    )
+}
+
+fn ct_header(value: &str) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    map.insert(header::CONTENT_TYPE, HeaderValue::from_str(value).unwrap());
+    map
+}
+
+fn form(filename: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("--{B}\r\n").as_bytes());
+    out.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n")
+            .as_bytes(),
+    );
+    out.extend_from_slice(payload);
+    out.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+    out
+}
+
+fn body_from_chunks(chunks: Vec<Result<Bytes, io::Error>>) -> Body {
+    Body::from_stream(stream::iter(chunks))
+}
+
+#[test]
+fn parse_boundary_strictness() {
+    assert_eq!(
+        multipart::parse_boundary(&ct_header("multipart/form-data; boundary=abc-123")).unwrap(),
+        "abc-123"
+    );
+    assert_eq!(
+        multipart::parse_boundary(&ct_header(r#"Multipart/Form-Data; Boundary="a b""#)).unwrap(),
+        "a b"
+    );
+    let max70 = "a".repeat(70);
+    assert_eq!(
+        multipart::parse_boundary(&ct_header(&format!(
+            "multipart/form-data; boundary={max70}"
+        )))
+        .unwrap(),
+        max70
+    );
+
+    let over70 = "a".repeat(71);
+    for bad in [
+        "",
+        "text/plain",
+        "multipart/form-data",
+        "multipart/form-data;",
+        "multipart/form-data; boundary=",
+        "multipart/form-data; boundary=\"\"",
+        "multipart/form-data; boundary=\"trailing \"",
+        "multipart/form-data; boundary=a; boundary=b",
+        "multipart/form-data; boundary=a; charset=utf-8",
+        "multipart/form-data; boundary=\"unclosed",
+        "multipart/form-data; boundary=bad@char",
+        "multipart/mixed; boundary=abc",
+        &format!("multipart/form-data; boundary={over70}"),
+    ] {
+        assert_eq!(
+            multipart::parse_boundary(&ct_header(bad)),
+            Err(UploadError::BadRequest),
+            "expected BadRequest for {bad:?}"
+        );
+    }
+
+    let mut dup = HeaderMap::new();
+    dup.append(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("multipart/form-data; boundary=a"),
+    );
+    dup.append(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("multipart/form-data; boundary=b"),
+    );
+    assert_eq!(
+        multipart::parse_boundary(&dup),
+        Err(UploadError::BadRequest)
+    );
+}
+
+#[sqlx::test]
+async fn exact_counter_boundaries_and_overflow_short_circuit(pool: PgPool) {
+    let (state, _dir) = test_state(&pool, 3, Retention::default());
+
+    let raw = form("a.txt", b"abc");
+    let framing_len = raw.len() as u64 - 3;
+    let header_len =
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\n".len();
+
+    let exact = MultipartLimits {
+        max_payload: 3,
+        max_framing: framing_len,
+        max_headers: header_len,
+        idle: Duration::from_secs(5),
+        total: Duration::from_secs(10),
+    };
+    let (staged, filename) =
+        multipart::receive_with_limits(Body::from(raw.clone()), B, &state.catalog, exact)
+            .await
+            .unwrap();
+    assert_eq!(staged.size(), 3);
+    assert_eq!(filename.as_deref(), Some(b"a.txt".as_slice()));
+
+    // Framing cap off by 1.
+    let tight_framing = MultipartLimits {
+        max_framing: framing_len - 1,
+        ..exact
+    };
+    assert_eq!(
+        multipart::receive_with_limits(Body::from(raw.clone()), B, &state.catalog, tight_framing)
+            .await
+            .err(),
+        Some(UploadError::TooLarge)
+    );
+
+    // Header cap off by 1.
+    let tight_headers = MultipartLimits {
+        max_headers: header_len - 1,
+        ..exact
+    };
+    assert_eq!(
+        multipart::receive_with_limits(Body::from(raw.clone()), B, &state.catalog, tight_headers)
+            .await
+            .err(),
+        Some(UploadError::TooLarge)
+    );
+
+    // Overlong header without terminator fails before buffering beyond cap.
+    let mut no_term = format!("--{B}\r\nX-Pad: ").into_bytes();
+    no_term.extend(std::iter::repeat_n(b'x', 200));
+    let tiny_hdr = MultipartLimits {
+        max_headers: 64,
+        max_framing: 1024,
+        ..exact
+    };
+    assert_eq!(
+        multipart::receive_with_limits(Body::from(no_term), B, &state.catalog, tiny_hdr)
+            .await
+            .err(),
+        Some(UploadError::TooLarge)
+    );
+
+    // Exact header length with EOF and no terminator -> BadRequest (400), not TooLarge.
+    let exact_no_term = format!("--{B}\r\nX-Pad: {}", "x".repeat(57)).into_bytes();
+    assert_eq!(exact_no_term.len(), format!("--{B}\r\n").len() + 64);
+    assert_eq!(
+        multipart::receive_with_limits(Body::from(exact_no_term), B, &state.catalog, tiny_hdr)
+            .await
+            .err(),
+        Some(UploadError::BadRequest)
+    );
+
+    // One-byte overflow aborts WITHOUT polling another chunk.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_clone = Arc::clone(&polls);
+    let prefix = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\n"
+    );
+    let overflow_stream = stream::unfold(0u8, move |step| {
+        let polls = Arc::clone(&polls_clone);
+        let prefix = prefix.clone();
+        async move {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(prefix)), 1)),
+                1 => Some((Ok(Bytes::from_static(b"abc")), 2)),
+                2 => Some((Ok(Bytes::from_static(b"d")), 3)),
+                _ => panic!("polled body after one-byte overflow (poll #{n})"),
+            }
+        }
+    });
+    assert_eq!(
+        multipart::receive_with_limits(
+            Body::from_stream(overflow_stream),
+            B,
+            &state.catalog,
+            MultipartLimits {
+                max_payload: 3,
+                max_framing: 1024,
+                max_headers: 1024,
+                idle: Duration::from_secs(5),
+                total: Duration::from_secs(10),
+            },
+        )
+        .await
+        .err(),
+        Some(UploadError::TooLarge)
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+
+    // One-byte overflow triggered when a partial delimiter prefix fails to match.
+    let polls2 = Arc::new(AtomicUsize::new(0));
+    let polls2_clone = Arc::clone(&polls2);
+    let prefix2 = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\n"
+    );
+    let prefix_overflow = stream::unfold(0u8, move |step| {
+        let polls = Arc::clone(&polls2_clone);
+        let prefix = prefix2.clone();
+        async move {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            match step {
+                0 => Some((Ok::<_, io::Error>(Bytes::from(prefix)), 1)),
+                1 => Some((Ok(Bytes::from_static(b"abc\r\n--")), 2)),
+                2 => Some((Ok(Bytes::from_static(b"x")), 3)),
+                _ => panic!("polled body after partial-boundary overflow (poll #{n})"),
+            }
+        }
+    });
+    assert_eq!(
+        multipart::receive_with_limits(
+            Body::from_stream(prefix_overflow),
+            B,
+            &state.catalog,
+            MultipartLimits {
+                max_payload: 3,
+                max_framing: 1024,
+                max_headers: 1024,
+                idle: Duration::from_secs(5),
+                total: Duration::from_secs(10),
+            },
+        )
+        .await
+        .err(),
+        Some(UploadError::TooLarge)
+    );
+    assert_eq!(polls2.load(Ordering::SeqCst), 3);
+}
+
+#[sqlx::test]
+async fn filename_bytes_and_rfc5987_and_header_rejections(pool: PgPool) {
+    let (state, _dir) = test_state(&pool, 1024, Retention::default());
+    let limits = MultipartLimits {
+        max_payload: 1024,
+        max_framing: 16 * 1024,
+        max_headers: 4 * 1024,
+        idle: Duration::from_secs(5),
+        total: Duration::from_secs(10),
+    };
+
+    // Non-UTF-8 raw filename bytes are preserved verbatim (never corrupted to U+FFFD).
+    let mut non_utf8 =
+        format!("--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"").into_bytes();
+    non_utf8.extend_from_slice(&[0xff, 0xfe, b'.', b't', b'x', b't']);
+    non_utf8.extend_from_slice(format!("\"\r\n\r\nhello\r\n--{B}--\r\n").as_bytes());
+    let (_staged, raw_name) =
+        multipart::receive_with_limits(Body::from(non_utf8.clone()), B, &state.catalog, limits)
+            .await
+            .unwrap();
+    assert_eq!(
+        raw_name.as_deref(),
+        Some(&[0xff, 0xfe, b'.', b't', b'x', b't'][..])
+    );
+
+    // End-to-end POST / rejects non-UTF-8 filename with 400 and leaks no raw bytes.
+    let resp = public(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(non_utf8))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+
+    // RFC 5987 filename* decoded properly.
+    let ext = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename*=UTF-8''hello%20world.txt\r\n\r\nhi\r\n--{B}--\r\n"
+    );
+    let (_staged, raw_name) =
+        multipart::receive_with_limits(Body::from(ext), B, &state.catalog, limits)
+            .await
+            .unwrap();
+    assert_eq!(raw_name.as_deref(), Some(b"hello world.txt".as_slice()));
+
+    // Matching filename and filename* accepted.
+    let same = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"; filename*=UTF-8''a.txt\r\n\r\nhi\r\n--{B}--\r\n"
+    );
+    let (_staged, raw_name) =
+        multipart::receive_with_limits(Body::from(same), B, &state.catalog, limits)
+            .await
+            .unwrap();
+    assert_eq!(raw_name.as_deref(), Some(b"a.txt".as_slice()));
+
+    // Syntax / conflict rejections.
+    let bad_forms = [
+        // Zero parts
+        format!("--{B}--\r\n"),
+        // Conflicting filename and filename*
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"; filename*=UTF-8''b.txt\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+        // Duplicate Content-Disposition header
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+        // Duplicate name param
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"; name=\"file\"\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+        // Unknown disposition param
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"; foo=\"bar\"\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+        // Content-Transfer-Encoding rejected
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--{B}--\r\n"
+        ),
+        // obs-fold rejected
+        format!(
+            "--{B}\r\nContent-Disposition: form-data;\r\n name=\"file\"\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+        // Bare LF in headers rejected
+        format!("--{B}\r\nContent-Disposition: form-data; name=\"file\"\n\nhi\r\n--{B}--\r\n"),
+        // Missing CRLF before garbage after closing boundary
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhi\r\n--{B}--garbage"
+        ),
+        // Wrong RFC 5987 charset
+        format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename*=ISO-8859-1''a.txt\r\n\r\nhi\r\n--{B}--\r\n"
+        ),
+    ];
+    for (i, case) in bad_forms.iter().enumerate() {
+        assert_eq!(
+            multipart::receive_with_limits(Body::from(case.clone()), B, &state.catalog, limits)
+                .await
+                .err(),
+            Some(UploadError::BadRequest),
+            "case {i} failed: {case:?}"
+        );
+    }
+
+    // Valid preamble, transport padding, and epilogue consumed to EOF.
+    let padded = format!(
+        "ignored preamble\r\n--{B} \t\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhi\r\n--{B}--\t \r\nepilogue bytes"
+    );
+    let (staged, raw_name) =
+        multipart::receive_with_limits(Body::from(padded), B, &state.catalog, limits)
+            .await
+            .unwrap();
+    assert_eq!(staged.size(), 2);
+    assert!(raw_name.is_none());
+
+    // Valid empty file with valid epilogue -> Empty (422).
+    let empty_ok = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\r\n--{B}--\r\nepilogue"
+    );
+    assert_eq!(
+        multipart::receive_with_limits(Body::from(empty_ok), B, &state.catalog, limits)
+            .await
+            .err(),
+        Some(UploadError::Empty)
+    );
+}
+
+#[sqlx::test]
+async fn stalled_tail_uses_single_deadline_and_disconnect_never_publishes(pool: PgPool) {
+    let (state, dir) = test_state(&pool, 1024, Retention::default());
+    let store = Store::local(&dir.path().join("data")).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let seeded = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"hello"))]).boxed())
+        .await
+        .unwrap();
+    let link = catalog
+        .publish(
+            seeded,
+            CanonicalName::new("a.txt", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 10 },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() + interval '1 day' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let initial_deadline: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let head = format!(
+        "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhello\r\n--{B}--\r\n"
+    );
+
+    // Trickle 1 epilogue byte every 60ms with idle=150ms, total=180ms:
+    // idle never fires, so ONLY a single total deadline causes Timeout.
+    let trickling = stream::unfold((0u8, head.clone()), |(step, head)| async move {
+        if step == 0 {
+            Some((Ok::<_, io::Error>(Bytes::from(head)), (1, String::new())))
+        } else {
+            sleep(Duration::from_millis(60)).await;
+            Some((Ok(Bytes::from_static(b"e")), (step + 1, head)))
+        }
+    });
+    let res = timeout(
+        Duration::from_secs(2),
+        multipart::receive_with_limits(
+            Body::from_stream(trickling),
+            B,
+            &state.catalog,
+            MultipartLimits {
+                max_payload: 1024,
+                max_framing: 16 * 1024,
+                max_headers: 4 * 1024,
+                idle: Duration::from_millis(150),
+                total: Duration::from_millis(180),
+            },
+        ),
+    )
+    .await
+    .expect("must time out under single deadline");
+    assert_eq!(res.err(), Some(UploadError::Timeout));
+
+    // Premature disconnect (stream error) inside epilogue returns BadRequest, not 503.
+    let err_tail = body_from_chunks(vec![
+        Ok(Bytes::from(head)),
+        Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+    ]);
+    assert_eq!(
+        multipart::receive_with_limits(
+            err_tail,
+            B,
+            &state.catalog,
+            MultipartLimits {
+                max_payload: 1024,
+                max_framing: 16 * 1024,
+                max_headers: 4 * 1024,
+                idle: Duration::from_secs(5),
+                total: Duration::from_secs(10),
+            },
+        )
+        .await
+        .err(),
+        Some(UploadError::BadRequest)
+    );
+
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 1);
+    let after_deadline: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_deadline, initial_deadline);
+}
+
+#[sqlx::test]
+async fn partial_boundary_prefixes_and_one_byte_chunks(pool: PgPool) {
+    let (state, _dir) = test_state(&pool, 1024, Retention::default());
+    let payload = format!("pre\r\n--{}\r\n--{}x\r\r\n--", &B[..4], &B[..6]);
+    let mut raw = format!(
+        "pre\r\n--{}\r\n--{}x\r\n--{B}\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n",
+        &B[..4],
+        &B[..6]
+    )
+    .into_bytes();
+    raw.extend_from_slice(payload.as_bytes());
+    raw.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+
+    let one_byte_chunks: Vec<Result<Bytes, io::Error>> =
+        raw.into_iter().map(|b| Ok(Bytes::from(vec![b]))).collect();
+    let (staged, _) = multipart::receive_with_limits(
+        body_from_chunks(one_byte_chunks),
+        B,
+        &state.catalog,
+        MultipartLimits {
+            max_payload: 1024,
+            max_framing: 16 * 1024,
+            max_headers: 4 * 1024,
+            idle: Duration::from_secs(5),
+            total: Duration::from_secs(10),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(staged.size(), payload.len() as u64);
+}
+
+#[sqlx::test]
+async fn cancel_while_db_lock_held_does_not_publish(pool: PgPool) {
+    let (state, dir) = test_state(&pool, 1024, Retention::default());
+    let data = dir.path().join("data");
+    let store = Store::local(&data).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+
+    // Seed an existing payload + alias with a known deadline.
+    let seeded = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"locked-body"))]).boxed())
+        .await
+        .unwrap();
+    let digest = seeded.digest();
+    let link = catalog
+        .publish(
+            seeded,
+            CanonicalName::new("seed.txt", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 10 },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() + interval '1 day' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let initial_deadline: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Hold FOR UPDATE lock on the payload row.
+    let mut locker = pool.begin().await.unwrap();
+    sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
+        .bind(digest.as_slice())
+        .fetch_one(&mut *locker)
+        .await
+        .unwrap();
+
+    let body = form("new.txt", b"locked-body");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={B}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let app = public(state);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_clone = Arc::clone(&cancelled);
+
+    let upload_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_rx => {
+                cancelled_clone.store(true, Ordering::SeqCst);
+                None
+            }
+            resp = app.oneshot(req) => Some(resp.unwrap()),
+        }
+    });
+
+    // Wait until a backend query is blocked on our lock (deterministic instead of blind sleep).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "upload never blocked on DB lock"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cancel client while DB lock is held, then release the lock.
+    cancel_tx.send(()).unwrap();
+    assert!(upload_task.await.unwrap().is_none());
+    assert!(cancelled.load(Ordering::SeqCst));
+    locker.rollback().await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "cancelled upload must not create a new alias");
+    let after_deadline: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_deadline, initial_deadline,
+        "deadline must remain unchanged"
+    );
+}
+
+#[sqlx::test]
+async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
+    let (state, _dir) = test_state(&pool, 1024, Retention::default());
+
+    let resp = public(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("secret-name.exe", b"not-a-pe")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("secret-name"));
+
+    // Public router still exposes none of the internal routes.
+    for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
+        let resp = public(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
