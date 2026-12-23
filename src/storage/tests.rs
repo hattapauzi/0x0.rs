@@ -1,0 +1,176 @@
+use super::*;
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use uuid::Uuid;
+
+#[tokio::test]
+async fn private_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::local(root.path()).unwrap();
+    private_round_trip_contract(&store).await;
+
+    // Corrupt an already-written part without changing its length. Hashing
+    // only the original input instead of reading back storage would miss it.
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::local(root.path()).unwrap();
+    let id = Uuid::new_v4();
+    let mut writer = store.begin(id).await.unwrap();
+    let data = Bytes::from(vec![b'a'; 8 * 1024 * 1024]);
+    let digest = Sha256::digest(&data).into();
+    let size = data.len() as u64;
+    writer.push(data).await.unwrap();
+    assert!(!root.path().join(key(id)).exists());
+    let staged: Vec<_> = root.path().join("private").read_dir().unwrap().collect();
+    assert_eq!(staged.len(), 1);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(staged.into_iter().next().unwrap().unwrap().path())
+        .unwrap()
+        .write_all(b"b")
+        .unwrap();
+    assert_eq!(
+        writer.finish(size, digest).await,
+        Err(StoreError::Integrity)
+    );
+}
+
+async fn private_round_trip_contract(store: &Store) {
+    const BOUNDARY: u64 = 8 * 1024 * 1024;
+    let id = Uuid::new_v4();
+    assert_eq!(key(id), format!("private/{id}"));
+    let mut data = vec![b'a'; BOUNDARY as usize];
+    data.extend_from_slice(b"bc");
+    let digest = Sha256::digest(&data).into();
+    let mut writer = store.begin(id).await.unwrap();
+    writer.push(Bytes::from(data)).await.unwrap();
+    writer.finish(BOUNDARY + 2, digest).await.unwrap();
+
+    assert_eq!(read(store, id, BOUNDARY - 1..BOUNDARY + 2).await, b"abc");
+    assert_eq!(read(store, id, BOUNDARY + 1..BOUNDARY + 2).await, b"c");
+    for (start, end) in [(1, 1), (2, 1)] {
+        assert!(matches!(
+            store.range(id, start..end).await,
+            Err(StoreError::InvalidRange)
+        ));
+    }
+    store.delete(id).await.unwrap();
+    store.delete(id).await.unwrap();
+    assert!(matches!(
+        store.range(id, 0..1).await,
+        Err(StoreError::Absent)
+    ));
+
+    for (size, expected_bytes) in [(2, b"a"), (1, b"b")] {
+        let id = Uuid::new_v4();
+        let mut writer = store.begin(id).await.unwrap();
+        writer.push(Bytes::from_static(b"a")).await.unwrap();
+        assert_eq!(
+            writer
+                .finish(size, Sha256::digest(expected_bytes).into())
+                .await,
+            Err(StoreError::Integrity)
+        );
+        store.delete(id).await.unwrap();
+    }
+
+    let id = Uuid::new_v4();
+    let mut writer = store.begin(id).await.unwrap();
+    writer.push(Bytes::from_static(b"aborted")).await.unwrap();
+    writer.abort().await.unwrap();
+    assert!(matches!(
+        store.range(id, 0..1).await,
+        Err(StoreError::Absent)
+    ));
+}
+
+async fn read(store: &Store, id: Uuid, span: std::ops::Range<u64>) -> Vec<u8> {
+    store
+        .range(id, span)
+        .await
+        .unwrap()
+        .try_fold(Vec::new(), |mut out, chunk| async move {
+            out.extend_from_slice(&chunk);
+            Ok(out)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn scratch_is_bounded() {
+    let root = tempfile::tempdir().unwrap();
+    let chunk = || Ok(Bytes::from_static(b"ab"));
+    let mut scratch =
+        Scratch::materialize(root.path(), stream::iter([chunk(), chunk()]).boxed(), 4)
+            .await
+            .unwrap();
+    assert_eq!(scratch.file_mut().read_u8().await.unwrap(), b'a');
+    scratch.file_mut().seek(SeekFrom::Start(0)).await.unwrap();
+    let mut data = Vec::new();
+    scratch.file_mut().read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, b"abab");
+    use std::os::unix::fs::PermissionsExt;
+    let mut entries = root.path().read_dir().unwrap();
+    let permissions = entries
+        .next()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .permissions();
+    assert_eq!(permissions.mode() & 0o077, 0);
+    assert!(entries.next().is_none());
+    drop(scratch);
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+    let input = stream::iter([chunk(), chunk(), Ok(Bytes::from_static(b"!"))]);
+    assert!(matches!(
+        Scratch::materialize(root.path(), input.boxed(), 4).await,
+        Err(StoreError::TooLarge)
+    ));
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+    let input = stream::iter([chunk(), Err(StoreError::Unavailable)]);
+    assert!(matches!(
+        Scratch::materialize(root.path(), input.boxed(), 4).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+    let input = stream::iter([chunk()]).chain(stream::pending());
+    let mut pending = Box::pin(Scratch::materialize(root.path(), input.boxed(), 4));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+    drop(pending);
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn storage_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::local(root.path()).unwrap();
+    let id = Uuid::new_v4();
+    assert!(matches!(
+        store.range(id, 0..1).await,
+        Err(StoreError::Absent)
+    ));
+    store.delete(id).await.unwrap();
+    store.delete(id).await.unwrap();
+
+    use object_store::Error;
+    use std::io::{Error as IoError, ErrorKind};
+    let denied = Error::PermissionDenied {
+        path: "private path".into(),
+        source: IoError::from(ErrorKind::PermissionDenied).into(),
+    };
+    let timeout = Error::Generic {
+        store: "remote service",
+        source: IoError::from(ErrorKind::TimedOut).into(),
+    };
+    for error in [denied, timeout] {
+        assert_eq!(StoreError::from(error), StoreError::Unavailable);
+    }
+}
