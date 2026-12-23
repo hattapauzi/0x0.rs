@@ -1,3 +1,11 @@
+#[path = "preview.rs"]
+pub(crate) mod preview;
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod preview_tests;
+#[path = "text.rs"]
+pub(crate) mod text;
+
 use std::io;
 
 use axum::{
@@ -58,9 +66,47 @@ pub async fn serve_file(
     };
 
     // Step 3 (representation eligibility):
-    // In Task 5 only canonical and /download/ serve attachments; /raw/, /thumb/, /csv/ return 404.
+    // Only canonical and /download/ are served here; /raw/, /thumb/, /csv/ return 404.
     if !matches!(surface, Surface::Canonical | Surface::Download) {
         return error_response(PublicError::NotFound, accept, surface, is_head);
+    }
+
+    // Step 4: On canonical routes, render bounded text / sanitized Markdown previews
+    // when verified non-legacy ByteClass::Text matches a safe extension allowlist.
+    // Excessive input/output, cooperative timeout, or invalid UTF-8 fall back cleanly
+    // to attachment download; authorization and storage failures propagate immediately.
+    if surface == Surface::Canonical
+        && matches!(
+            preview::choose(&resolved),
+            preview::Representation::Text | preview::Representation::Markdown
+        )
+    {
+        match text::render(&resolved, &state.catalog).await {
+            Ok(safe) => return preview::page(&resolved, &safe, is_head),
+            Err(text::PreviewError::Restricted) => {
+                return error_response(PublicError::Restricted, accept, surface, is_head);
+            }
+            Err(text::PreviewError::NotFound) => {
+                return error_response(PublicError::NotFound, accept, surface, is_head);
+            }
+            Err(text::PreviewError::Unavailable) => {
+                return error_response(
+                    PublicError::Unavailable("service temporarily unavailable", RETRY_AFTER_SECS),
+                    accept,
+                    surface,
+                    is_head,
+                );
+            }
+            Err(text::PreviewError::Integrity) => {
+                return error_response(PublicError::Integrity, accept, surface, is_head);
+            }
+            Err(
+                text::PreviewError::TooLarge
+                | text::PreviewError::Timeout
+                | text::PreviewError::InvalidUtf8
+                | text::PreviewError::Unsupported,
+            ) => {}
+        }
     }
 
     let etag = headers::etag(&resolved.cache_version, surface, "attachment");
