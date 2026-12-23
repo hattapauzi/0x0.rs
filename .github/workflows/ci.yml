@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust format, lint, offline build and tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fhost
+          POSTGRES_DB: fhost
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U fhost -d fhost"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint offline without database URL
+        run: env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build offline without database URL
+        run: env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
+
+      - name: Run unit and PostgreSQL integration tests
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: cargo test --locked
+
+  licenses:
+    name: Dependency policy and license check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+
+      - name: Verify cargo-deny version
+        run: cargo deny --version
+
+      - name: Run cargo-deny policy checks
+        run: cargo deny check
+
+      - name: Verify negative license rejection
+        run: |
+          set -eu
+          scratch=$(mktemp -d)
+          trap 'rm -f "$scratch/deny.toml" "$scratch/result"; rmdir "$scratch"' EXIT
+          printf '[licenses]\nversion = 2\nallow = []\n' > "$scratch/deny.toml"
+          if cargo deny --color never --config "$scratch/deny.toml" check licenses >"$scratch/result" 2>&1; then
+            cat "$scratch/result"
+            exit 1
+          fi
+          grep -Fq 'error[rejected]' "$scratch/result"
+
+  compose:
+    name: Docker Compose smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Compose smoke test
+        run: bash tests/compose.sh

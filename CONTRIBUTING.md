@@ -1,0 +1,59 @@
+# Contributing to 0x0.rs
+
+This project is licensed under the MIT License (see [LICENSE](LICENSE)). All contributions must preserve clean MIT provenance and pass both automated CI checks and human provenance review.
+
+## Provenance and Independent Authorship Gate
+
+Before approving or merging any pull request, reviewers must verify and record evidence for:
+
+1. **Independent authorship:** All source code, configuration, documentation, build scripts, and packaging must be authored independently. Do not copy, reuse, or translate code, templates, fixtures, or service unit files from EUPL-1.2-licensed projects or other incompatible sources.
+2. **Fixture origin:** Test fixtures and sample inputs must be synthetic and disposable, created specifically for the test suite without real user data, third-party copyrighted material, or real credentials.
+3. **Third-party licenses and notices:** Any new or updated Rust crate in `Cargo.lock` must use a reviewed, MIT-compatible SPDX license explicitly listed in `deny.toml` (no blanket exceptions). Changes to `deny.toml` require reviewing `cargo deny list --layout crate`.
+4. **Runtime container image audit:** `Dockerfile` builds on `debian:bookworm-slim`, installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), and drops privileges to `10001:10001`. Reviewers must audit any addition or change to OS packages (including `ca-certificates` and `curl`) or base images for license compatibility, minimal package footprint, and notice obligations.
+5. **Secret hygiene:** Never commit `.env` files or credentials, and never expose database URIs or passwords in `argv`, logs, diagnostics, or container layers.
+
+## What `cargo-deny` Does and Does Not Verify
+
+CI runs `cargo-deny` (`0.22.3`) against `deny.toml` to verify resolved `Cargo.lock` advisories, yanked crates, banned wildcards, crate sources (crates.io only), and SPDX license metadata.
+
+`cargo-deny` **cannot** verify:
+
+- **Human provenance or independent authorship** (it does not detect copied or translated logic).
+- **Non-Rust OS packages or container base images** installed in `Dockerfile` (such as `ca-certificates` and `curl`).
+- **Runtime configuration, secret handling, or network/privilege boundaries** (tested separately via Rust tests and `tests/compose.sh`).
+- **Upstream manifest accuracy** if a third-party crate misdeclares its SPDX metadata relative to its actual `LICENSE` text.
+
+## `cargo-deny` Version Pin (`0.22.3`)
+
+CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --version 0.22.3 --locked`). Older `0.18.x` releases (such as `0.18.5`) fail to parse current RustSec advisories that use CVSS 4.0 (e.g., `RUSTSEC-2026-0552`, `unsupported CVSS version: 4.0`). Note that in `0.22.3`, `--config` is a top-level flag placed before `check`.
+
+## Local Verification
+
+Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes:
+
+```bash
+cargo fmt --all -- --check
+env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- -D warnings
+env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
+cargo test --locked
+cargo deny --version
+cargo deny check
+bash tests/compose.sh
+```
+
+Verify the negative license policy check (disallowed license must fail with `error[rejected]`):
+
+```bash
+(
+  set -eu
+  test -f deny.toml
+  cargo deny check licenses
+  scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/deny.toml" "$scratch/result"; rmdir "$scratch"' EXIT
+  printf '[licenses]\nversion = 2\nallow = []\n' > "$scratch/deny.toml"
+  if cargo deny --color never --config "$scratch/deny.toml" check licenses >"$scratch/result" 2>&1; then
+    exit 1
+  fi
+  grep -Fq 'error[rejected]' "$scratch/result"
+)
+```
