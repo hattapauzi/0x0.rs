@@ -415,7 +415,13 @@ async fn v03_upgrade_readiness(pool: PgPool) {
     }
 
     let v03_migrator = Migrator::new(v03_dir.path()).await.unwrap();
-    v03_migrator.run(&pool).await.unwrap();
+    // A database user named fhost would otherwise look for the history inside the new schema.
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET search_path TO public")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    v03_migrator.run(&mut *conn).await.unwrap();
 
     // Seed sample v0.3 data to ensure 0006/0007 upgrade cleanly over live rows.
     let gen_id = uuid::Uuid::new_v4();
@@ -449,7 +455,8 @@ async fn v03_upgrade_readiness(pool: PgPool) {
     .unwrap();
 
     // Apply remaining v0.4 migrations (0006..=0007).
-    sqlx::migrate!().run(&pool).await.unwrap();
+    sqlx::migrate!().run(&mut *conn).await.unwrap();
+    drop(conn);
 
     let staff = Staff::new(pool.clone());
     let admin_id = staff
