@@ -60,7 +60,7 @@
       host.setAttribute('data-diagram-state', 'fallback');
       return;
     }
-    if (!hasStrictSandboxSupport()) {
+    if (!hasStrictSandboxSupport() || window.originAgentCluster !== true) {
       host.setAttribute('data-diagram-state', 'fallback');
       return;
     }
@@ -140,7 +140,7 @@
         return;
       }
       if (data.type === 'diagram-ready') {
-        if (!hasOnlyKeys(data, ['type']) || sentSource) {
+        if (!hasOnlyKeys(data, ['type', 'isolated']) || data.isolated !== true || sentSource) {
           fallback();
           return;
         }

@@ -103,6 +103,7 @@ test('standalone .mmd renders inside opaque-origin sandbox="allow-scripts" ifram
   expect(headers['x-content-type-options']).toBe('nosniff');
   expect(headers['referrer-policy']).toBe('no-referrer');
   expect(headers['x-robots-tag']).toBe('noindex');
+  expect(headers['origin-agent-cluster']).toBe('?1');
 
   const csp = headers['content-security-policy'] ?? '';
   expect(csp.startsWith("default-src 'none'; ")).toBe(true);
@@ -131,6 +132,7 @@ test('standalone .mmd renders inside opaque-origin sandbox="allow-scripts" ifram
   expect(frameResponses.length).toBeGreaterThanOrEqual(1);
   const fHeaders = frameResponses[0].headers;
   expect(fHeaders['etag']).toBeUndefined();
+  expect(fHeaders['origin-agent-cluster']).toBe('?1');
   const fCsp = fHeaders['content-security-policy'] ?? '';
   expect(fCsp).toContain("default-src 'none'");
   expect(fCsp).toContain("img-src 'none'");
@@ -253,6 +255,7 @@ test('2 s timeout destroys iframe and shows escaped source fallback', async ({ p
   const host = page.locator('[data-diagram-host]');
   await expect(host).toHaveAttribute('data-diagram-state', 'fallback', { timeout: 5_000 });
   const elapsedMs = Date.now() - startedAt;
+  expect(elapsedMs).toBeGreaterThanOrEqual(1_800);
   expect(elapsedMs).toBeLessThan(3_500);
   await expect(page.locator('iframe')).toHaveCount(0);
   await expect(page.locator('pre.diagram-source')).toBeVisible();
@@ -436,5 +439,180 @@ test('forged postMessage events are ignored while loading and cannot inject SVG 
   await expect(host).toHaveAttribute('data-diagram-state', 'rendered', { timeout: 10_000 });
   await expect(host.locator('iframe')).toHaveCount(1);
   await expect(page.locator('svg')).toHaveCount(0);
+  expect(external).toEqual([]);
+});
+
+test('synchronous 5 s CPU spin inside diagram frame is interrupted by 2 s parent timer', async ({
+  page,
+  request,
+}) => {
+  const origin = server.origin;
+  const diagram = 'flowchart LR\n  A[Spin] --> B[<script>window.__pwned=11</script>]\n';
+  const canonicalUrl = await uploadFile(request, origin, 'spin.mmd', diagram, 'text/plain');
+
+  const { external } = await installNetworkFence(page, origin);
+  await page.route(`${origin}/assets/diagram-frame.js`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/javascript; charset=utf-8',
+      body: `
+        window.parent.postMessage({ type: 'diagram-ready', isolated: window.originAgentCluster === true }, '*');
+        window.addEventListener('message', function () {
+          const end = Date.now() + 5000;
+          while (Date.now() < end) {}
+          window.parent.postMessage({ type: 'diagram-status', status: 'ok', height: 200 }, '*');
+        });
+      `,
+    });
+  });
+
+  const startedAt = Date.now();
+  await page.goto(canonicalUrl, { waitUntil: 'domcontentloaded' });
+  const host = page.locator('[data-diagram-host]');
+  await expect(host).toHaveAttribute('data-diagram-state', 'fallback', { timeout: 5_000 });
+  const elapsedMs = Date.now() - startedAt;
+  expect(elapsedMs).toBeGreaterThanOrEqual(1_800);
+  expect(elapsedMs).toBeLessThan(3_500);
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.locator('pre.diagram-source')).toBeVisible();
+  await expect(page.locator('pre.diagram-source')).toContainText('<script>window.__pwned=11</script>');
+  await expect(page.locator('svg')).toHaveCount(0);
+  const pwned = await page.evaluate(() => (window as unknown as { __pwned?: unknown }).__pwned);
+  expect(pwned).toBeUndefined();
+  expect(external).toEqual([]);
+});
+
+test('missing agent-cluster isolation falls back immediately to escaped source without mounting iframe', async ({
+  page,
+  request,
+}) => {
+  const origin = server.origin;
+  const diagram = 'flowchart LR\n  A[NoOAC] --> B[<script>window.__pwned=12</script>]\n';
+  const canonicalUrl = await uploadFile(request, origin, 'nooac.mmd', diagram, 'text/plain');
+
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'originAgentCluster', {
+      configurable: true,
+      get() {
+        return false;
+      },
+    });
+  });
+
+  const { external } = await installNetworkFence(page, origin);
+  await page.goto(canonicalUrl, { waitUntil: 'load' });
+  await expect(page.locator('[data-diagram-host]')).toHaveAttribute('data-diagram-state', 'fallback');
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.locator('pre.diagram-source')).toBeVisible();
+  await expect(page.locator('pre.diagram-source')).toContainText('<script>window.__pwned=12</script>');
+  await expect(page.locator('svg')).toHaveCount(0);
+  const pwned = await page.evaluate(() => (window as unknown as { __pwned?: unknown }).__pwned);
+  expect(pwned).toBeUndefined();
+  expect(external).toEqual([]);
+});
+
+test('frame reporting isolated: false falls back immediately to escaped source', async ({
+  page,
+  request,
+}) => {
+  const origin = server.origin;
+  const diagram = 'flowchart LR\n  A[FrameNoOAC] --> B[End]\n';
+  const canonicalUrl = await uploadFile(request, origin, 'frame-nooac.mmd', diagram, 'text/plain');
+
+  const { external } = await installNetworkFence(page, origin);
+  await page.route(`${origin}/assets/diagram-frame.js`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/javascript; charset=utf-8',
+      body: "window.parent.postMessage({ type: 'diagram-ready', isolated: false }, '*');",
+    });
+  });
+
+  await page.goto(canonicalUrl, { waitUntil: 'load' });
+  await expect(page.locator('[data-diagram-host]')).toHaveAttribute('data-diagram-state', 'fallback', {
+    timeout: 5_000,
+  });
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.locator('pre.diagram-source')).toBeVisible();
+  await expect(page.locator('svg')).toHaveCount(0);
+  expect(external).toEqual([]);
+});
+
+test('diagram-frame sanitizer strips CDATA CSS url(), root SVG url(), and namespaced href', async ({
+  page,
+  request,
+}) => {
+  const origin = server.origin;
+  const diagram = 'flowchart LR\n  A[Sanitize] --> B[Done]\n';
+  const canonicalUrl = await uploadFile(request, origin, 'sanitize.mmd', diagram, 'text/plain');
+
+  const { external } = await installNetworkFence(page, origin);
+  await page.route(`${origin}/assets/vendor/mermaid/mermaid.min.js`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/javascript; charset=utf-8',
+      body: `
+        globalThis.mermaid = {
+          initialize() {},
+          async render() {
+            return {
+              svg: '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" fill="url(https://external.invalid/root.png)">' +
+                   '<style><![CDATA[@import url(https://external.invalid/c.css); .a { fill: url(https://external.invalid/bg.png); }]]></style>' +
+                   '<rect width="10" height="10" svg:href="https://external.invalid/ns" />' +
+                   '</svg>',
+            };
+          },
+        };
+      `,
+    });
+  });
+
+  await page.goto(canonicalUrl, { waitUntil: 'load' });
+  await expect(page.locator('[data-diagram-host]')).toHaveAttribute('data-diagram-state', 'rendered', {
+    timeout: 5_000,
+  });
+  const childFrame = page.frames().find((f) => f !== page.mainFrame());
+  expect(childFrame).toBeDefined();
+  const audit = await childFrame!.evaluate(() => {
+    const svg = document.querySelector('svg')!;
+    const style = svg.querySelector('style')!;
+    const rect = svg.querySelector('rect')!;
+    return {
+      rootFill: svg.getAttribute('fill') || '',
+      styleText: style.textContent || '',
+      rectNsHref: rect.getAttribute('svg:href') || '',
+    };
+  });
+  expect(audit.rootFill).not.toContain('external.invalid');
+  expect(audit.styleText).not.toContain('external.invalid');
+  expect(audit.styleText.toLowerCase()).not.toContain('@import');
+  expect(audit.rectNsHref).toBe('');
+  expect(external).toEqual([]);
+});
+
+test('diagram-frame rejects diagram-render messages with unexpected extra keys', async ({
+  page,
+  request,
+}) => {
+  const origin = server.origin;
+  const diagram = 'flowchart LR\n  A[ExtraKey] --> B[End]\n';
+  const canonicalUrl = await uploadFile(request, origin, 'extrakey.mmd', diagram, 'text/plain');
+
+  const { external } = await installNetworkFence(page, origin);
+  await page.route(`${origin}/assets/diagram.js`, async (route) => {
+    const resp = await route.fetch();
+    const body = (await resp.text()).replace(
+      "{ type: 'diagram-render', source: source }",
+      "{ type: 'diagram-render', source: source, extra: 1 }",
+    );
+    await route.fulfill({ response: resp, body });
+  });
+
+  await page.goto(canonicalUrl, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('[data-diagram-host]')).toHaveAttribute('data-diagram-state', 'fallback', {
+    timeout: 5_000,
+  });
+  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.locator('pre.diagram-source')).toBeVisible();
   expect(external).toEqual([]);
 });

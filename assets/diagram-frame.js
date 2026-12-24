@@ -64,12 +64,55 @@
       .replace(/url\(\s*(['"]?)(?!#)[^)]*\1\s*\)/gi, 'none');
   }
 
+  function hasOnlyKeys(obj, allowed) {
+    var keys = Object.keys(obj);
+    if (keys.length !== allowed.length) {
+      return false;
+    }
+    for (var i = 0; i < keys.length; i += 1) {
+      if (allowed.indexOf(keys[i]) === -1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sanitizeElementAttrs(el) {
+    var attrs = Array.prototype.slice.call(el.attributes || []);
+    for (var j = 0; j < attrs.length; j += 1) {
+      var attr = attrs[j];
+      var name = attr.name.toLowerCase();
+      var localName = (attr.localName || name).toLowerCase();
+      var value = attr.value || '';
+      if (
+        name.indexOf('on') === 0 ||
+        localName.indexOf('on') === 0 ||
+        BLOCKED_ATTRS.has(name) ||
+        BLOCKED_ATTRS.has(localName)
+      ) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'style' || localName === 'style') {
+        el.setAttribute(attr.name, stripUnsafeCss(value));
+        continue;
+      }
+      if (/url\(\s*['"]?(?!#)/i.test(value)) {
+        el.setAttribute(attr.name, stripUnsafeCss(value));
+      }
+    }
+  }
+
   function sanitizeSvgTree(node) {
     var children = Array.prototype.slice.call(node.childNodes);
     for (var i = 0; i < children.length; i += 1) {
       var child = children[i];
       if (child.nodeType !== 1) {
-        if (child.nodeType === 3 && node.localName && node.localName.toLowerCase() === 'style') {
+        if (
+          (child.nodeType === 3 || child.nodeType === 4) &&
+          node.localName &&
+          node.localName.toLowerCase() === 'style'
+        ) {
           child.nodeValue = stripUnsafeCss(child.nodeValue || '');
         }
         continue;
@@ -88,22 +131,7 @@
         child.parentNode.removeChild(child);
         continue;
       }
-      var attrs = Array.prototype.slice.call(child.attributes || []);
-      for (var j = 0; j < attrs.length; j += 1) {
-        var name = attrs[j].name.toLowerCase();
-        var value = attrs[j].value || '';
-        if (name.indexOf('on') === 0 || BLOCKED_ATTRS.has(name)) {
-          child.removeAttribute(attrs[j].name);
-          continue;
-        }
-        if (name === 'style') {
-          child.setAttribute('style', stripUnsafeCss(value));
-          continue;
-        }
-        if (/url\(\s*['"]?(?!#)/i.test(value)) {
-          child.setAttribute(attrs[j].name, stripUnsafeCss(value));
-        }
-      }
+      sanitizeElementAttrs(child);
       sanitizeSvgTree(child);
     }
   }
@@ -119,15 +147,7 @@
       throw new Error('Root is not SVG');
     }
     // Sanitize root attributes as well.
-    var rootAttrs = Array.prototype.slice.call(svg.attributes || []);
-    for (var i = 0; i < rootAttrs.length; i += 1) {
-      var name = rootAttrs[i].name.toLowerCase();
-      if (name.indexOf('on') === 0 || BLOCKED_ATTRS.has(name)) {
-        svg.removeAttribute(rootAttrs[i].name);
-      } else if (name === 'style') {
-        svg.setAttribute('style', stripUnsafeCss(rootAttrs[i].value || ''));
-      }
-    }
+    sanitizeElementAttrs(svg);
     sanitizeSvgTree(svg);
 
     var container = document.getElementById('diagram-root');
@@ -185,8 +205,10 @@
     }
   }
 
+  var isolated = window.originAgentCluster === true;
+
   window.addEventListener('message', function (event) {
-    if (handled || event.source !== window.parent) {
+    if (handled || !isolated || event.source !== window.parent) {
       return;
     }
     var data = event.data;
@@ -194,6 +216,7 @@
       typeof data !== 'object' ||
       data === null ||
       Array.isArray(data) ||
+      !hasOnlyKeys(data, ['type', 'source']) ||
       data.type !== 'diagram-render' ||
       typeof data.source !== 'string'
     ) {
@@ -203,5 +226,5 @@
     void renderDiagram(data.source);
   });
 
-  post({ type: 'diagram-ready' });
+  post({ type: 'diagram-ready', isolated: isolated });
 })();

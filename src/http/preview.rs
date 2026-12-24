@@ -218,6 +218,7 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CONTENT_SECURITY_POLICY, csp)
+        .header("origin-agent-cluster", "?1")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("x-robots-tag", "noindex")
@@ -329,10 +330,107 @@ pub fn media_page(file: &Resolved, origin: &str, is_head: bool) -> Response {
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CONTENT_SECURITY_POLICY, csp)
+        .header("origin-agent-cluster", "?1")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header("referrer-policy", "no-referrer")
         .header("x-robots-tag", "noindex")
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .body(body)
         .expect("valid media preview response")
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use futures_util::{StreamExt, stream};
+    use sqlx::PgPool;
+    use zero_host::{
+        catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, MediaFacts},
+        retention::Retention,
+        storage::Store,
+    };
+
+    use super::*;
+    use crate::http::files::text;
+
+    #[sqlx::test]
+    async fn preview_pages_emit_origin_agent_cluster_header(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::local(&root).unwrap();
+        let catalog = Catalog::new(pool, store, Limits::default()).unwrap();
+
+        let text_facts = FileFacts {
+            kind: ByteKind::Text,
+            class: ByteClass::Text,
+            revision: Some(1),
+            media: None,
+        };
+        let text_staged = catalog
+            .stage(stream::iter([Ok(Bytes::from_static(b"hello\n"))]).boxed())
+            .await
+            .unwrap();
+        catalog
+            .save_staged_facts(&text_staged, &text_facts)
+            .await
+            .unwrap();
+        let text_link = catalog
+            .publish_inspected(
+                text_staged,
+                CanonicalName::new("note.txt", ".txt"),
+                text_facts,
+                Retention::Fixed { days: 1 },
+            )
+            .await
+            .unwrap();
+        let text_file = catalog
+            .resolve(&format!("{}{}", text_link.id, text_link.extension))
+            .await
+            .unwrap();
+        let safe = text::render_plain_with_limits(
+            "hello\n",
+            text::MAX_OUTPUT_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let text_resp = page(&text_file, &safe, false);
+        assert_eq!(text_resp.status(), StatusCode::OK);
+        assert_eq!(text_resp.headers()["origin-agent-cluster"], "?1");
+
+        let img_facts = FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Format("png".into()),
+            revision: Some(1),
+            media: Some(MediaFacts::Image {
+                width: 16,
+                height: 16,
+            }),
+        };
+        let img_staged = catalog
+            .stage(stream::iter([Ok(Bytes::from_static(b"\x89PNG\r\n\x1a\n"))]).boxed())
+            .await
+            .unwrap();
+        catalog
+            .save_staged_facts(&img_staged, &img_facts)
+            .await
+            .unwrap();
+        let img_link = catalog
+            .publish_inspected(
+                img_staged,
+                CanonicalName::new("pic.png", ".png"),
+                img_facts,
+                Retention::Fixed { days: 1 },
+            )
+            .await
+            .unwrap();
+        let img_file = catalog
+            .resolve(&format!("{}{}", img_link.id, img_link.extension))
+            .await
+            .unwrap();
+        let media_resp = media_page(&img_file, "https://files.example.test", false);
+        assert_eq!(media_resp.status(), StatusCode::OK);
+        assert_eq!(media_resp.headers()["origin-agent-cluster"], "?1");
+    }
 }
