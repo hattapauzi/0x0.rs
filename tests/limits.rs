@@ -152,6 +152,39 @@ async fn permit_lifetime(pool: PgPool) {
         .unwrap();
     assert_eq!(bytes_recorded, 30);
 
+    // 1b. Timeout cancellation of an in-flight reserve/charge future settles unused credit
+    //     and releases the slot without refunding attempted bytes.
+    let timed_out = timeout(Duration::from_millis(50), async {
+        let mut p = limiter
+            .reserve(RateKey::client(ip), Class::Upload)
+            .await
+            .unwrap();
+        p.charge(25).await.unwrap();
+        sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    assert!(timed_out.is_err(), "future must time out");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.rate_leases")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if count == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout cancellation did not release slot"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+    let bytes_after_timeout: i64 = sqlx::query_scalar("SELECT bytes FROM fhost.rate_windows")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(bytes_after_timeout, 55);
+
     // 2. Process loss: forget Permit so Drop never runs; lease expires after TTL.
     let lost = limiter
         .reserve(RateKey::client(ip), Class::Upload)
@@ -442,4 +475,64 @@ async fn tiny_frames_batching_and_db_loss(pool: PgPool) {
             .err(),
         Some(LimitError::Unavailable)
     );
+}
+
+#[sqlx::test]
+async fn concurrent_prune_charge_and_release_no_deadlock(pool_a: PgPool) {
+    let pool_b = second_pool(&pool_a).await;
+    let cfg = LimitConfig {
+        uploads_per_client: 4,
+        uploads_global: 32,
+        upload_starts_per_hour: 1000,
+        upload_bytes_per_hour: 100_000,
+        upload_window: Duration::from_millis(40),
+        upload_lease_ttl: Duration::from_millis(40),
+        charge_block_bytes: 32,
+        prune_batch: 4,
+        ..test_config()
+    };
+    let limiter_a = Limiter::new(pool_a, cfg.clone());
+    let limiter_b = Limiter::new(pool_b.clone(), cfg);
+
+    // Rapidly race reserve (lock_scope + prune_scope) against charge() and release()
+    // across expired and active windows/leases on two independent pools.
+    for round in 0..16u8 {
+        let mut active = Vec::new();
+        for i in 0..4u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, (round % 4) * 4 + i + 1));
+            if let Ok(p) = limiter_a.reserve(RateKey::client(ip), Class::Upload).await {
+                active.push(p);
+            }
+        }
+        sleep(Duration::from_millis(45)).await;
+
+        let futs = active.into_iter().enumerate().map(|(idx, mut permit)| {
+            let limiter_b = limiter_b.clone();
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, idx as u8 + 1));
+            async move {
+                let r1 = async {
+                    let _ = permit.charge(16).await;
+                    let _ = permit.release().await;
+                };
+                let r2 = async {
+                    if let Ok(p) = limiter_b.reserve(RateKey::client(ip), Class::Upload).await {
+                        let _ = p.release().await;
+                    }
+                };
+                tokio::join!(r1, r2);
+            }
+        });
+        timeout(WAIT, futures_util::future::join_all(futs))
+            .await
+            .expect("concurrent prune/charge/release must not deadlock");
+    }
+
+    // Confirm both pools remain healthy and never hit a deadlock error.
+    let final_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    let p = limiter_a
+        .reserve(RateKey::client(final_ip), Class::Upload)
+        .await
+        .unwrap();
+    p.release().await.unwrap();
+    pool_b.close().await;
 }

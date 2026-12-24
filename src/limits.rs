@@ -930,6 +930,7 @@ impl PermitInner {
         };
 
         let mut curr_row_state: Option<bool> = None;
+        let mut any_active_window = false;
         let mut bytes_used: u64 = 0;
         let mut earliest_expiry: Option<DateTime<Utc>> = None;
 
@@ -942,6 +943,7 @@ impl PermitInner {
                 curr_row_state = Some(active);
             }
             if active {
+                any_active_window = true;
                 bytes_used = bytes_used.saturating_add(bytes.max(0) as u64);
                 earliest_expiry = Some(match earliest_expiry {
                     Some(prev) => prev.min(expires_at),
@@ -967,6 +969,7 @@ impl PermitInner {
         let grant_i64 = i64::try_from(grant).map_err(|_| LimitError::Unavailable)?;
         let window_dur = policy.window.ok_or(LimitError::Unavailable)?;
         let window_ms = to_millis(window_dur)?;
+        let fresh_starts: i32 = if any_active_window { 0 } else { 1 };
 
         match curr_row_state {
             Some(true) => {
@@ -985,7 +988,7 @@ impl PermitInner {
             Some(false) => {
                 sqlx::query(
                     "UPDATE fhost.rate_windows
-                     SET starts = 1, bytes = $3, expires_at = $4 + $5::bigint * interval '1 millisecond'
+                     SET starts = $6, bytes = $3, expires_at = $4 + $5::bigint * interval '1 millisecond'
                      WHERE scope = $1 AND key_hmac = $2",
                 )
                 .bind(policy.scope)
@@ -993,12 +996,21 @@ impl PermitInner {
                 .bind(grant_i64)
                 .bind(now)
                 .bind(window_ms)
+                .bind(fresh_starts)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| LimitError::Unavailable)?;
             }
             None => {
-                let _key_count = scope_key_count.ok_or(LimitError::Unavailable)?;
+                let key_count = scope_key_count.ok_or(LimitError::Unavailable)?;
+                let max_keys =
+                    i32::try_from(self.limiter.config.max_keys_per_scope).unwrap_or(i32::MAX);
+                if key_count >= max_keys {
+                    let _ = tx.rollback().await;
+                    return Err(LimitError::GlobalSaturated {
+                        retry_after_secs: 1,
+                    });
+                }
                 sqlx::query(
                     "UPDATE fhost.rate_scopes SET key_count = key_count + 1 WHERE scope = $1",
                 )
@@ -1008,13 +1020,14 @@ impl PermitInner {
                 .map_err(|_| LimitError::Unavailable)?;
                 sqlx::query(
                     "INSERT INTO fhost.rate_windows (scope, key_hmac, starts, bytes, expires_at)
-                     VALUES ($1, $2, 0, $3, $4 + $5::bigint * interval '1 millisecond')",
+                     VALUES ($1, $2, $6, $3, $4 + $5::bigint * interval '1 millisecond')",
                 )
                 .bind(policy.scope)
                 .bind(h_curr.as_slice())
                 .bind(grant_i64)
                 .bind(now)
                 .bind(window_ms)
+                .bind(fresh_starts)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| LimitError::Unavailable)?;
@@ -1122,29 +1135,21 @@ async fn prune_scope(
     key_count: &mut i32,
 ) -> Result<(), LimitError> {
     let batch = batch.max(1);
-    sqlx::query(
-        "DELETE FROM fhost.rate_leases
-         WHERE slot_id IN (
-             SELECT slot_id FROM fhost.rate_leases
-             WHERE scope = $1 AND expires_at <= $2
-             LIMIT $3
-         )",
-    )
-    .bind(scope)
-    .bind(now)
-    .bind(batch)
-    .execute(&mut **tx)
-    .await
-    .map_err(|_| LimitError::Unavailable)?;
-
+    // Prune in the global lock order: rate_windows (sorted key_hmac) -> rate_leases,
+    // using SKIP LOCKED so pruning never deadlocks with concurrent charge/release.
     let updated: i32 = sqlx::query_scalar(
-        "WITH deleted AS (
-             DELETE FROM fhost.rate_windows
-             WHERE (scope, key_hmac) IN (
-                 SELECT scope, key_hmac FROM fhost.rate_windows
-                 WHERE scope = $1 AND expires_at <= $2
-                 LIMIT $3
-             )
+        "WITH candidates AS (
+             SELECT scope, key_hmac
+             FROM fhost.rate_windows
+             WHERE scope = $1 AND expires_at <= $2
+             ORDER BY key_hmac
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED
+         ),
+         deleted AS (
+             DELETE FROM fhost.rate_windows w
+             USING candidates c
+             WHERE w.scope = c.scope AND w.key_hmac = c.key_hmac
              RETURNING 1
          )
          UPDATE fhost.rate_scopes
@@ -1156,6 +1161,26 @@ async fn prune_scope(
     .bind(now)
     .bind(batch)
     .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| LimitError::Unavailable)?;
+
+    sqlx::query(
+        "WITH candidates AS (
+             SELECT slot_id
+             FROM fhost.rate_leases
+             WHERE scope = $1 AND expires_at <= $2
+             ORDER BY slot_id
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM fhost.rate_leases l
+         USING candidates c
+         WHERE l.slot_id = c.slot_id",
+    )
+    .bind(scope)
+    .bind(now)
+    .bind(batch)
+    .execute(&mut **tx)
     .await
     .map_err(|_| LimitError::Unavailable)?;
 
