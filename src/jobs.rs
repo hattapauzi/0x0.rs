@@ -217,52 +217,56 @@ impl Lease {
 
     /// Schedules a retry, or ends the job as `failed` on its last attempt.
     pub async fn fail(self, failure: Failure) -> Result<(), JobError> {
-        let changed = sqlx::query(
-            "UPDATE fhost.jobs SET
-                 state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
-                 finished_at = CASE WHEN attempts >= $3 THEN clock_timestamp() END,
-                 run_after = clock_timestamp()
-                     + make_interval(secs => $4 * power(2, attempts - 1)),
-                 failure = $5, lease_token = NULL, lease_until = NULL
-             WHERE id = $1 AND lease_token = $2 AND state = 'running'
-               AND lease_until > clock_timestamp()",
-        )
-        .bind(self.id)
-        .bind(self.token)
-        .bind(MAX_ATTEMPTS)
-        .bind(f64::from(FIRST_RETRY_SECONDS))
-        .bind(failure.as_str())
-        .execute(&self.pool)
-        .await?;
+        let sql = fenced(
+            "state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
+             finished_at = CASE WHEN attempts >= $3 THEN clock_timestamp() END,
+             run_after = clock_timestamp() + make_interval(secs => $4 * power(2, attempts - 1)),
+             failure = $5, lease_token = NULL, lease_until = NULL",
+        );
+        let changed = sqlx::query(&sql)
+            .bind(self.id)
+            .bind(self.token)
+            .bind(MAX_ATTEMPTS)
+            .bind(f64::from(FIRST_RETRY_SECONDS))
+            .bind(failure.as_str())
+            .execute(&self.pool)
+            .await?;
         owned(changed.rows_affected())
     }
 
     async fn extend(&self, executor: impl PgExecutor<'_>) -> Result<(), JobError> {
-        let changed = sqlx::query(
-            "UPDATE fhost.jobs SET lease_until = clock_timestamp() + make_interval(secs => $3)
-             WHERE id = $1 AND lease_token = $2 AND state = 'running'
-               AND lease_until > clock_timestamp()",
-        )
-        .bind(self.id)
-        .bind(self.token)
-        .bind(f64::from(LEASE_SECONDS))
-        .execute(executor)
-        .await?;
+        let sql = fenced("lease_until = clock_timestamp() + make_interval(secs => $3)");
+        let changed = sqlx::query(&sql)
+            .bind(self.id)
+            .bind(self.token)
+            .bind(f64::from(LEASE_SECONDS))
+            .execute(executor)
+            .await?;
         owned(changed.rows_affected())
     }
 
     async fn update(&self, assignments: &'static str) -> Result<(), JobError> {
-        let changed = sqlx::query(&format!(
-            "UPDATE fhost.jobs SET {assignments}
-             WHERE id = $1 AND lease_token = $2 AND state = 'running'
-               AND lease_until > clock_timestamp()"
-        ))
-        .bind(self.id)
-        .bind(self.token)
-        .execute(&self.pool)
-        .await?;
+        let changed = sqlx::query(&fenced(assignments))
+            .bind(self.id)
+            .bind(self.token)
+            .execute(&self.pool)
+            .await?;
         owned(changed.rows_affected())
     }
+}
+
+/// An update of the job `$1` owned by token `$2`. The row is locked before the
+/// lease is judged: a waiter's plain WHERE is not rechecked if the blocker
+/// changed nothing.
+fn fenced(assignments: &str) -> String {
+    format!(
+        "WITH owned AS MATERIALIZED (
+             SELECT id, lease_until FROM fhost.jobs
+             WHERE id = $1 AND lease_token = $2 AND state = 'running' FOR UPDATE
+         )
+         UPDATE fhost.jobs j SET {assignments}
+         FROM owned WHERE j.id = owned.id AND owned.lease_until > clock_timestamp()"
+    )
 }
 
 fn owned(rows: u64) -> Result<(), JobError> {

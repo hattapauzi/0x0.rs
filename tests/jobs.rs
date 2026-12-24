@@ -1,12 +1,11 @@
-use std::time::Duration;
+mod support;
 
 use futures_util::future::join_all;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
+use support::{WAIT, session, wait_for_blocker};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zero_host::jobs::{Enqueued, Failure, JobError, JobKind, Lease, claim, enqueue};
-
-const WAIT: Duration = Duration::from_secs(5);
 
 async fn second_pool(pool: &PgPool) -> PgPool {
     PgPoolOptions::new()
@@ -129,12 +128,116 @@ async fn a_stale_worker_changes_nothing(pool_a: PgPool) {
     }
 }
 
+/// The row is locked, not changed, so PostgreSQL does not recheck a waiter's
+/// WHERE clause: the lease must be judged after the lock is granted.
+#[sqlx::test]
+async fn a_lease_that_expires_during_a_lock_wait_is_stale(pool: PgPool) {
+    let mut blocker = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    let mut outcomes = Vec::new();
+    for method in ["begin", "renew", "complete", "again", "release", "fail"] {
+        enqueue(&pool, JobKind::Reclaim).await.unwrap();
+        let lease = claimed(&pool).await;
+        sqlx::query(
+            "UPDATE fhost.jobs SET lease_until = clock_timestamp() + interval '2 seconds'
+             WHERE state = 'running'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = rows(&pool).await;
+        let mut lock = blocker.begin().await.unwrap();
+        sqlx::query("SELECT id FROM fhost.jobs WHERE state = 'running' FOR UPDATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let call = async {
+            match method {
+                "begin" => lease.begin().await.map(drop),
+                "renew" => lease.renew().await,
+                "complete" => lease.complete().await,
+                "again" => lease.again().await,
+                "release" => lease.release().await,
+                _ => lease.fail(Failure::Storage).await,
+            }
+        };
+        let elapse = async {
+            wait_for_blocker(&pool, pid).await;
+            // The wait must have started while the lease was still live.
+            let live: bool = sqlx::query_scalar(
+                "SELECT lease_until > clock_timestamp() FROM fhost.jobs WHERE state = 'running'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(live, "{method}");
+            sqlx::query(
+                "SELECT pg_sleep_until(lease_until + interval '100 milliseconds')
+                 FROM fhost.jobs WHERE state = 'running'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            lock.rollback().await.unwrap();
+        };
+        let (result, ()) = timeout(WAIT, async { tokio::join!(call, elapse) })
+            .await
+            .unwrap();
+        outcomes.push((method, result, rows(&pool).await == before));
+        sqlx::query("DELETE FROM fhost.jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (method, result, unchanged) in &outcomes {
+        assert!(
+            *result == Err(JobError::Stale) && *unchanged,
+            "{method}: {outcomes:?}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn completion_races_new_triggers(pool_a: PgPool) {
+    let pool_b = second_pool(&pool_a).await;
+    for _ in 0..20 {
+        enqueue(&pool_a, JobKind::Reclaim).await.unwrap();
+        let lease = claimed(&pool_a).await;
+        let (completed, triggers) = timeout(WAIT, async {
+            tokio::join!(
+                lease.complete(),
+                join_all((0..4).map(|_| enqueue(&pool_b, JobKind::Reclaim)))
+            )
+        })
+        .await
+        .unwrap();
+        completed.unwrap();
+        for trigger in triggers {
+            trigger.unwrap();
+        }
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM fhost.jobs WHERE state IN ('pending', 'running')",
+        )
+        .fetch_one(&pool_a)
+        .await
+        .unwrap();
+        assert!(active <= 1, "{active}");
+        sqlx::query("DELETE FROM fhost.jobs")
+            .execute(&pool_a)
+            .await
+            .unwrap();
+    }
+}
+
 #[sqlx::test]
 async fn takeover_waits_for_an_open_batch(pool_a: PgPool) {
     let pool_b = second_pool(&pool_a).await;
     enqueue(&pool_a, JobKind::Reclaim).await.unwrap();
     let lease = claimed(&pool_a).await;
-    sqlx::query("UPDATE fhost.jobs SET lease_until = clock_timestamp() + interval '1 second'")
+    sqlx::query("UPDATE fhost.jobs SET lease_until = clock_timestamp() + interval '3 seconds'")
         .execute(&pool_a)
         .await
         .unwrap();
@@ -147,7 +250,7 @@ async fn takeover_waits_for_an_open_batch(pool_a: PgPool) {
             .is_none()
     );
     // The committed lease has now elapsed; only the batch's row lock protects the job.
-    sqlx::query("SELECT pg_sleep(1.1)")
+    sqlx::query("SELECT pg_sleep(3.1)")
         .execute(&pool_b)
         .await
         .unwrap();
