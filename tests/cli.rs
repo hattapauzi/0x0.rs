@@ -828,11 +828,14 @@ fn expired_link_days_setting() {
         assert!(!run(None, Some(bad)), "environment {bad:?}");
         assert!(!run(Some(bad), None), "flag {bad:?}");
     }
-    for bad in ["0", "3651", "\"30\""] {
+    for bad in ["0", "3651"] {
         toml(bad);
-        let output = run_0x0(dir.path(), &["check"], &[DB]);
-        assert_eq!(output.status.code(), Some(2), "TOML {bad}");
+        // `run` checks that the failure names the setting.
+        assert!(!run(None, None), "TOML {bad}");
     }
+    toml("\"30\"");
+    let text = run_0x0(dir.path(), &["check"], &[DB]);
+    assert_eq!(text.status.code(), Some(2), "TOML text");
     // The winner is judged; what it overrides is not.
     toml("0");
     assert!(run(None, Some("7")), "environment over TOML");
@@ -841,4 +844,25 @@ fn expired_link_days_setting() {
     assert!(run(None, None), "TOML");
     assert!(!run(None, Some("0")), "environment over TOML");
     assert!(!run(Some("0"), Some("7")), "flag over environment");
+}
+
+#[sqlx::test]
+async fn prune_queues_every_kind_when_stdout_is_closed(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .arg("prune")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DATABASE_URL", support::replica::database_url(&pool).await)
+        .stdout(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 5);
 }

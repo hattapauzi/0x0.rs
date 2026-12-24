@@ -758,7 +758,6 @@ async fn twenty_refusals_in_a_row_end_the_run(pool: PgPool) {
     assert_eq!(generations(&pool, "pending").await.len(), 5);
 }
 
-/// Deletes over S3 that end the running job's lease as they arrive.
 /// A store whose deletes, while in flight, end the job lease or, with `stop`, ask to stop.
 async fn interrupting_store(
     pool: &PgPool,
@@ -2130,4 +2129,37 @@ async fn database_outage_is_survived(pool: PgPool) {
     let (code, log) = worker.exit().await;
     assert_eq!(code, Some(0), "{log}");
     assert!(!log.contains("://"), "{log}");
+}
+
+/// A job abandoned on its last attempt is ended by the claim itself, which then finds nothing.
+#[sqlx::test]
+async fn a_drain_fails_on_an_abandoned_job(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    enqueue(&pool, JobKind::Bans).await.unwrap();
+    exec(
+        &pool,
+        "UPDATE fhost.jobs SET state = 'running', attempts = 5,
+             lease_token = gen_random_uuid(), lease_until = clock_timestamp()",
+    )
+    .await;
+    let url = database_url(&pool).await;
+    let (code, log) = Process::spawn(&url, &root, &["worker", "--drain"], &[])
+        .exit()
+        .await;
+    assert_eq!(code, Some(1), "{log}");
+    assert_eq!(log.matches("job failed").count(), 1, "{log}");
+    assert_eq!(job(&pool).await, ("failed".into(), Some("internal".into())));
+}
+
+/// A claim that errs may still have committed, so the drain cannot vouch for it.
+#[sqlx::test]
+async fn a_drain_fails_after_a_claim_error(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    let url = database_url(&pool).await;
+    exec(&pool, "ALTER TABLE fhost.jobs RENAME TO jobs_away").await;
+    let mut worker = Process::spawn(&url, &root, &["worker", "--drain"], &[]);
+    worker.line("database unavailable; retrying").await;
+    exec(&pool, "ALTER TABLE fhost.jobs_away RENAME TO jobs").await;
+    let (code, log) = worker.exit().await;
+    assert_eq!(code, Some(1), "{log}");
 }

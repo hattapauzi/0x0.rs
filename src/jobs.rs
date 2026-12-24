@@ -287,8 +287,13 @@ pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
 
 /// Takes the longest-due job, including one whose owner's lease has elapsed.
 pub async fn claim(pool: &PgPool) -> Result<Option<Lease>, JobError> {
+    Ok(sweep_and_claim(pool).await?.1)
+}
+
+/// [`claim`] that also says how many abandoned jobs it ended as `failed`.
+async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError> {
     // A job abandoned on its last attempt fails instead of running again.
-    sqlx::query(
+    let abandoned = sqlx::query(
         "UPDATE fhost.jobs SET state = 'failed', failure = 'internal',
              lease_token = NULL, lease_until = NULL, finished_at = clock_timestamp()
          WHERE id IN (
@@ -298,7 +303,8 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Lease>, JobError> {
     )
     .bind(MAX_ATTEMPTS)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
     let token = Uuid::new_v4();
     let row: Option<(Uuid, String)> = sqlx::query_as(
         "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1,
@@ -318,14 +324,15 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Lease>, JobError> {
     .fetch_optional(pool)
     .await?;
     let Some((id, kind)) = row else {
-        return Ok(None);
+        return Ok((abandoned, None));
     };
-    Ok(Some(Lease {
+    let lease = Lease {
         pool: pool.clone(),
         id,
         kind: JobKind::parse(&kind).ok_or(JobError::Unavailable)?,
         token,
-    }))
+    };
+    Ok((abandoned, Some(lease)))
 }
 
 /// Ownership of one running job. Every method fails with `Stale` once it is lost.

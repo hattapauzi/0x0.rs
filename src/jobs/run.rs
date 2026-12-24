@@ -12,7 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Failure, JobError, JobKind, Lease, claim, schedule_due};
+use super::{Failure, JobError, JobKind, Lease, claim, schedule_due, sweep_and_claim};
 use crate::{
     catalog::{Catalog, Deletion, Error, Pace, Reclaimed, Stop, attribution},
     staff::sessions,
@@ -80,7 +80,15 @@ impl Maintenance {
         let mut clean = true;
         let mut drained = false;
         repeat(&self.stop, async || {
-            let Some(lease) = claim(&self.pool).await? else {
+            // A claim that errs may still have committed.
+            let (abandoned, lease) = sweep_and_claim(&self.pool)
+                .await
+                .inspect_err(|_| clean = false)?;
+            if abandoned > 0 {
+                clean = false;
+                tracing::warn!("job failed");
+            }
+            let Some(lease) = lease else {
                 drained = drain;
                 return Ok(if drain {
                     Next::Exit
@@ -110,7 +118,8 @@ impl Maintenance {
         !drain || (drained && clean)
     }
 
-    /// Runs a claimed job. `Stale` means another worker owns it: nothing was recorded.
+    /// Runs a claimed job. `Stale` means the lease was lost, lapsed or taken over:
+    /// nothing was recorded.
     pub async fn run(&self, lease: Lease) -> Result<Ran, JobError> {
         let kind = lease.kind();
         let started = Instant::now();
@@ -364,7 +373,7 @@ async fn repeat(
                     Next::Exit => return,
                 }
             }
-            // Another worker owns that job now; nothing is left to record.
+            // The lease lapsed or was taken over; a later claim deals with the job.
             Err(JobError::Stale) => {
                 tracing::warn!("job lease lost");
                 continue;
@@ -441,4 +450,36 @@ async fn housekeeping(tx: &mut Transaction<'_, Postgres>) -> Result<bool, sqlx::
     .await?
     .rows_affected();
     Ok(left == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn repeat_backs_off_and_stops_at_once() {
+        let (stop, stopped) = watch::channel(false);
+        let stop = std::sync::Arc::new(stop);
+        let mut calls = Vec::new();
+        repeat(&stopped, async || {
+            calls.push(Instant::now());
+            match calls.len() {
+                // Eight failures, a success, a failure again, then a long wait.
+                9 => Ok(Next::After(Duration::from_secs(5))),
+                11 => {
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        stop.send_replace(true);
+                    });
+                    Ok(Next::After(Duration::from_secs(3600)))
+                }
+                _ => Err(JobError::Unavailable),
+            }
+        })
+        .await;
+        let mut waits: Vec<u64> = calls.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        waits.push(calls[10].elapsed().as_secs());
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 5, 1, 10]);
+    }
 }

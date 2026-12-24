@@ -312,6 +312,7 @@ async fn run_prune(
     };
     let kinds = job.map_or(JobKind::ALL.to_vec(), |kind| vec![kind]);
     let mut code = ExitCode::SUCCESS;
+    let mut queued = String::new();
     for kind in kinds {
         let outcome = match jobs::enqueue(&pool, kind).await {
             Ok(jobs::Enqueued::Created(_)) => "created",
@@ -319,12 +320,14 @@ async fn run_prune(
             Err(_) => {
                 eprintln!("maintenance: prune failed");
                 code = ExitCode::from(1);
-                break;
+                continue;
             }
         };
-        println!("{} {outcome}", kind.as_str());
+        queued += &format!("{} {outcome}\n", kind.as_str());
     }
     pool.close().await;
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), queued.as_bytes());
     code
 }
 
