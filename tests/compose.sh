@@ -6,6 +6,7 @@ cd "$repo_root"
 
 project="zero-test-$$"
 SECRETS_DIR=""
+TMP_CHECK=""
 
 dc() {
     docker compose -p "$project" "$@"
@@ -13,11 +14,26 @@ dc() {
 
 cleanup() {
     dc down --volumes --remove-orphans >/dev/null 2>&1 || true
+    if [[ -n "${TMP_CHECK:-}" && -f "$TMP_CHECK" ]]; then
+        rm -f "$TMP_CHECK"
+    fi
     if [[ -n "${SECRETS_DIR:-}" && -d "$SECRETS_DIR" ]]; then
         rm -rf "$SECRETS_DIR"
     fi
 }
 trap cleanup EXIT
+
+assert_no_secret_in_file() {
+    local label=$1 target=$2 rc=0
+    grep -Fqf "$SECRETS_DIR/db_password" "$target" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo "ERROR: database password leaked into $label" >&2
+        exit 1
+    elif [[ $rc -ne 1 ]]; then
+        echo "ERROR: secret-leak check failed for $label (grep exit $rc)" >&2
+        exit 1
+    fi
+}
 
 read -r PUBLIC_PORT ADMIN_PORT < <(
     python3 -c '
@@ -37,10 +53,10 @@ umask 077
 SECRETS_DIR=$(mktemp -d)
 export SECRETS_DIR
 chmod 0700 "$SECRETS_DIR"
+TMP_CHECK=$(mktemp)
 password=$(openssl rand -hex 32)
 printf '%s\n' "$password" > "$SECRETS_DIR/db_password"
 printf 'postgresql://fhost:%s@db:5432/fhost\n' "$password" > "$SECRETS_DIR/database_url"
-db_password_sentinel="$password"
 unset password
 # Only these two individual files are mounted. The parent must stay private.
 [[ $(stat -c %a "$SECRETS_DIR") == 700 ]]
@@ -48,8 +64,10 @@ chmod 0644 "$SECRETS_DIR/db_password" "$SECRETS_DIR/database_url"
 
 dc build
 # Verify no secret leaked into the built image history or invalid settings bind.
-image_id=$(dc images -q app)
-! docker history --no-trunc "$image_id" | grep -Fq "$db_password_sentinel"
+image_id=$(docker image inspect -f '{{.Id}}' "${project}-app")
+[[ -n $image_id ]] || { echo "ERROR: could not resolve built image ID for ${project}-app" >&2; exit 1; }
+docker history --no-trunc "$image_id" > "$TMP_CHECK"
+assert_no_secret_in_file "image history" "$TMP_CHECK"
 rc=0
 dc run --rm --no-deps -e PUBLIC_ORIGIN=ftp://invalid app serve || rc=$?
 [[ $rc -eq 2 ]]
@@ -62,9 +80,9 @@ dc up -d --wait --wait-timeout 90
 for service in migrate app; do
     cid=$(dc ps -aq "$service")
     [[ $(docker inspect -f '{{.Config.User}}' "$cid") == 10001:10001 ]]
-    ! docker inspect -f '{{json .Config.Env}} {{json .Args}} {{json .Config.Cmd}}' "$cid" | grep -Fq "$db_password_sentinel"
+    docker inspect -f '{{json .Config.Env}} {{json .Args}} {{json .Config.Cmd}}' "$cid" > "$TMP_CHECK"
+    assert_no_secret_in_file "container inspect for $service" "$TMP_CHECK"
 done
-unset db_password_sentinel
 [[ $(dc exec -T app printenv PUBLIC_ORIGIN) == "http://127.0.0.1:$PUBLIC_PORT" ]]
 [[ $(dc exec -T app stat -c '%u:%g:%a' /var/lib/0x0/data) == 10001:10001:700 ]]
 [[ $(dc exec -T app stat -c '%u:%g:%a' /var/lib/0x0/scratch) == 10001:10001:700 ]]

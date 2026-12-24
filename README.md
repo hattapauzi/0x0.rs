@@ -23,7 +23,7 @@ printf 'hello world\n' | curl -fsS -D - -F 'file=@-;filename=hello.txt' http://1
 Successful uploads return `200 OK` with:
 - Response body: exact `<PUBLIC_ORIGIN>/<id><ext>\n` (single trailing newline)
 - Header: `X-Expires: <unix-epoch-ms>` (omitted for permanent retention)
-- Duplicate content reuses the existing alias ID without shortening its expiry.
+- Duplicate content uploaded with the same canonical filename and extension reuses the existing alias ID without shortening its expiry; different canonical filenames create distinct aliases with independent expirations, sharing only physical storage.
 
 Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-cache`). Raw media (`/raw/<id><ext>`) is only served when extension, byte inspection, and decoder-validated media metadata all agree; otherwise clients receive `404` and fall back to attachment download.
 
@@ -34,7 +34,8 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `200` / `206` / `304` | OK, single-range partial content, or matching `If-None-Match` (only after exact authorization and storage check) |
 | `400` | Invalid multipart framing, missing `file` part, extra/trailing parts, or forbidden form fields (`secret`, `expires`, `url`) |
 | `404` | Unknown, expired, deleted, alternate/percent-encoded spelling, or ineligible preview/raw route |
-| `405` | Unsupported HTTP method (`Allow: GET, HEAD, OPTIONS`) |
+| `405` | Unsupported HTTP method (`Allow: GET, HEAD, POST, OPTIONS` on `/`; `Allow: GET, HEAD, OPTIONS` on file routes) |
+| `408` | Request Timeout (upload idle or total deadline exceeded) |
 | `413` | Payload, framing, or part headers exceed limits |
 | `414` | Request URI (path + query) exceeds 4096 bytes |
 | `415` | Unsupported content/media type |
@@ -128,7 +129,7 @@ Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredenti
 
 - **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs` defaulting to `512m`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
-- **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. Missing or stopped sandboxes fail closed to attachment-only (`404` on `/raw/`).
+- **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. When the media sandbox is missing or stopped, new video uploads fail closed to attachment-only (`404` on `/raw/` and `/thumb/`). For previously validated videos, `/raw/` and playback remain available and already-cached posters continue to work (after reauthorization), while uncached `/thumb/.../poster.jpg` requests return `503` with `Retry-After`.
 - **Manual recovery note:** The v0.5 background cleanup/reconciliation scheduler has not shipped yet. Operators must rely on the S3 incomplete-multipart abort lifecycle rule and manual inspection if a process crashes mid-upload or during deletion.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`bubblewrap` distribution notes.

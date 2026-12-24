@@ -61,8 +61,20 @@ else
 fi
 
 TMP_ROOT=$(mktemp -d)
+SECRETS_DIR="$TMP_ROOT/secrets"
+mkdir -p "$SECRETS_DIR"
+chmod 0700 "$SECRETS_DIR"
 CREATED_DBS=()
 ACTIVE_PIDS=()
+
+write_secret_file() {
+    local path=$1 value=$2
+    (
+        umask 077
+        printf '%s\n' "$value" > "$path"
+    )
+    chmod 0600 "$path"
+}
 
 stop_pid() {
     local pid=$1
@@ -80,12 +92,62 @@ stop_pid() {
 }
 
 db_url_with_name() {
-    python3 - "$DATABASE_URL" "$1" <<'PY'
-import sys
+    python3 - "$1" <<'PY'
+import os, sys
 from urllib.parse import urlsplit, urlunsplit
-u = urlsplit(sys.argv[1])
-print(urlunsplit((u.scheme, u.netloc, '/' + sys.argv[2], u.query, u.fragment)))
+u = urlsplit(os.environ["DATABASE_URL"])
+print(urlunsplit((u.scheme, u.netloc, '/' + sys.argv[1], u.query, u.fragment)))
 PY
+}
+
+run_psql() {
+    local target_db=$1
+    shift
+    local pgpass="$SECRETS_DIR/pgpass"
+    local pg_meta
+    pg_meta=$(
+        PGPASS_OUT="$pgpass" TARGET_DB="$target_db" python3 - <<'PY'
+import os
+from urllib.parse import parse_qs, unquote, urlsplit
+
+u = urlsplit(os.environ["DATABASE_URL"])
+host = u.hostname or ""
+port = str(u.port or 5432)
+user = unquote(u.username or "")
+password = unquote(u.password or "")
+db = os.environ["TARGET_DB"]
+if db == "-":
+    db = unquote(u.path.lstrip("/")) or "postgres"
+sslmode = parse_qs(u.query).get("sslmode", [""])[0]
+
+def esc(s: str) -> str:
+    return s.replace("\\", "\\\\").replace(":", "\\:")
+
+pgpass_path = os.environ["PGPASS_OUT"]
+fd = os.open(pgpass_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(f"{esc(host)}:{esc(port)}:{esc(db)}:{esc(user)}:{esc(password)}\n")
+
+for val in (host, port, user, db, sslmode):
+    print(val)
+PY
+    ) || return 1
+    local pg_fields=()
+    mapfile -t pg_fields <<< "$pg_meta"
+    local pghost=${pg_fields[0]:-}
+    local pgport=${pg_fields[1]:-}
+    local pguser=${pg_fields[2]:-}
+    local pgdb=${pg_fields[3]:-}
+    local pgsslmode=${pg_fields[4]:-}
+    (
+        export PGHOST="$pghost" PGPORT="$pgport" PGUSER="$pguser" PGDATABASE="$pgdb" PGPASSFILE="$pgpass"
+        if [[ -n $pgsslmode ]]; then
+            export PGSSLMODE="$pgsslmode"
+        fi
+        unset DATABASE_URL DATABASE_URL_FILE
+        exec psql "$@"
+    )
 }
 
 cleanup() {
@@ -96,7 +158,7 @@ cleanup() {
     done
     ACTIVE_PIDS=()
     for dbname in "${CREATED_DBS[@]}"; do
-        psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$dbname\" WITH (FORCE);" >/dev/null 2>&1 || true
+        run_psql - -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$dbname\" WITH (FORCE);" >/dev/null 2>&1 || true
     done
     CREATED_DBS=()
     s3_fixture_stop || true
@@ -140,7 +202,7 @@ wait_ready() {
 }
 
 spawn_service() {
-    local backend=$1 db_url=$2 data_dir=$3 scratch_dir=$4 log_file=$5 extra_env=${6:-}
+    local backend=$1 db_url_file=$2 data_dir=$3 scratch_dir=$4 log_file=$5 extra_env=${6:-}
     local pub_port adm_port
     read -r pub_port adm_port < <(free_ports)
     local origin="http://127.0.0.1:$pub_port"
@@ -153,20 +215,24 @@ spawn_service() {
         --storage-scratch "$scratch_dir"
     )
     local envs=(
-        "DATABASE_URL=$db_url"
+        "DATABASE_URL_FILE=$db_url_file"
         "PATH=$PATH"
     )
     if [[ $backend == local ]]; then
         args+=(--storage-root "$data_dir")
     else
+        local ak_file="$SECRETS_DIR/s3_access_${backend}"
+        local sk_file="$SECRETS_DIR/s3_secret_${backend}"
+        write_secret_file "$ak_file" "$STORAGE_S3_ACCESS"
+        write_secret_file "$sk_file" "$STORAGE_S3_SECRET"
         args+=(
             --storage-bucket "$STORAGE_S3_BUCKET"
             --storage-endpoint "$STORAGE_S3_ENDPOINT"
             --storage-region us-east-1
         )
         envs+=(
-            "STORAGE_ACCESS_KEY=$STORAGE_S3_ACCESS"
-            "STORAGE_SECRET_KEY=$STORAGE_S3_SECRET"
+            "STORAGE_ACCESS_KEY_FILE=$ak_file"
+            "STORAGE_SECRET_KEY_FILE=$sk_file"
             "NO_PROXY=127.0.0.1"
             "no_proxy=127.0.0.1"
         )
@@ -198,13 +264,15 @@ create_disposable_db() {
     local suffix dbname
     suffix=$(openssl rand -hex 6)
     dbname="zero_contract_${label}_${suffix}"
-    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$dbname\";" >/dev/null
+    run_psql - -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$dbname\";" >/dev/null
     CREATED_DBS+=("$dbname")
-    local db_url
+    local db_url db_url_file
     db_url=$(db_url_with_name "$dbname")
-    env -i "DATABASE_URL=$db_url" "PATH=$PATH" "$BIN" migrate >/dev/null
+    db_url_file="$SECRETS_DIR/db_url_${dbname}"
+    write_secret_file "$db_url_file" "$db_url"
+    env -i "DATABASE_URL_FILE=$db_url_file" "PATH=$PATH" "$BIN" migrate >/dev/null
     CREATED_DB_NAME=$dbname
-    CREATED_DB_URL=$db_url
+    CREATED_DB_URL_FILE=$db_url_file
 }
 
 stream_multipart_upload() {
@@ -298,10 +366,10 @@ run_backend() {
     mkdir -p "$btmp/data" "$btmp/scratch" "$btmp/scratch-mem16" "$btmp/scratch-mem512" "$btmp/data-mem16" "$btmp/data-mem512" "$btmp/scratch-noposter" "$btmp/data-noposter"
     chmod 0700 "$btmp/data" "$btmp/scratch" "$btmp/scratch-mem16" "$btmp/scratch-mem512" "$btmp/data-mem16" "$btmp/data-mem512" "$btmp/scratch-noposter" "$btmp/data-noposter"
 
-    local dbname db_url
+    local dbname db_url_file
     create_disposable_db "$backend"
     dbname=$CREATED_DB_NAME
-    db_url=$CREATED_DB_URL
+    db_url_file=$CREATED_DB_URL_FILE
 
     if [[ $backend == s3 ]]; then
         s3_fixture_start "public-contract-$backend"
@@ -310,7 +378,7 @@ run_backend() {
     # ------------------------------------------------------------------
     # Part A: Functional contract checks
     # ------------------------------------------------------------------
-    spawn_service "$backend" "$db_url" "$btmp/data" "$btmp/scratch" "$btmp/server.log"
+    spawn_service "$backend" "$db_url_file" "$btmp/data" "$btmp/scratch" "$btmp/server.log"
     local pid=$SPAWNED_PID pub=$SPAWNED_PUB_PORT adm=$SPAWNED_ADM_PORT origin=$SPAWNED_ORIGIN
 
     # 1. Health separation
@@ -360,14 +428,14 @@ assert text.endswith(".txt"), text
     local db_exp1
     local id1=${path1#/}
     id1=${id1%.txt}
-    db_exp1=$(psql "$db_url" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$id1'")
+    db_exp1=$(run_psql "$dbname" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$id1'")
     curl -q --silent --noproxy '*' --fail -D "$btmp/up2.hdr" -o "$btmp/up2.body" \
         -F 'file=@-;filename=hello.txt' "$origin/" < "$body_file"
     local url2
     url2=$(cat "$btmp/up2.body")
     [[ $url2 == "$url1" ]] || { echo "FAIL: duplicate upload returned $url2 != $url1" >&2; exit 1; }
     local db_exp2
-    db_exp2=$(psql "$db_url" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$id1'")
+    db_exp2=$(run_psql "$dbname" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$id1'")
     [[ $db_exp2 -ge $db_exp1 ]] || { echo "FAIL: duplicate upload shortened expiry ($db_exp2 < $db_exp1)" >&2; exit 1; }
     echo "  [OK] duplicate reuse (same ID, non-shortened expiry)"
 
@@ -444,7 +512,7 @@ PY
 
     # 7. Cross-generation reauthorization (new generation -> 200 new ETag; restrict -> 451; delete -> 404)
     local digest_hex old_gen new_gen
-    read -r digest_hex old_gen < <(psql "$db_url" -Atc "
+    read -r digest_hex old_gen < <(run_psql "$dbname" -Atc "
         SELECT encode(p.digest, 'hex'), p.generation::text
         FROM fhost.links l
         JOIN fhost.payloads p ON p.digest = l.digest
@@ -458,7 +526,7 @@ PY
         s3_fixture_expect_status 200 s3_fixture_signed -X PUT --upload-file "$btmp/gen-copy.bin" \
             "$STORAGE_S3_ENDPOINT/$STORAGE_S3_BUCKET/private/$new_gen"
     fi
-    psql "$db_url" -v ON_ERROR_STOP=1 -c "
+    run_psql "$dbname" -v ON_ERROR_STOP=1 -c "
         INSERT INTO fhost.generations (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
         VALUES ('$new_gen'::uuid, 'private/$new_gen', 'ordinary', 'present', gen_random_uuid(), clock_timestamp() + interval '1 hour', decode('$digest_hex', 'hex'), $size);
         UPDATE fhost.payloads SET generation = '$new_gen'::uuid WHERE digest = decode('$digest_hex', 'hex');
@@ -476,7 +544,7 @@ PY
     [[ $gen_ir == 200 ]] || { echo "FAIL: cross-generation If-Range returned $gen_ir" >&2; exit 1; }
     cmp "$body_file" "$btmp/gen-ir.body"
 
-    psql "$db_url" -v ON_ERROR_STOP=1 -c "UPDATE fhost.links SET restricted = true WHERE id = '$id1';" >/dev/null
+    run_psql "$dbname" -v ON_ERROR_STOP=1 -c "UPDATE fhost.links SET restricted = true WHERE id = '$id1';" >/dev/null
     local r451_inm r451_rng
     r451_inm=$(curl -q --silent --noproxy '*' -H "If-None-Match: $etag_new" -o /dev/null -w '%{http_code}' "$dl")
     r451_rng=$(curl -q --silent --noproxy '*' -H 'Range: bytes=0-4' -o /dev/null -w '%{http_code}' "$dl")
@@ -484,7 +552,7 @@ PY
 
     local vid=${vpath#/}
     vid=${vid%.mp4}
-    psql "$db_url" -v ON_ERROR_STOP=1 -c "DELETE FROM fhost.links WHERE id = '$vid';" >/dev/null
+    run_psql "$dbname" -v ON_ERROR_STOP=1 -c "DELETE FROM fhost.links WHERE id = '$vid';" >/dev/null
     local r404_del
     r404_del=$(curl -q --silent --noproxy '*' -o /dev/null -w '%{http_code}' "$origin/raw$vpath")
     [[ $r404_del == 404 ]] || { echo "FAIL: deleted link returned $r404_del" >&2; exit 1; }
@@ -509,11 +577,11 @@ PY
 
     # 10. Client cancellation before commit & invalid late trailing multipart part
     local count_before
-    count_before=$(psql "$db_url" -Atc "SELECT count(*) FROM fhost.links;")
+    count_before=$(run_psql "$dbname" -Atc "SELECT count(*) FROM fhost.links;")
     local h2_id
     h2_id=$(sed -E "s|^$origin/([^/.]+)\..*|\1|" "$btmp/h2.body")
     local h2_exp_before
-    h2_exp_before=$(psql "$db_url" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$h2_id';")
+    h2_exp_before=$(run_psql "$dbname" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$h2_id';")
 
     python3 - 127.0.0.1 "$pub" <<'PY'
 import socket, sys
@@ -536,7 +604,7 @@ sock.close()
 PY
     sleep 0.2
     local count_after_cancel
-    count_after_cancel=$(psql "$db_url" -Atc "SELECT count(*) FROM fhost.links;")
+    count_after_cancel=$(run_psql "$dbname" -Atc "SELECT count(*) FROM fhost.links;")
     [[ $count_after_cancel == "$count_before" ]] || { echo "FAIL: cancelled upload published alias ($count_before -> $count_after_cancel)" >&2; exit 1; }
 
     local late_status
@@ -571,8 +639,8 @@ PY
 )
     [[ $late_status == 400 ]] || { echo "FAIL: late trailing part returned $late_status (expected 400)" >&2; exit 1; }
     local count_after_late h2_exp_after
-    count_after_late=$(psql "$db_url" -Atc "SELECT count(*) FROM fhost.links;")
-    h2_exp_after=$(psql "$db_url" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$h2_id';")
+    count_after_late=$(run_psql "$dbname" -Atc "SELECT count(*) FROM fhost.links;")
+    h2_exp_after=$(run_psql "$dbname" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$h2_id';")
     [[ $count_after_late == "$count_before" ]]
     [[ $h2_exp_after == "$h2_exp_before" ]]
     echo "  [OK] client cancellation before commit and invalid late trailing part"
@@ -631,11 +699,11 @@ PY
     # ------------------------------------------------------------------
     # Part B: Poster fallback when sandbox socket unavailable
     # ------------------------------------------------------------------
-    local dbnp dbnp_url
+    local dbnp dbnp_url_file
     create_disposable_db "${backend}_np"
     dbnp=$CREATED_DB_NAME
-    dbnp_url=$CREATED_DB_URL
-    spawn_service "$backend" "$dbnp_url" "$btmp/data-noposter" "$btmp/scratch-noposter" "$btmp/noposter.log" \
+    dbnp_url_file=$CREATED_DB_URL_FILE
+    spawn_service "$backend" "$dbnp_url_file" "$btmp/data-noposter" "$btmp/scratch-noposter" "$btmp/noposter.log" \
         "MEDIA_SANDBOX_SOCKET=$btmp/missing-media.sock"
     local np_pid=$SPAWNED_PID np_origin=$SPAWNED_ORIGIN
     local np_url np_path np_raw_code np_canon_ct
@@ -653,11 +721,11 @@ PY
     # ------------------------------------------------------------------
     # Part C: 16 MiB baseline RSS measurement (fresh service PID)
     # ------------------------------------------------------------------
-    local db16 db16_url
+    local db16 db16_url_file
     create_disposable_db "${backend}_m16"
     db16=$CREATED_DB_NAME
-    db16_url=$CREATED_DB_URL
-    spawn_service "$backend" "$db16_url" "$btmp/data-mem16" "$btmp/scratch-mem16" "$btmp/mem16.log"
+    db16_url_file=$CREATED_DB_URL_FILE
+    spawn_service "$backend" "$db16_url_file" "$btmp/data-mem16" "$btmp/scratch-mem16" "$btmp/mem16.log"
     local m16_pid=$SPAWNED_PID m16_pub=$SPAWNED_PUB_PORT
     local m16_res m16_status m16_hwm
     m16_res=$(stream_multipart_upload 127.0.0.1 "$m16_pub" "base16.bin" 16777216)
@@ -670,11 +738,11 @@ PY
     # ------------------------------------------------------------------
     # Part D: 512 MiB exact + 512 MiB + 1 byte overflow + RSS (fresh PID)
     # ------------------------------------------------------------------
-    local db512 db512_url
+    local db512 db512_url_file
     create_disposable_db "${backend}_m512"
     db512=$CREATED_DB_NAME
-    db512_url=$CREATED_DB_URL
-    spawn_service "$backend" "$db512_url" "$btmp/data-mem512" "$btmp/scratch-mem512" "$btmp/mem512.log"
+    db512_url_file=$CREATED_DB_URL_FILE
+    spawn_service "$backend" "$db512_url_file" "$btmp/data-mem512" "$btmp/scratch-mem512" "$btmp/mem512.log"
     local m512_pid=$SPAWNED_PID m512_pub=$SPAWNED_PUB_PORT
     local m512_res m512_status over_res over_status m512_hwm delta_kib
     m512_res=$(stream_multipart_upload 127.0.0.1 "$m512_pub" "exact512.bin" 536870912)
