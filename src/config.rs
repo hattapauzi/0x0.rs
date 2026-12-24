@@ -72,6 +72,23 @@ pub enum Command {
         #[arg(long, default_value_t = zero_host::media::sandbox::SIDECAR_DEFAULT_MAX_INPUT)]
         max_input_bytes: u64,
     },
+    /// Internal worker that decodes and validates a single raster image without DB/storage config.
+    DecodeRaster {
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Internal diagnostic probe verifying per-job Landlock ruleset enforcement.
+    #[command(hide = true)]
+    MediaLandlockProbe {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "deny")]
+        deny: Vec<PathBuf>,
+    },
 }
 
 pub struct Settings {

@@ -44,6 +44,56 @@ probe_json=$(bwrap \
 echo "$probe_json" | grep -q '"codec_type": "video"'
 echo "$probe_json" | grep -q '"width": 64'
 
+# Real sandboxed single-frame decode validation
+bwrap \
+    --unshare-all --die-with-parent --new-session --clearenv \
+    --ro-bind /usr /usr --ro-bind /lib /lib \
+    --ro-bind-try /lib64 /lib64 --ro-bind-try /bin /bin \
+    --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+    --dev /dev --proc /proc --size 67108864 --tmpfs /tmp \
+    --dir /in --dir /out \
+    --ro-bind "$tmp/sample.mp4" /in/input \
+    --bind "$tmp/out" /out \
+    -- /usr/bin/ffmpeg -v error -nostdin -protocol_whitelist file,pipe \
+       -f mov,mp4,m4a,3gp,3g2,mj2 -enable_drefs 0 -use_absolute_path 0 -threads 1 \
+       -xerror -err_detect +explode -i /in/input \
+       -map 0:v:0 -sn -dn -an -frames:v 1 -f rawvideo -pix_fmt rgb24 -vf scale=1:1 pipe:1 > "$tmp/frame.rgb"
+[[ $(wc -c < "$tmp/frame.rgb") -eq 3 ]]
+
+# Crafted MP4 with valid metadata and corrupt mdat must be accepted by ffprobe alone
+# but rejected by single-frame decode.
+python3 -c '
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+i = b.index(b"mdat")
+sz = int.from_bytes(b[i-4:i], "big")
+end = len(b) if sz == 0 else min(i-4+sz, len(b))
+for j in range(i+4, end):
+    b[j] = 0xFF
+open(sys.argv[2], "wb").write(b)
+' "$tmp/sample.mp4" "$tmp/corrupt.mp4"
+ffprobe -v error -protocol_whitelist file,pipe \
+    -f mov,mp4,m4a,3gp,3g2,mj2 -enable_drefs 0 -use_absolute_path 0 \
+    -show_entries format=duration:stream=codec_type,width,height,codec_name \
+    -of json -i "$tmp/corrupt.mp4" > "$tmp/corrupt-probe.json"
+grep -q '"codec_type": "video"' "$tmp/corrupt-probe.json"
+if bwrap \
+    --unshare-all --die-with-parent --new-session --clearenv \
+    --ro-bind /usr /usr --ro-bind /lib /lib \
+    --ro-bind-try /lib64 /lib64 --ro-bind-try /bin /bin \
+    --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+    --dev /dev --proc /proc --size 67108864 --tmpfs /tmp \
+    --dir /in --dir /out \
+    --ro-bind "$tmp/corrupt.mp4" /in/input \
+    --bind "$tmp/out" /out \
+    -- /usr/bin/ffmpeg -v error -nostdin -protocol_whitelist file,pipe \
+       -f mov,mp4,m4a,3gp,3g2,mj2 -enable_drefs 0 -use_absolute_path 0 -threads 1 \
+       -xerror -err_detect +explode -i /in/input \
+       -map 0:v:0 -sn -dn -an -frames:v 1 -f rawvideo -pix_fmt rgb24 -vf scale=1:1 pipe:1 > "$tmp/bad.rgb" 2>/dev/null; then
+    echo "ERROR: corrupt mdat unexpectedly decoded a frame" >&2
+    exit 1
+fi
+
 # Real sandboxed poster extraction
 bwrap \
     --unshare-all --die-with-parent --new-session --clearenv \
@@ -146,7 +196,27 @@ dc exec -T media sh -ec '
     if touch /rw-probe 2>/dev/null; then exit 1; fi
 '
 
-# Real upload -> probe via sidecar -> /raw/ + /thumb/.../poster.jpg!
+# Verify per-job Landlock LSM inside the running non-root Compose media container
+# denies /tmp/unrelated-canary, /etc/passwd, /tmp, and /run/0x0-media/sandbox.sock with EACCES.
+dc exec -T media sh -ec '
+    set -e
+    trap "rm -rf /tmp/unrelated-canary /tmp/ll-probe-job" EXIT
+    printf "CANARY_SECRET\n" > /tmp/unrelated-canary
+    chmod 0644 /tmp/unrelated-canary
+    mkdir -p /tmp/ll-probe-job/out
+    chmod 0700 /tmp/ll-probe-job /tmp/ll-probe-job/out
+    printf "job-input\n" > /tmp/ll-probe-job/input
+    chmod 0400 /tmp/ll-probe-job/input
+    /usr/local/bin/0x0 media-landlock-probe \
+        --input /tmp/ll-probe-job/input \
+        --out /tmp/ll-probe-job/out \
+        --deny /tmp/unrelated-canary \
+        --deny /etc/passwd \
+        --deny /tmp \
+        --deny /run/0x0-media/sandbox.sock
+'
+
+# Real upload -> probe (including single-frame decode) via sidecar -> /raw/ + /thumb/.../poster.jpg!
 url=$(curl -fsS -F "file=@$tmp/sample.mp4;type=video/mp4" "http://127.0.0.1:$PUBLIC_PORT/")
 path=${url#"http://127.0.0.1:$PUBLIC_PORT"}
 test -n "$path"
@@ -156,6 +226,14 @@ cmp "$tmp/sample.mp4" "$tmp/dl.mp4"
 curl -fsS -o "$tmp/cposter.jpg" -D "$tmp/poster.hdr" "http://127.0.0.1:$PUBLIC_PORT/thumb$path/poster.jpg"
 grep -iq '^content-type: image/jpeg' "$tmp/poster.hdr"
 python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert d[:3]==b'\xff\xd8\xff', d[:8]" "$tmp/cposter.jpg"
+
+# Corrupt mdat upload while media sidecar is UP must be rejected by single-frame decode.
+bad_url=$(curl -fsS -F "file=@$tmp/corrupt.mp4;type=video/mp4" "http://127.0.0.1:$PUBLIC_PORT/")
+bad_path=${bad_url#"http://127.0.0.1:$PUBLIC_PORT"}
+bad_raw_code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PUBLIC_PORT/raw$bad_path")
+[[ "$bad_raw_code" == 404 ]]
+bad_canon_ct=$(curl -s -D - -o /dev/null "http://127.0.0.1:$PUBLIC_PORT$bad_path" | awk -F': ' 'tolower($1)=="content-type"{print tolower($2)}' | tr -d '\r')
+[[ "$bad_canon_ct" == "application/octet-stream" ]]
 
 # Verify app itself has NO ffmpeg binary (only media sidecar does).
 if dc exec -T app sh -ec 'command -v ffmpeg' >/dev/null 2>&1; then

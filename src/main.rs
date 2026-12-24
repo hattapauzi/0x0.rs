@@ -11,9 +11,45 @@ use sqlx::postgres::PgConnectOptions;
 
 use zero_host::media::{self, sandbox::SandboxConfig};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    // Run single-threaded internal workers BEFORE constructing Tokio or loading DB/storage config.
+    // This keeps virtual address space minimal under RLIMIT_AS = 768 MiB.
+    match cli.command {
+        Command::DecodeRaster { format, input } => {
+            return ExitCode::from(media::run_decode_raster(&format, &input));
+        }
+        Command::MediaLandlockProbe { input, out, deny } => {
+            return match media::sandbox::run_landlock_probe(&input, &out, &deny) {
+                Ok(()) => {
+                    println!("landlock-probe: ok");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        _ => {}
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            eprintln!("runtime: failed to initialize async runtime");
+            return ExitCode::from(2);
+        }
+    };
+
+    runtime.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> ExitCode {
     // Run the secretless media sidecar BEFORE loading database/storage settings.
     if let Command::MediaSandbox {
         socket,
@@ -26,6 +62,7 @@ async fn main() -> ExitCode {
         }
         let config = SandboxConfig {
             max_input_bytes,
+            scratch_dir: std::path::PathBuf::from("/tmp"),
             ..SandboxConfig::default()
         };
         return match media::sandbox::run_sidecar(&socket, &config).await {
@@ -71,7 +108,9 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Command::MediaSandbox { .. } => unreachable!(),
+        Command::MediaSandbox { .. }
+        | Command::DecodeRaster { .. }
+        | Command::MediaLandlockProbe { .. } => unreachable!(),
     }
 }
 
@@ -94,9 +133,10 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         .public
         .catalog(pool.clone())
         .map_err(|_| "storage: failed to initialize catalog")?;
-    let media_config = Arc::new(SandboxConfig::with_socket(
+    let media_config = Arc::new(SandboxConfig::with_socket_and_scratch(
         settings.media_sandbox_socket,
         settings.public.max_bytes,
+        settings.public.scratch_dir().to_path_buf(),
     ));
     let state = PublicState {
         catalog,

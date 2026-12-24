@@ -3,7 +3,8 @@ pub mod sandbox;
 use std::{
     collections::VecDeque,
     env, fmt,
-    io::BufReader,
+    fs::File,
+    io::{BufReader, Seek},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -11,11 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use image::{ImageFormat, ImageReader, Limits as ImageLimits};
-use tokio::{
-    io::{AsyncSeekExt, SeekFrom},
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     catalog::{ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved},
@@ -37,6 +34,8 @@ pub const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PROBE_BYTES: usize = 64 * 1024;
 /// Wall-clock deadline for raster validation.
 pub const RASTER_DEADLINE: Duration = Duration::from_secs(5);
+/// Maximum concurrent isolated raster decode workers.
+pub const MAX_CONCURRENT_RASTER_DECODERS: usize = 4;
 /// Default concurrent poster jobs.
 pub const POSTER_CONCURRENCY: usize = 2;
 /// Maximum entries kept in the bounded poster cache.
@@ -183,10 +182,7 @@ pub async fn validate_with(
         return Err(MediaError::Unsupported);
     };
     match token.as_str() {
-        "jpeg" => validate_raster(input, ImageFormat::Jpeg).await,
-        "png" => validate_raster(input, ImageFormat::Png).await,
-        "gif" => validate_raster(input, ImageFormat::Gif).await,
-        "webp" => validate_raster(input, ImageFormat::WebP).await,
+        "jpeg" | "png" | "gif" | "webp" => validate_raster(input, token, config).await,
         "mp4" | "webm" => {
             let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
             let probe = sandbox::probe_video(input, format, config).await?;
@@ -200,68 +196,85 @@ pub async fn validate_with(
     }
 }
 
+fn raster_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RASTER_DECODERS)))
+}
+
 async fn validate_raster(
     input: &mut Scratch,
-    format: ImageFormat,
+    format_token: &str,
+    config: &SandboxConfig,
 ) -> Result<MediaFacts, MediaError> {
-    let src = input.file_mut();
-    src.seek(SeekFrom::Start(0))
-        .await
-        .map_err(|_| MediaError::Unavailable)?;
-    let size = src
-        .metadata()
-        .await
-        .map_err(|_| MediaError::Unavailable)?
-        .len();
+    let _permit = Arc::clone(raster_slots())
+        .try_acquire_owned()
+        .map_err(|_| MediaError::Busy)?;
+    let (width, height) = sandbox::run_raster_worker(input, format_token, config).await?;
+    Ok(MediaFacts::Image { width, height })
+}
+
+/// Entrypoint for the isolated `0x0 decode-raster` worker subcommand.
+/// Returns a distinct exit code so the parent maps exact `MediaError` variants:
+/// `0` = valid (prints `{width}x{height}\n` to stdout), `10` = Invalid,
+/// `11` = TooLarge, `12` = Unsupported, `13` = Unavailable.
+pub fn run_decode_raster(format_token: &str, input_path: &Path) -> u8 {
+    let format = match format_token {
+        "jpeg" => ImageFormat::Jpeg,
+        "png" => ImageFormat::Png,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::WebP,
+        _ => return 12,
+    };
+    match decode_raster_file(format, input_path) {
+        Ok((width, height)) => {
+            println!("{width}x{height}");
+            0
+        }
+        Err(MediaError::Invalid) => 10,
+        Err(MediaError::TooLarge) => 11,
+        Err(MediaError::Unsupported) => 12,
+        Err(_) => 13,
+    }
+}
+
+fn decode_raster_file(format: ImageFormat, input_path: &Path) -> Result<(u32, u32), MediaError> {
+    let mut file = File::open(input_path).map_err(|_| MediaError::Unavailable)?;
+    let size = file.metadata().map_err(|_| MediaError::Unavailable)?.len();
     if size == 0 {
         return Err(MediaError::Invalid);
     }
-    let std_file = src.try_clone().await.map_err(|_| MediaError::Unavailable)?;
-    let mut std_file = std_file.into_std().await;
 
-    let decode_task = tokio::task::spawn_blocking(move || -> Result<MediaFacts, MediaError> {
-        use std::io::Seek;
+    let mut limits = ImageLimits::default();
+    limits.max_image_width = Some(MAX_RASTER_AXIS);
+    limits.max_image_height = Some(MAX_RASTER_AXIS);
+    limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
 
-        let mut limits = ImageLimits::default();
-        limits.max_image_width = Some(MAX_RASTER_AXIS);
-        limits.max_image_height = Some(MAX_RASTER_AXIS);
-        limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
-
-        // Step 1: Check dimensions BEFORE allocating any pixel buffer.
-        std_file
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(|_| MediaError::Unavailable)?;
-        let mut dim_reader = ImageReader::with_format(BufReader::new(&mut std_file), format);
-        dim_reader.limits(limits.clone());
-        let (width, height) = dim_reader.into_dimensions().map_err(map_image_error)?;
-        if width == 0 || height == 0 {
-            return Err(MediaError::Invalid);
-        }
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or(MediaError::TooLarge)?;
-        if pixels > MAX_RASTER_PIXELS {
-            return Err(MediaError::TooLarge);
-        }
-
-        // Step 2: Full decode to reject truncated or corrupt image bodies.
-        std_file
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(|_| MediaError::Unavailable)?;
-        let mut full_reader = ImageReader::with_format(BufReader::new(&mut std_file), format);
-        full_reader.limits(limits);
-        let img = full_reader.decode().map_err(map_image_error)?;
-        if img.width() == 0 || img.height() == 0 || img.width() != width || img.height() != height {
-            return Err(MediaError::Invalid);
-        }
-        Ok(MediaFacts::Image { width, height })
-    });
-
-    match timeout(RASTER_DEADLINE, decode_task).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(MediaError::Unavailable),
-        Err(_) => Err(MediaError::Timeout),
+    // Step 1: Check dimensions BEFORE allocating any pixel buffer.
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|_| MediaError::Unavailable)?;
+    let mut dim_reader = ImageReader::with_format(BufReader::new(&mut file), format);
+    dim_reader.limits(limits.clone());
+    let (width, height) = dim_reader.into_dimensions().map_err(map_image_error)?;
+    if width == 0 || height == 0 {
+        return Err(MediaError::Invalid);
     }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(MediaError::TooLarge)?;
+    if pixels > MAX_RASTER_PIXELS {
+        return Err(MediaError::TooLarge);
+    }
+
+    // Step 2: Full decode to reject truncated or corrupt image bodies.
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|_| MediaError::Unavailable)?;
+    let mut full_reader = ImageReader::with_format(BufReader::new(&mut file), format);
+    full_reader.limits(limits);
+    let img = full_reader.decode().map_err(map_image_error)?;
+    if img.width() == 0 || img.height() == 0 || img.width() != width || img.height() != height {
+        return Err(MediaError::Invalid);
+    }
+    Ok((width, height))
 }
 
 fn map_image_error(err: image::ImageError) -> MediaError {

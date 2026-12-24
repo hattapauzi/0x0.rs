@@ -588,7 +588,12 @@ async fn huge_raster_frame_rejected_before_allocation() {
     // 8000 x 6000 = 48_000_000 pixels > 40 MP limit!
     let huge_png = make_oversized_png_header(8000, 6000);
     let mut scratch = scratch_from(&huge_png, dir.path()).await;
-    let err = media::validate(&mut scratch, &format_facts("png"))
+    let cfg = SandboxConfig {
+        scratch_dir: dir.path().to_path_buf(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let err = media::validate_with(&mut scratch, &format_facts("png"), &cfg)
         .await
         .expect_err("48 MP PNG must be rejected");
     assert_eq!(err, MediaError::TooLarge);
@@ -957,5 +962,323 @@ async fn sidecar_socket_unavailable_fails_closed_on_upload(pool: PgPool) {
     assert_eq!(
         canon.header("content-type"),
         Some("application/octet-stream")
+    );
+}
+
+#[test]
+fn landlock_restricts_unrelated_paths_and_sockets() {
+    let dir = tempfile::tempdir().unwrap();
+    let job_dir = dir.path().join("job");
+    let input = job_dir.join("input");
+    let out = job_dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(&input, b"job-input-ok").unwrap();
+
+    let canary = dir.path().join("unrelated-canary");
+    fs::write(&canary, b"DO_NOT_READ_CANARY").unwrap();
+
+    let sock_path = dir.path().join("sibling.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args([
+            "media-landlock-probe",
+            "--input",
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--deny",
+            canary.to_str().unwrap(),
+            "--deny",
+            "/etc/passwd",
+            "--deny",
+            "/tmp",
+            "--deny",
+            sock_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run 0x0 media-landlock-probe");
+    assert!(
+        status.success(),
+        "0x0 media-landlock-probe failed: {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn raster_decode_valid_formats_and_busy_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_dir = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+
+    for (token, fmt, w, h) in [
+        ("jpeg", ImageFormat::Jpeg, 32, 24),
+        ("png", ImageFormat::Png, 32, 24),
+        ("gif", ImageFormat::Gif, 16, 16),
+        ("webp", ImageFormat::WebP, 20, 20),
+    ] {
+        let bytes = make_raster_bytes(fmt, w, h);
+        let mut scratch = scratch_from(&bytes, &scratch_dir).await;
+        let media = media::validate_with(&mut scratch, &format_facts(token), &cfg)
+            .await
+            .unwrap_or_else(|e| panic!("valid {token} failed via decode-raster: {e}"));
+        assert_eq!(
+            media,
+            MediaFacts::Image {
+                width: w,
+                height: h
+            }
+        );
+    }
+
+    // 48 MP PNG rejected as TooLarge by the isolated decode-raster worker.
+    let huge_png = make_oversized_png_header(8000, 6000);
+    let mut huge_scratch = scratch_from(&huge_png, &scratch_dir).await;
+    assert_eq!(
+        media::validate_with(&mut huge_scratch, &format_facts("png"), &cfg).await,
+        Err(MediaError::TooLarge)
+    );
+
+    // Bounded concurrency: 4 slow workers saturate slots, 5th returns MediaError::Busy.
+    let worker = dir.path().join("slow-decode-worker.sh");
+    fs::write(&worker, "#!/bin/sh\nsleep 0.5\nprintf '1x1\\n'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let slow_cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(worker),
+        raster_timeout: Duration::from_secs(3),
+        ..SandboxConfig::default()
+    };
+    let png = make_raster_bytes(ImageFormat::Png, 4, 4);
+    let mut tasks = Vec::new();
+    for _ in 0..media::MAX_CONCURRENT_RASTER_DECODERS {
+        let png_clone = png.clone();
+        let sr = scratch_dir.clone();
+        let c = slow_cfg.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut s = scratch_from(&png_clone, &sr).await;
+            media::validate_with(&mut s, &format_facts("png"), &c).await
+        }));
+    }
+    sleep(Duration::from_millis(120)).await;
+    let mut extra = scratch_from(&png, &scratch_dir).await;
+    let busy_res = media::validate_with(&mut extra, &format_facts("png"), &slow_cfg).await;
+    assert_eq!(busy_res, Err(MediaError::Busy));
+    for t in tasks {
+        let _ = t.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn raster_decode_timeout_kills_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_dir = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let token = format!("0x0-raster-timeout-{}", uuid::Uuid::new_v4());
+    let worker = dir.path().join(format!("{token}.sh"));
+    fs::write(&worker, "#!/bin/sh\nsleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(worker),
+        raster_timeout: Duration::from_millis(300),
+        ..SandboxConfig::default()
+    };
+    let png = make_raster_bytes(ImageFormat::Png, 8, 8);
+    let mut scratch = scratch_from(&png, &scratch_dir).await;
+
+    let validate_task = tokio::spawn(async move {
+        media::validate_with(&mut scratch, &format_facts("png"), &cfg).await
+    });
+
+    // Find the real spawned worker PID by scanning /proc/<pid>/cmdline for our unique token.
+    let mut found_pid: Option<i32> = None;
+    let scan_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < scan_deadline {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if let Ok(cmdline) = fs::read(entry.path().join("cmdline"))
+                    && cmdline.windows(token.len()).any(|w| w == token.as_bytes())
+                {
+                    found_pid = Some(pid);
+                    break;
+                }
+            }
+        }
+        if found_pid.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let worker_pid = found_pid.expect("did not observe spawned raster worker in /proc");
+
+    let err = validate_task
+        .await
+        .unwrap()
+        .expect_err("slow raster worker must time out");
+    assert_eq!(err, MediaError::Timeout);
+
+    // Worker PID must already be killed AND reaped (ESRCH, not a zombie).
+    let rc = unsafe { libc::kill(worker_pid, 0) };
+    assert_eq!(
+        rc, -1,
+        "raster worker PID {worker_pid} still alive after timeout"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "expected ESRCH for reaped raster worker PID {worker_pid}"
+    );
+}
+
+#[tokio::test]
+async fn crafted_mp4_valid_metadata_corrupt_mdat_rejected() {
+    let mut mp4 = make_video_bytes("mp4");
+    // Locate the `mdat` box and corrupt its video bitstream payload while preserving moov/trak/tkhd/stsd/stsz/stco.
+    let mdat_pos = mp4
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("sample MP4 must contain mdat box");
+    let box_start = mdat_pos - 4;
+    let box_size = u32::from_be_bytes([
+        mp4[box_start],
+        mp4[box_start + 1],
+        mp4[box_start + 2],
+        mp4[box_start + 3],
+    ]) as usize;
+    let payload_start = mdat_pos + 4;
+    let payload_end = if box_size == 0 {
+        mp4.len()
+    } else {
+        (box_start + box_size).min(mp4.len())
+    };
+    assert!(payload_end > payload_start + 16);
+    for byte in &mut mp4[payload_start..payload_end] {
+        *byte = 0xFF;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let crafted_path = dir.path().join("crafted.mp4");
+    fs::write(&crafted_path, &mp4).unwrap();
+
+    // Prove ffprobe alone WOULD accept this crafted MP4 (valid metadata, corrupt mdat).
+    let ffprobe_out = Command::new("/usr/bin/ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            "-enable_drefs",
+            "0",
+            "-use_absolute_path",
+            "0",
+            "-show_entries",
+            "format=duration:stream=codec_type,width,height,codec_name",
+            "-of",
+            "json",
+            "-i",
+            crafted_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("host ffprobe required");
+    assert!(
+        ffprobe_out.status.success(),
+        "expected ffprobe to exit 0 on crafted MP4"
+    );
+    assert!(
+        sandbox::parse_probe_json(&ffprobe_out.stdout).is_ok(),
+        "expected ffprobe JSON alone to look valid: {}",
+        String::from_utf8_lossy(&ffprobe_out.stdout)
+    );
+
+    // Bounded single-frame decode validation MUST reject it as MediaError::Invalid.
+    let mut scratch = scratch_from(&mp4, dir.path()).await;
+    let cfg = SandboxConfig::default();
+    assert_eq!(
+        media::validate_with(&mut scratch, &format_facts("mp4"), &cfg).await,
+        Err(MediaError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn native_bwrap_and_raster_use_config_scratch_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_parent = dir.path().join("custom-scratch");
+    fs::create_dir_all(&scratch_parent).unwrap();
+    let missing_scratch = dir.path().join("does-not-exist-scratch");
+
+    let mp4 = make_video_bytes("mp4");
+    let png = make_raster_bytes(ImageFormat::Png, 16, 12);
+
+    // 1. Missing config.scratch_dir MUST fail rather than falling back to std::env::temp_dir().
+    let bad_cfg = SandboxConfig {
+        scratch_dir: missing_scratch,
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let mut s_vid = scratch_from(&mp4, &scratch_parent).await;
+    assert_eq!(
+        sandbox::probe_video(&mut s_vid, VideoFormat::Mp4, &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+    let mut s_post = scratch_from(&mp4, &scratch_parent).await;
+    assert_eq!(
+        sandbox::extract_poster(&mut s_post, VideoFormat::Mp4, &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+    let mut s_img = scratch_from(&png, &scratch_parent).await;
+    assert_eq!(
+        media::validate_with(&mut s_img, &format_facts("png"), &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+
+    // 2. Valid config.scratch_dir succeeds for probe, poster, and raster decode.
+    let ok_cfg = SandboxConfig {
+        scratch_dir: scratch_parent.clone(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let mut s_vid2 = scratch_from(&mp4, &scratch_parent).await;
+    assert!(
+        sandbox::probe_video(&mut s_vid2, VideoFormat::Mp4, &ok_cfg)
+            .await
+            .is_ok()
+    );
+    let mut s_post2 = scratch_from(&mp4, &scratch_parent).await;
+    assert!(
+        sandbox::extract_poster(&mut s_post2, VideoFormat::Mp4, &ok_cfg)
+            .await
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF])
+    );
+    let mut s_img2 = scratch_from(&png, &scratch_parent).await;
+    assert_eq!(
+        media::validate_with(&mut s_img2, &format_facts("png"), &ok_cfg).await,
+        Ok(MediaFacts::Image {
+            width: 16,
+            height: 12
+        })
     );
 }

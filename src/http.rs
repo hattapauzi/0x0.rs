@@ -47,7 +47,11 @@ impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
         Self {
             catalog,
-            media_config: Arc::new(SandboxConfig::with_socket(None, settings.max_bytes)),
+            media_config: Arc::new(SandboxConfig::with_socket_and_scratch(
+                None,
+                settings.max_bytes,
+                settings.scratch_dir().to_path_buf(),
+            )),
             settings,
             poster_cache: PosterCache::default(),
         }

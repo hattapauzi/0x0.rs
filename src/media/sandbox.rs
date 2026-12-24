@@ -1,12 +1,21 @@
 use std::{
-    env, fs,
+    env,
+    ffi::CString,
+    fs,
     io::{self, ErrorKind},
     net::UdpSocket,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, PermissionsExt},
+            net::UnixStream as StdUnixStream,
+        },
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -20,7 +29,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError};
+use super::{MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError, RASTER_DEADLINE};
 use crate::storage::Scratch;
 
 const REQ_MAGIC: &[u8; 4] = b"0X0M";
@@ -37,13 +46,395 @@ const STATUS_UNAVAILABLE: u8 = 4;
 const STATUS_TOO_LARGE: u8 = 5;
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+const MAX_FRAME_BYTES: usize = 16;
+const MAX_RASTER_WORKER_STDOUT: usize = 64;
 const MAX_FSIZE_BYTES: u64 = 8 * 1024 * 1024;
 // Calibrated on host ffmpeg n9.1 (shared vulkan/placebo/llvm libs) and Debian ffmpeg 5.1.9
 // for 720p MP4/WebM probing and poster extraction.
 const MAX_VIRTUAL_MEM_BYTES: u64 = 1024 * 1024 * 1024;
+// Calibrated for 512 MiB image::Limits::max_alloc + single-threaded Rust runtime.
+const RASTER_MAX_CPU_SECS: u64 = 6;
+const RASTER_MAX_VIRTUAL_MEM_BYTES: u64 = 768 * 1024 * 1024;
+const RASTER_MAX_NOFILE: u64 = 64;
 /// Default sidecar max input (96 MiB), leaving headroom inside Compose's 128 MiB `/tmp` tmpfs
 /// and 512 MiB container `mem_limit`.
 pub const SIDECAR_DEFAULT_MAX_INPUT: u64 = 96 * 1024 * 1024;
+
+// Linux Landlock LSM ABI constants (same syscall numbers on x86_64 and aarch64).
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+#[cfg(target_os = "linux")]
+const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+#[cfg(target_os = "linux")]
+const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_ABI_V1_MASK: u64 = 0x1fff;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+// ABI v9: restricts connect(2)/sendmsg(2) to pathname Unix sockets outside the domain with EACCES.
+#[cfg(target_os = "linux")]
+const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+
+// ABI v6: restricts abstract Unix sockets and signals outside the domain.
+#[cfg(target_os = "linux")]
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+#[cfg(target_os = "linux")]
+const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttrV6 {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_landlock_abi() -> io::Result<u32> {
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<LandlockRulesetAttr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc as u32)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_landlock_abi() -> io::Result<u32> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "Landlock LSM requires Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_handled_fs(abi: u32) -> io::Result<u64> {
+    if abi == 0 {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "Landlock LSM ABI >= 1 required",
+        ));
+    }
+    let mut handled = LANDLOCK_ACCESS_FS_ABI_V1_MASK;
+    if abi >= 2 {
+        handled |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if abi >= 3 {
+        handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    if abi >= 9 {
+        handled |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX;
+    }
+    Ok(handled)
+}
+
+#[cfg(target_os = "linux")]
+fn open_path_fd(path: &Path) -> io::Result<OwnedFd> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd was just returned by open(2) and is uniquely owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_allow_path(ruleset_fd: RawFd, path: &Path, allowed_access: u64) -> io::Result<()> {
+    let parent = open_path_fd(path)?;
+    let attr = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd: parent.as_raw_fd(),
+    };
+    let rc = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_allow_optional(ruleset_fd: RawFd, path: &Path, allowed_access: u64) -> io::Result<()> {
+    match landlock_allow_path(ruleset_fd, path, allowed_access) {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Build a kernel-enforced Landlock ruleset BEFORE spawning a child so `pre_exec`
+/// only executes async-signal-safe `prctl` + `landlock_restrict_self`.
+#[cfg(target_os = "linux")]
+pub fn build_job_ruleset(
+    input_file: &Path,
+    out_dir: Option<&Path>,
+    exec_bin: Option<&Path>,
+) -> io::Result<OwnedFd> {
+    let abi = probe_landlock_abi()?;
+    let handled = landlock_handled_fs(abi)?;
+    let fd = if abi >= 6 {
+        let attr = LandlockRulesetAttrV6 {
+            handled_access_fs: handled,
+            handled_access_net: 0,
+            scoped: LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL,
+        };
+        unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttrV6,
+                std::mem::size_of::<LandlockRulesetAttrV6>(),
+                0u32,
+            )
+        }
+    } else {
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: handled,
+        };
+        unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0u32,
+            )
+        }
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd was just returned by landlock_create_ruleset(2) and is uniquely owned here.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    let rfd = ruleset.as_raw_fd();
+
+    let ro_dir_access =
+        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    for dir in ["/usr", "/lib", "/lib64", "/bin", "/proc/self"] {
+        landlock_allow_optional(rfd, Path::new(dir), ro_dir_access)?;
+    }
+
+    // Regular files must NOT receive READ_DIR (kernel rejects with EINVAL).
+    for file in ["/etc/ld.so.cache", "/dev/zero", "/dev/urandom"] {
+        landlock_allow_optional(rfd, Path::new(file), LANDLOCK_ACCESS_FS_READ_FILE)?;
+    }
+    let mut null_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if abi >= 3 {
+        null_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    landlock_allow_optional(rfd, Path::new("/dev/null"), null_access)?;
+
+    // Single per-job input file (read-only).
+    landlock_allow_path(rfd, input_file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+
+    // Optional worker executable outside /usr (e.g., decode-raster binary path).
+    if let Some(bin) = exec_bin {
+        landlock_allow_path(
+            rfd,
+            bin,
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        )?;
+    }
+
+    // Optional single per-job writable output directory (never /tmp or /run).
+    // Never grant RESOLVE_UNIX so children cannot connect to parent-domain sockets.
+    if let Some(out) = out_dir {
+        landlock_allow_path(rfd, out, handled & !LANDLOCK_ACCESS_FS_RESOLVE_UNIX)?;
+    }
+
+    Ok(ruleset)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn build_job_ruleset(
+    _input_file: &Path,
+    _out_dir: Option<&Path>,
+    _exec_bin: Option<&Path>,
+) -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "Landlock LSM requires Linux",
+    ))
+}
+
+/// Apply a pre-built Landlock ruleset FD to the calling thread/process.
+/// Strictly async-signal-safe when invoked inside `pre_exec`.
+#[cfg(target_os = "linux")]
+pub fn restrict_with_ruleset(ruleset_fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restrict_with_ruleset(_ruleset_fd: RawFd) -> io::Result<()> {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "Landlock LSM requires Linux",
+    ))
+}
+
+/// Diagnostic self-check invoked by the hidden `0x0 media-landlock-probe` subcommand.
+/// Applies the exact sidecar per-job Landlock ruleset to the calling process and verifies
+/// `input` is readable, `out` is writable, and every `denied` path fails with `EACCES`.
+pub fn run_landlock_probe(input: &Path, out: &Path, denied: &[PathBuf]) -> Result<(), String> {
+    enum DenyKind {
+        File,
+        Dir,
+        Socket,
+    }
+
+    let mut targets = Vec::with_capacity(denied.len());
+    for path in denied {
+        let meta = fs::symlink_metadata(path).map_err(|e| {
+            format!(
+                "landlock-probe: deny target {} missing: {e}",
+                path.display()
+            )
+        })?;
+        let kind = if meta.file_type().is_socket() {
+            DenyKind::Socket
+        } else if meta.file_type().is_dir() {
+            DenyKind::Dir
+        } else {
+            DenyKind::File
+        };
+        targets.push((path, kind));
+    }
+
+    let abi = probe_landlock_abi()
+        .map_err(|e| format!("landlock-probe: probe_landlock_abi failed: {e}"))?;
+    let ruleset = build_job_ruleset(input, Some(out), None)
+        .map_err(|e| format!("landlock-probe: build_job_ruleset failed: {e}"))?;
+    restrict_with_ruleset(ruleset.as_raw_fd())
+        .map_err(|e| format!("landlock-probe: restrict_with_ruleset failed: {e}"))?;
+    drop(ruleset);
+
+    // Allowed: reading the single job input.
+    let _ = fs::read(input)
+        .map_err(|e| format!("landlock-probe: reading allowed input failed: {e}"))?;
+
+    // Allowed: writing inside the single job output dir.
+    let probe_file = out.join(".landlock-ok");
+    fs::write(&probe_file, b"ok")
+        .map_err(|e| format!("landlock-probe: writing allowed out dir failed: {e}"))?;
+    fs::remove_file(&probe_file)
+        .map_err(|e| format!("landlock-probe: removing probe file in out dir failed: {e}"))?;
+
+    // Denied: every unrelated path must fail with EACCES.
+    for (path, kind) in targets {
+        let err = match kind {
+            DenyKind::File => match fs::File::open(path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "landlock-probe: DENIED file {} was unexpectedly readable",
+                        path.display()
+                    ));
+                }
+                Err(e) => e,
+            },
+            DenyKind::Dir => match fs::read_dir(path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "landlock-probe: DENIED dir {} was unexpectedly listable",
+                        path.display()
+                    ));
+                }
+                Err(e) => e,
+            },
+            DenyKind::Socket => {
+                // Always verify open(2) fails with EACCES.
+                let open_err = match fs::File::open(path) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "landlock-probe: DENIED socket {} was unexpectedly openable",
+                            path.display()
+                        ));
+                    }
+                    Err(e) => e,
+                };
+                if open_err.raw_os_error() != Some(libc::EACCES) {
+                    return Err(format!(
+                        "landlock-probe: expected EACCES opening socket {}, got {open_err} (errno {:?})",
+                        path.display(),
+                        open_err.raw_os_error()
+                    ));
+                }
+                // On Landlock ABI >= 9 (LANDLOCK_ACCESS_FS_RESOLVE_UNIX), connect(2) must also fail with EACCES.
+                if abi >= 9 {
+                    match StdUnixStream::connect(path) {
+                        Ok(_) => {
+                            return Err(format!(
+                                "landlock-probe: DENIED socket {} was unexpectedly connectable",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => e,
+                    }
+                } else {
+                    open_err
+                }
+            }
+        };
+        if err.raw_os_error() != Some(libc::EACCES) {
+            return Err(format!(
+                "landlock-probe: expected EACCES for {}, got {err} (errno {:?})",
+                path.display(),
+                err.raw_os_error()
+            ));
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -94,6 +485,12 @@ pub struct SandboxConfig {
     pub ffmpeg_bin: PathBuf,
     pub timeout: Duration,
     pub max_input_bytes: u64,
+    /// Scratch directory for native `bwrap` and raster worker staging (wired from `STORAGE_SCRATCH`).
+    pub scratch_dir: PathBuf,
+    /// Optional override for the raster worker executable (defaults to `std::env::current_exe()`).
+    pub decode_bin: Option<PathBuf>,
+    /// Wall-clock deadline for each isolated raster decode worker.
+    pub raster_timeout: Duration,
 }
 
 impl Default for SandboxConfig {
@@ -105,15 +502,27 @@ impl Default for SandboxConfig {
             ffmpeg_bin: PathBuf::from("/usr/bin/ffmpeg"),
             timeout: Duration::from_secs(10),
             max_input_bytes: SIDECAR_DEFAULT_MAX_INPUT,
+            scratch_dir: env::temp_dir(),
+            decode_bin: None,
+            raster_timeout: RASTER_DEADLINE,
         }
     }
 }
 
 impl SandboxConfig {
     pub fn with_socket(socket: Option<PathBuf>, max_input_bytes: u64) -> Self {
+        Self::with_socket_and_scratch(socket, max_input_bytes, env::temp_dir())
+    }
+
+    pub fn with_socket_and_scratch(
+        socket: Option<PathBuf>,
+        max_input_bytes: u64,
+        scratch_dir: PathBuf,
+    ) -> Self {
         Self {
             socket,
             max_input_bytes,
+            scratch_dir,
             ..Self::default()
         }
     }
@@ -130,6 +539,65 @@ pub struct ProbeInfo {
 pub struct CommandOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct SpawnLimits {
+    cpu_secs: u64,
+    fsize_bytes: u64,
+    nofile: u64,
+    as_bytes: u64,
+}
+
+impl SpawnLimits {
+    fn media(wall_timeout: Duration) -> Self {
+        Self {
+            cpu_secs: wall_timeout.as_secs().saturating_add(2).max(2),
+            fsize_bytes: MAX_FSIZE_BYTES,
+            nofile: 128,
+            as_bytes: MAX_VIRTUAL_MEM_BYTES,
+        }
+    }
+
+    fn raster() -> Self {
+        Self {
+            cpu_secs: RASTER_MAX_CPU_SECS,
+            fsize_bytes: 0,
+            nofile: RASTER_MAX_NOFILE,
+            as_bytes: RASTER_MAX_VIRTUAL_MEM_BYTES,
+        }
+    }
+}
+
+struct KillGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl KillGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KillGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pid);
+        }
+    }
+}
+
+fn remaining_timeout(deadline: Instant) -> Result<Duration, MediaError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(MediaError::Timeout);
+    }
+    Ok(rem)
 }
 
 #[derive(Deserialize)]
@@ -165,19 +633,38 @@ pub async fn probe_video(
         call_sidecar(socket, OP_PROBE, format, input, config, MAX_PROBE_BYTES).await?
     } else {
         let (_dir, input_path, out_dir) =
-            copy_to_job_paths(input, &env::temp_dir(), config.max_input_bytes).await?;
-        let args = ffprobe_args(format, "/in/input");
-        let output = run_bwrap_command(
+            copy_to_job_paths(input, &config.scratch_dir, config.max_input_bytes).await?;
+        let deadline = Instant::now() + config.timeout;
+
+        let probe_args = ffprobe_args(format, "/in/input");
+        let probe_out = run_bwrap_command(
             config,
             &input_path,
             &out_dir,
             &config.ffprobe_bin,
-            &args,
+            &probe_args,
             MAX_PROBE_BYTES,
-            config.timeout,
+            remaining_timeout(deadline)?,
         )
         .await?;
-        Bytes::from(output.stdout)
+        let info = parse_probe_json(&probe_out.stdout)?;
+
+        // Step 2: bounded single-frame decode in the same sandbox using remaining deadline.
+        let frame_args = ffmpeg_single_frame_args(format, "/in/input");
+        let frame_out = run_bwrap_command(
+            config,
+            &input_path,
+            &out_dir,
+            &config.ffmpeg_bin,
+            &frame_args,
+            MAX_FRAME_BYTES,
+            remaining_timeout(deadline)?,
+        )
+        .await?;
+        if frame_out.stdout.len() != 3 {
+            return Err(MediaError::Invalid);
+        }
+        return Ok(info);
     };
     parse_probe_json(&raw)
 }
@@ -191,7 +678,7 @@ pub async fn extract_poster(
         call_sidecar(socket, OP_POSTER, format, input, config, MAX_POSTER_BYTES).await?
     } else {
         let (_dir, input_path, out_dir) =
-            copy_to_job_paths(input, &env::temp_dir(), config.max_input_bytes).await?;
+            copy_to_job_paths(input, &config.scratch_dir, config.max_input_bytes).await?;
         let args = ffmpeg_poster_args(format, "/in/input");
         let output = run_bwrap_command(
             config,
@@ -207,6 +694,81 @@ pub async fn extract_poster(
     };
     validate_poster_jpeg(&jpeg)?;
     Ok(jpeg)
+}
+
+enum SpawnError {
+    Media(MediaError),
+    ExitStatus(i32),
+}
+
+impl From<MediaError> for SpawnError {
+    fn from(err: MediaError) -> Self {
+        Self::Media(err)
+    }
+}
+
+impl SpawnError {
+    fn into_media_error(self) -> MediaError {
+        match self {
+            Self::Media(err) => err,
+            Self::ExitStatus(_) => MediaError::Invalid,
+        }
+    }
+}
+
+/// Execute the isolated, Landlock-restricted, resource-limited `decode-raster` worker.
+pub async fn run_raster_worker(
+    input: &mut Scratch,
+    format_token: &str,
+    config: &SandboxConfig,
+) -> Result<(u32, u32), MediaError> {
+    let decode_bin = match &config.decode_bin {
+        Some(path) => path.clone(),
+        None => env::current_exe().map_err(|_| MediaError::Unavailable)?,
+    };
+    let (_dir, input_path) =
+        copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes).await?;
+    let ruleset = build_job_ruleset(&input_path, None, Some(&decode_bin))
+        .map_err(|_| MediaError::SandboxUnavailable)?;
+
+    let mut cmd = Command::new(&decode_bin);
+    cmd.arg("decode-raster")
+        .arg("--format")
+        .arg(format_token)
+        .arg("--input")
+        .arg(&input_path);
+
+    let output = match spawn_and_collect_inner(
+        cmd,
+        MAX_RASTER_WORKER_STDOUT,
+        config.raster_timeout,
+        SpawnLimits::raster(),
+        false,
+        Some(ruleset),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(SpawnError::ExitStatus(10)) => return Err(MediaError::Invalid),
+        Err(SpawnError::ExitStatus(11)) => return Err(MediaError::TooLarge),
+        Err(SpawnError::ExitStatus(12)) => return Err(MediaError::Unsupported),
+        Err(SpawnError::ExitStatus(_)) => return Err(MediaError::Unavailable),
+        Err(SpawnError::Media(e)) => return Err(e),
+    };
+
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| MediaError::Invalid)?;
+    let (w_str, h_str) = text.trim().split_once('x').ok_or(MediaError::Invalid)?;
+    let width: u32 = w_str
+        .parse()
+        .ok()
+        .filter(|&w| w > 0)
+        .ok_or(MediaError::Invalid)?;
+    let height: u32 = h_str
+        .parse()
+        .ok()
+        .filter(|&h| h > 0)
+        .ok_or(MediaError::Invalid)?;
+    Ok((width, height))
 }
 
 fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
@@ -228,6 +790,45 @@ fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
         "json",
         "-i",
         input_path,
+    ]);
+    args
+}
+
+fn ffmpeg_single_frame_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
+    let mut args = vec![
+        "-v",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        format.demuxer(),
+    ];
+    if format == VideoFormat::Mp4 {
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    args.extend([
+        "-threads",
+        "1",
+        "-xerror",
+        "-err_detect",
+        "+explode",
+        "-i",
+        input_path,
+        "-map",
+        "0:v:0",
+        "-sn",
+        "-dn",
+        "-an",
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-vf",
+        "scale=1:1",
+        "pipe:1",
     ]);
     args
 }
@@ -329,20 +930,16 @@ pub fn parse_probe_json(bytes: &[u8]) -> Result<ProbeInfo, MediaError> {
     })
 }
 
-async fn copy_to_job_paths(
+async fn copy_to_job_input(
     input: &mut Scratch,
     root: &Path,
     max_bytes: u64,
-) -> Result<(TempDir, PathBuf, PathBuf), MediaError> {
+) -> Result<(TempDir, PathBuf), MediaError> {
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root)
         .map_err(|_| MediaError::Unavailable)?;
     let input_path = dir.path().join("input");
-    let out_dir = dir.path().join("out");
-    fs::create_dir(&out_dir).map_err(|_| MediaError::Unavailable)?;
-    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700))
-        .map_err(|_| MediaError::Unavailable)?;
 
     let src = input.file_mut();
     src.seek(SeekFrom::Start(0))
@@ -387,6 +984,19 @@ async fn copy_to_job_paths(
     }
     dst.flush().await.map_err(|_| MediaError::Unavailable)?;
     drop(dst);
+    Ok((dir, input_path))
+}
+
+async fn copy_to_job_paths(
+    input: &mut Scratch,
+    root: &Path,
+    max_bytes: u64,
+) -> Result<(TempDir, PathBuf, PathBuf), MediaError> {
+    let (dir, input_path) = copy_to_job_input(input, root, max_bytes).await?;
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir).map_err(|_| MediaError::Unavailable)?;
+    fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|_| MediaError::Unavailable)?;
     Ok((dir, input_path, out_dir))
 }
 
@@ -441,16 +1051,27 @@ pub async fn run_bwrap_command(
         .arg("--")
         .arg(program)
         .args(args);
-    spawn_and_collect(cmd, max_stdout, wall_timeout, true).await
+    spawn_and_collect_inner(
+        cmd,
+        max_stdout,
+        wall_timeout,
+        SpawnLimits::media(wall_timeout),
+        true,
+        None,
+    )
+    .await
+    .map_err(SpawnError::into_media_error)
 }
 
-async fn spawn_and_collect(
+async fn spawn_and_collect_inner(
     mut cmd: Command,
     max_stdout: usize,
     wall_timeout: Duration,
+    limits: SpawnLimits,
     is_bwrap: bool,
-) -> Result<CommandOutput, MediaError> {
-    let cpu_secs = wall_timeout.as_secs().saturating_add(2).max(2);
+    landlock_ruleset: Option<OwnedFd>,
+) -> Result<CommandOutput, SpawnError> {
+    let landlock_fd = landlock_ruleset.as_ref().map(|fd| fd.as_raw_fd());
     cmd.env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -464,25 +1085,32 @@ async fn spawn_and_collect(
                 return Err(io::Error::last_os_error());
             }
             close_fds_above_stderr();
-            set_rlimit(libc::RLIMIT_CPU, cpu_secs)?;
-            set_rlimit(libc::RLIMIT_FSIZE, MAX_FSIZE_BYTES)?;
-            set_rlimit(libc::RLIMIT_NOFILE, 128)?;
-            set_rlimit(libc::RLIMIT_AS, MAX_VIRTUAL_MEM_BYTES)?;
+            set_rlimit(libc::RLIMIT_CPU, limits.cpu_secs)?;
+            set_rlimit(libc::RLIMIT_FSIZE, limits.fsize_bytes)?;
+            set_rlimit(libc::RLIMIT_NOFILE, limits.nofile)?;
+            set_rlimit(libc::RLIMIT_AS, limits.as_bytes)?;
             // RLIMIT_NPROC is accounted per real UID on Linux and would collide with sibling
             // host processes/threads under the same UID; Docker Compose enforces `pids_limit: 64`
             // on the dedicated `media` sidecar, and ffmpeg runs with `-threads 1`.
+            if let Some(rfd) = landlock_fd {
+                restrict_with_ruleset(rfd)?;
+            }
             Ok(())
         });
     }
 
     let mut child = cmd.spawn().map_err(|_| {
         if is_bwrap {
-            MediaError::SandboxUnavailable
+            SpawnError::Media(MediaError::SandboxUnavailable)
         } else {
-            MediaError::Unavailable
+            SpawnError::Media(MediaError::Unavailable)
         }
     })?;
+    // Parent no longer needs the ruleset FD once the child has cloned it.
+    drop(landlock_ruleset);
+
     let pid = child.id();
+    let mut guard = KillGroupGuard::new(pid);
     let stdout = child.stdout.take().ok_or(MediaError::Unavailable)?;
     let stderr = child.stderr.take().ok_or(MediaError::Unavailable)?;
 
@@ -517,12 +1145,18 @@ async fn spawn_and_collect(
 
     match timeout(wall_timeout, job).await {
         Ok(Ok((status, out, err))) => {
+            guard.disarm();
             if !status.success() {
                 let err_text = String::from_utf8_lossy(&err);
                 if is_bwrap && err_text.contains("bwrap:") {
-                    return Err(MediaError::SandboxUnavailable);
+                    return Err(SpawnError::Media(MediaError::SandboxUnavailable));
                 }
-                return Err(MediaError::Invalid);
+                if let Some(code) = status.code()
+                    && (10..=13).contains(&code)
+                {
+                    return Err(SpawnError::ExitStatus(code));
+                }
+                return Err(SpawnError::Media(MediaError::Invalid));
             }
             Ok(CommandOutput {
                 stdout: out,
@@ -532,12 +1166,14 @@ async fn spawn_and_collect(
         Ok(Err(e)) => {
             kill_process_group(pid);
             let _ = child.wait().await;
-            Err(e)
+            guard.disarm();
+            Err(SpawnError::Media(e))
         }
         Err(_) => {
             kill_process_group(pid);
             let _ = child.wait().await;
-            Err(MediaError::Timeout)
+            guard.disarm();
+            Err(SpawnError::Media(MediaError::Timeout))
         }
     }
 }
@@ -556,7 +1192,8 @@ fn kill_process_group(pid: Option<u32>) {
 
 fn close_fds_above_stderr() {
     // CLOSE_RANGE_CLOEXEC ensures execve atomically closes every inherited FD > 2
-    // without disturbing std::process::Command's internal exec-error status pipe.
+    // without disturbing std::process::Command's internal exec-error status pipe
+    // or closing a pre-built Landlock ruleset FD before landlock_restrict_self.
     const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
     let rc = unsafe {
         libc::syscall(
@@ -811,6 +1448,15 @@ pub fn verify_sidecar_containment() -> Result<(), String> {
         return Err("media-sandbox: /run/secrets must not be mounted in sidecar".to_owned());
     }
 
+    // 4. Kernel Landlock LSM ABI >= 1 must be available for per-job filesystem boundaries.
+    let abi = probe_landlock_abi()
+        .map_err(|err| format!("media-sandbox: Landlock LSM unavailable: {err}"))?;
+    if abi < 1 {
+        return Err(format!(
+            "media-sandbox: Landlock LSM ABI >= 1 required (got {abi})"
+        ));
+    }
+
     Ok(())
 }
 
@@ -948,6 +1594,12 @@ async fn handle_sidecar_conn(
         Err(_) => return write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await,
     };
     let input_path = job_dir.path().join("input");
+    let out_dir = job_dir.path().join("out");
+    if fs::create_dir(&out_dir).is_err()
+        || fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700)).is_err()
+    {
+        return write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await;
+    }
     let mut file = match tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -992,22 +1644,86 @@ async fn handle_sidecar_conn(
     };
 
     let result = if op == OP_PROBE {
-        let mut cmd = Command::new(&config.ffprobe_bin);
-        cmd.args(ffprobe_args(format, input_str));
-        spawn_and_collect(cmd, MAX_PROBE_BYTES, config.timeout, false).await
+        let deadline = Instant::now() + config.timeout;
+        let probe_res = match (
+            remaining_timeout(deadline),
+            build_job_ruleset(&input_path, Some(&out_dir), None),
+        ) {
+            (Ok(rem), Ok(ruleset)) => {
+                let mut cmd = Command::new(&config.ffprobe_bin);
+                cmd.args(ffprobe_args(format, input_str));
+                spawn_and_collect_inner(
+                    cmd,
+                    MAX_PROBE_BYTES,
+                    rem,
+                    SpawnLimits::media(rem),
+                    false,
+                    Some(ruleset),
+                )
+                .await
+                .map_err(SpawnError::into_media_error)
+            }
+            (Err(e), _) => Err(e),
+            (_, Err(_)) => Err(MediaError::SandboxUnavailable),
+        };
+        match probe_res {
+            Ok(probe_out) => {
+                if parse_probe_json(&probe_out.stdout).is_err() {
+                    Err(MediaError::Invalid)
+                } else {
+                    match (
+                        remaining_timeout(deadline),
+                        build_job_ruleset(&input_path, Some(&out_dir), None),
+                    ) {
+                        (Ok(rem), Ok(ruleset)) => {
+                            let mut cmd = Command::new(&config.ffmpeg_bin);
+                            cmd.args(ffmpeg_single_frame_args(format, input_str));
+                            match spawn_and_collect_inner(
+                                cmd,
+                                MAX_FRAME_BYTES,
+                                rem,
+                                SpawnLimits::media(rem),
+                                false,
+                                Some(ruleset),
+                            )
+                            .await
+                            .map_err(SpawnError::into_media_error)
+                            {
+                                Ok(frame_out) if frame_out.stdout.len() == 3 => Ok(probe_out),
+                                Ok(_) => Err(MediaError::Invalid),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        (Err(e), _) => Err(e),
+                        (_, Err(_)) => Err(MediaError::SandboxUnavailable),
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
     } else {
-        let mut cmd = Command::new(&config.ffmpeg_bin);
-        cmd.args(ffmpeg_poster_args(format, input_str));
-        spawn_and_collect(cmd, MAX_POSTER_BYTES, config.timeout, false).await
+        match build_job_ruleset(&input_path, Some(&out_dir), None) {
+            Ok(ruleset) => {
+                let mut cmd = Command::new(&config.ffmpeg_bin);
+                cmd.args(ffmpeg_poster_args(format, input_str));
+                spawn_and_collect_inner(
+                    cmd,
+                    MAX_POSTER_BYTES,
+                    config.timeout,
+                    SpawnLimits::media(config.timeout),
+                    false,
+                    Some(ruleset),
+                )
+                .await
+                .map_err(SpawnError::into_media_error)
+            }
+            Err(_) => Err(MediaError::SandboxUnavailable),
+        }
     };
 
     match result {
         Ok(out) => {
-            if op == OP_PROBE {
-                if parse_probe_json(&out.stdout).is_err() {
-                    return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
-                }
-            } else if validate_poster_jpeg(&out.stdout).is_err() {
+            if op == OP_POSTER && validate_poster_jpeg(&out.stdout).is_err() {
                 return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
             }
             write_sidecar_response(&mut stream, STATUS_OK, &out.stdout).await
