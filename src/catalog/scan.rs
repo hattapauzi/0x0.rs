@@ -96,7 +96,7 @@ pub(crate) enum Rescan {
     /// Somebody else has it, or it is no longer due.
     Skipped,
     /// The daemon is down or its signatures are old. Nothing is held against a file it
-    /// was not given; one it was on when it went away has that failure recorded.
+    /// never saw; one it was on when it went away has that failure recorded.
     Unfit,
     /// Asked to stop: nothing is recorded.
     Stopped,
@@ -570,7 +570,7 @@ async fn record_scan_tx(
         Err(error) => {
             let failure = match error {
                 ScanError::Limit => "limit",
-                ScanError::Unavailable => "scanner",
+                ScanError::Unavailable | ScanError::Unreachable => "scanner",
                 ScanError::Source => "storage",
             };
             sqlx::query(
@@ -765,7 +765,9 @@ impl Catalog {
             }
             Ok(Verdict::Infected(_)) => ModerationError::StillInfected,
             Err(ScanError::Limit) => ModerationError::ScanLimit,
-            Err(ScanError::Unavailable) => ModerationError::ScannerUnavailable,
+            Err(ScanError::Unavailable | ScanError::Unreachable) => {
+                ModerationError::ScannerUnavailable
+            }
             // The bytes passed their verification just before: storage is failing now.
             Err(ScanError::Source) => ModerationError::Unavailable,
         };
@@ -981,6 +983,13 @@ impl Catalog {
         if let Err(error) = &verdict {
             tracing::warn!(%error, "rescan gave no verdict");
         }
+        // Not this file's doing: the daemon went since it last answered for itself.
+        if verdict == Err(ScanError::Unreachable) {
+            self.release_scan_lease(digest, token)
+                .await
+                .map_err(unavailable)?;
+            return Ok(Rescan::Unfit);
+        }
         // Asked afresh: an answer of a few seconds ago would hide that the daemon is gone.
         let gone = verdict == Err(ScanError::Unavailable) && scanner.engine().await.is_err();
         let infected = matches!(verdict, Ok(Verdict::Infected(_)));
@@ -1023,7 +1032,9 @@ impl Catalog {
         Ok(match verdict {
             Ok(_) | Err(ScanError::Limit) => Rescan::Recorded,
             Err(ScanError::Source) => Rescan::Failed(Failure::Storage),
-            Err(ScanError::Unavailable) => Rescan::Failed(Failure::Scanner),
+            Err(ScanError::Unavailable | ScanError::Unreachable) => {
+                Rescan::Failed(Failure::Scanner)
+            }
         })
     }
 }

@@ -12,8 +12,9 @@ ALTER TABLE fhost.jobs
     ADD CONSTRAINT jobs_failure_check CHECK (failure IN
         ('database', 'storage', 'internal', 'scanner')),
     ADD COLUMN due_after timestamptz CHECK (isfinite(due_after)),
-    -- A worker has taken the job up since it was queued; `again` resets `attempts`.
-    ADD COLUMN claimed boolean NOT NULL DEFAULT false;
+    -- The first claim, then each run of the scans job that ended with more to do and had
+    -- a verdict to show for it: what `maintenance status` judges a long pass by.
+    ADD COLUMN progress_at timestamptz CHECK (isfinite(progress_at));
 ALTER TABLE fhost.job_schedules
     DROP CONSTRAINT job_schedules_kind_check,
     ADD CONSTRAINT job_schedules_kind_check CHECK (kind IN

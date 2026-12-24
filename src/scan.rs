@@ -60,6 +60,8 @@ pub enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanError {
     Unavailable,
+    /// No connection was made: the daemon never saw the file.
+    Unreachable,
     Limit,
     /// Our storage failed, or its bytes are not the file that was asked about.
     Source,
@@ -68,7 +70,7 @@ pub enum ScanError {
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Unavailable => "scanner unavailable",
+            Self::Unavailable | Self::Unreachable => "scanner unavailable",
             Self::Limit => "file exceeds scan limits",
             Self::Source => "scan source failed verification",
         })
@@ -156,7 +158,7 @@ impl Scanner {
         size: u64,
         digest: [u8; 32],
     ) -> Result<Verdict, ScanError> {
-        let mut daemon = self.connect().await?;
+        let mut daemon = self.connect().await.map_err(|_| ScanError::Unreachable)?;
         let mut open = daemon.write_all(b"zINSTREAM\0").await.is_ok();
         let mut hasher = Sha256::new();
         let mut count = 0u64;

@@ -1971,13 +1971,13 @@ async fn a_scans_job_nobody_takes_is_not(pool: PgPool) {
         assert_eq!(code, Some(1), "{line}");
         assert!(line.ends_with(&format!(" health={health}")), "{line}");
     };
-    let due = "UPDATE fhost.jobs SET run_after = clock_timestamp() - interval '121 minutes'
-               WHERE kind = 'scans' AND state = 'pending'";
+    let later = "UPDATE fhost.jobs SET progress_at = progress_at - interval '121 minutes'
+                 WHERE kind = 'scans'";
     // Never claimed.
     alarms("never-succeeded").await;
     // Claimed once, then left alone.
     claim(&pool).await.unwrap().unwrap().again().await.unwrap();
-    exec(&pool, due).await;
+    exec(&pool, later).await;
     alarms("never-succeeded").await;
     // Its worker is gone.
     let _lease = claim(&pool).await.unwrap().unwrap();

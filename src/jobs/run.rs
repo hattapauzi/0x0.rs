@@ -374,6 +374,7 @@ impl Maintenance {
             stop: &self.stop,
         };
         let mut attempted = false;
+        let mut verdicts = false;
         let mut streak = 0;
         for phase in DuePhase::ALL {
             let mut after = None;
@@ -388,13 +389,19 @@ impl Maintenance {
                         return Ok(End::Stopped);
                     }
                     if attempted && Instant::now() >= until {
+                        if verdicts {
+                            lease.progressed().await?;
+                        }
                         return Ok(End::Again);
                     }
                     match self.catalog.rescan(scanner, digest, pace).await? {
                         // A recorded file has renewed the lease with its result, so only
                         // this needs a commit of its own.
                         Rescan::Skipped => lease.renew().await?,
-                        Rescan::Recorded => streak = 0,
+                        Rescan::Recorded => {
+                            verdicts = true;
+                            streak = 0;
+                        }
                         // Broken files that are tried again say nothing about the rest.
                         Rescan::Failed(failure) if phase != DuePhase::Retry => {
                             streak += 1;

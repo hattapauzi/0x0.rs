@@ -235,7 +235,7 @@ async fn cut_off_is_unavailable() {
     assert_eq!(reply_to(b"stream: OK").await, Err(ScanError::Unavailable));
 
     let scanner = Scanner::new(PathBuf::from("/nonexistent/clamd.sock"), MAX);
-    assert_eq!(scan(&scanner, b"x").await, Err(ScanError::Unavailable));
+    assert_eq!(scan(&scanner, b"x").await, Err(ScanError::Unreachable));
     assert_eq!(scanner.engine().await.err(), Some(ScanError::Unavailable));
     assert_eq!(scan(&scanner, b"").await, Err(ScanError::Source));
 }
@@ -3430,6 +3430,71 @@ async fn new_files_go_before_retries(pool: PgPool) {
     for expected in files {
         assert_eq!(daemon.next().await.body, expected);
     }
+}
+
+/// The daemon dies between two files, while its last answer about itself still stands.
+#[sqlx::test]
+async fn a_file_that_never_reached_the_daemon_is_not_blamed(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], None).await;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    daemon.stop();
+    held.reply.send(OK).unwrap();
+    assert_eq!(running.await.unwrap(), Ok(FAILED));
+    assert_eq!(scans_job(&pool).await.2.as_deref(), Some("scanner"));
+    assert!(
+        truth(
+            &pool,
+            "NOT EXISTS (SELECT 1 FROM fhost.scans
+                         WHERE failure IS NOT NULL OR lease_token IS NOT NULL)"
+        )
+        .await
+    );
+    assert_eq!(
+        count(&pool, "FROM fhost.scans WHERE clean_at IS NOT NULL").await,
+        1
+    );
+}
+
+/// The line of `scans` in `maintenance status`.
+async fn scans_line(pool: &PgPool) -> String {
+    let (_, stdout, _) = zero(pool, &["maintenance", "status"], &[]).await;
+    let line = stdout.lines().find(|line| line.starts_with("scans "));
+    line.unwrap().to_owned()
+}
+
+/// A daemon that answers for itself and fails every file: the pass goes on and on.
+#[sqlx::test]
+async fn a_pass_that_only_fails_stops_being_healthy(pool: PgPool) {
+    let files: [&[u8]; 4] = [b"one", b"two", b"three", b"four"];
+    let (_root, catalog, daemon, _) = library(&pool, &files, Some(BROKEN)).await;
+    let worker = maintenance(&pool, &catalog);
+    // One run of one file, which leaves the job queued for more.
+    let run = async || {
+        sql(
+            &pool,
+            "UPDATE fhost.jobs SET run_after = clock_timestamp() WHERE kind = 'scans'",
+        )
+        .await;
+        let drain = worker.work_within(true, Duration::ZERO, Duration::ZERO);
+        assert!(timeout(SLOW, drain).await.unwrap());
+        assert_eq!(scans_job(&pool).await.0, "pending");
+        scans_line(&pool).await
+    };
+    let later = async || {
+        sql(
+            &pool,
+            "UPDATE fhost.jobs SET progress_at = progress_at - interval '121 minutes'
+             WHERE kind = 'scans'",
+        )
+        .await;
+    };
+    assert!(run().await.ends_with(" health=working"));
+    later().await;
+    let line = run().await;
+    assert!(line.ends_with(" health=never-succeeded"), "{line}");
+    daemon.rules().verdict = Some(OK);
+    assert!(run().await.ends_with(" health=working"));
 }
 
 #[sqlx::test]

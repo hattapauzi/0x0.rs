@@ -247,8 +247,8 @@ pub struct Status {
     pub health: String,
 }
 
-/// Every kind, judged by the database clock in one statement. A scans job that workers
-/// keep taking up is `working`, however long its first pass lasts.
+/// Every kind, judged by the database clock in one statement. A scans job is `working` while
+/// its pass gets verdicts, however long that pass lasts.
 pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
     type Row = (
         String,
@@ -268,10 +268,8 @@ pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
              coalesce(a.failure, f.failure),
              CASE WHEN a.state = 'running' AND a.lease_until <= now.at THEN 'stalled'
                   WHEN j.last_interval > now.at THEN 'clock-jumped'
-                  WHEN k.kind = 'scans' AND a.failure IS NULL AND a.claimed
-                      AND CASE a.state WHEN 'running' THEN a.lease_until > now.at
-                          ELSE coalesce(a.due_after, a.run_after)
-                              >= now.at - make_interval(secs => 2 * k.cadence) END
+                  WHEN k.kind = 'scans' AND a.failure IS NULL
+                      AND a.progress_at >= now.at - make_interval(secs => 2 * k.cadence)
                       THEN 'working'
                   WHEN f.state = 'failed' THEN 'failed'
                   WHEN s.at IS NULL THEN 'never-succeeded'
@@ -335,7 +333,8 @@ async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError
     .rows_affected();
     let token = Uuid::new_v4();
     let row: Option<(Uuid, String)> = sqlx::query_as(
-        "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1, claimed = true,
+        "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1,
+             progress_at = coalesce(progress_at, clock_timestamp()),
              lease_token = $1, lease_until = clock_timestamp() + make_interval(secs => $2)
          WHERE id = (
              SELECT id FROM fhost.jobs
@@ -403,6 +402,11 @@ impl Lease {
              lease_token = NULL, lease_until = NULL",
         )
         .await
+    }
+
+    /// Notes that this run of the job got somewhere.
+    async fn progressed(&self) -> Result<(), JobError> {
+        self.update("progress_at = clock_timestamp()").await
     }
 
     /// Back to pending now without counting this attempt, for a worker shutting down.
