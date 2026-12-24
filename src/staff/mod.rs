@@ -128,9 +128,13 @@ impl Staff {
         Ok(account_id)
     }
 
-    /// Verifies a password against a stored Argon2id PHC hash.
-    pub fn verify_password_hash(&self, password: Secret, phc: &str) -> bool {
-        accounts::verify_password_sync(&password, phc)
+    /// Verifies a password against a stored Argon2id v1.3 PHC hash on a bounded blocking pool.
+    pub async fn verify_password_hash(
+        &self,
+        password: Secret,
+        phc: &str,
+    ) -> Result<bool, StaffError> {
+        accounts::verify_password(&self.hash_permits, password, phc).await
     }
 
     /// Acquires a hash concurrency permit (intended for deterministic saturation tests).

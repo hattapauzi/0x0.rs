@@ -109,8 +109,33 @@ async fn salted_credentials(pool: PgPool) {
         hash1.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
         "unexpected PHC parameters: {hash1}"
     );
-    assert!(staff.verify_password_hash(Secret::new(password_text.into()), &hash1));
-    assert!(!staff.verify_password_hash(Secret::new("wrong-password".into()), &hash1));
+    assert!(
+        staff
+            .verify_password_hash(Secret::new(password_text.into()), &hash1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !staff
+            .verify_password_hash(Secret::new("wrong-password".into()), &hash1)
+            .await
+            .unwrap()
+    );
+    // Reject non-Argon2id or older-version PHC hashes.
+    let v16_hash = hash1.replacen("$v=19$", "$v=16$", 1);
+    assert!(
+        !staff
+            .verify_password_hash(Secret::new(password_text.into()), &v16_hash)
+            .await
+            .unwrap()
+    );
+    let argon2i_hash = hash1.replacen("$argon2id$", "$argon2i$", 1);
+    assert!(
+        !staff
+            .verify_password_hash(Secret::new(password_text.into()), &argon2i_hash)
+            .await
+            .unwrap()
+    );
 
     // Clear account row (audit has no FK to accounts) to bootstrap a second time with the same password.
     sqlx::query("DELETE FROM fhost.staff_accounts")
@@ -133,7 +158,12 @@ async fn salted_credentials(pool: PgPool) {
     let salt1 = hash1.split('$').nth(4).unwrap();
     let salt2 = hash2.split('$').nth(4).unwrap();
     assert_ne!(salt1, salt2);
-    assert!(staff.verify_password_hash(Secret::new(password_text.into()), &hash2));
+    assert!(
+        staff
+            .verify_password_hash(Secret::new(password_text.into()), &hash2)
+            .await
+            .unwrap()
+    );
 }
 
 #[sqlx::test]
@@ -329,6 +359,15 @@ async fn argon2_concurrency_bound(pool: PgPool) {
         .await
         .unwrap_err();
     assert_eq!(err, StaffError::Busy);
+
+    let verify_err = staff
+        .verify_password_hash(
+            Secret::new("bounded-secret".into()),
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(verify_err, StaffError::Busy);
 }
 
 #[sqlx::test]

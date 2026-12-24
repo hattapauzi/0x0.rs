@@ -225,7 +225,7 @@ async fn run_staff_command(
 }
 
 fn read_password_stdin() -> Result<Secret, &'static str> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(MAX_PASSWORD_BYTES + 3);
     if io::stdin()
         .take((MAX_PASSWORD_BYTES + 3) as u64)
         .read_to_end(&mut bytes)

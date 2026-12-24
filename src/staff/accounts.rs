@@ -139,18 +139,37 @@ pub(crate) async fn hash_password(
     Ok(hashed)
 }
 
-/// Verifies a candidate password against a stored Argon2id PHC hash in constant time.
-pub(crate) fn verify_password_sync(password: &Secret, phc: &str) -> bool {
-    if validate_password(password).is_err() {
-        return false;
+/// Verifies a candidate password against a stored Argon2id v1.3 PHC hash in constant time,
+/// bounded by `permits` on a blocking worker thread.
+pub(crate) async fn verify_password(
+    permits: &Arc<Semaphore>,
+    password: Secret,
+    phc: &str,
+) -> Result<bool, StaffError> {
+    if validate_password(&password).is_err() {
+        return Ok(false);
     }
-    let Ok(parsed) = PasswordHash::new(phc) else {
-        return false;
-    };
-    if parsed.algorithm != Algorithm::Argon2id.ident() {
-        return false;
-    }
-    Argon2::default()
-        .verify_password(password.expose().as_bytes(), &parsed)
-        .is_ok()
+    let permit = permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StaffError::Busy)?;
+    let phc = Zeroizing::new(phc.to_owned());
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(parsed) = PasswordHash::new(phc.as_str()) else {
+            return Ok(false);
+        };
+        if parsed.algorithm != Algorithm::Argon2id.ident()
+            || parsed.version != Some(Version::V0x13.into())
+        {
+            return Ok(false);
+        }
+        let argon2 = argon2_instance()?;
+        Ok(argon2
+            .verify_password(password.expose().as_bytes(), &parsed)
+            .is_ok())
+    })
+    .await
+    .map_err(|_| StaffError::Unavailable)?
 }
