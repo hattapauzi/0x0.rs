@@ -33,8 +33,14 @@ const CONFIRMATION_SECONDS: i32 = 300;
 /// Each pass verifies every generation it found it needs, so a few passes always settle.
 const APPLY_ATTEMPTS: usize = 8;
 
-/// Stored operation, reason, resolved hold and impact fingerprint.
-type StoredConfirmation = (String, String, Option<DateTime<Utc>>, Vec<u8>);
+/// Stored operation, reason, resolved hold, impact fingerprint and expiry.
+type StoredConfirmation = (
+    String,
+    String,
+    Option<DateTime<Utc>>,
+    Vec<u8>,
+    DateTime<Utc>,
+);
 
 /// Confirmable operations. Add a variant here to put another operation behind a preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,7 +709,7 @@ pub async fn apply(
     for _ in 0..APPLY_ATTEMPTS {
         let mut tx = moderator_tx(catalog.pool(), principal).await?;
         let found: Option<StoredConfirmation> = sqlx::query_as(
-            "SELECT operation, reason, hold_until, impact_hash
+            "SELECT operation, reason, hold_until, impact_hash, expires_at
              FROM fhost.action_confirmations
              WHERE id = $1 AND account_id = $2 AND session_id = $3 AND consumed_at IS NULL
              FOR UPDATE",
@@ -713,19 +719,9 @@ pub async fn apply(
         .bind(principal.session_id())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((operation, stored_reason, hold_until, impact_hash)) = found else {
+        let Some((operation, stored_reason, hold_until, impact_hash, expires_at)) = found else {
             return Err(ActionError::Stale);
         };
-        // Read the clock only once the row lock is held.
-        let expired: bool = sqlx::query_scalar(
-            "SELECT expires_at <= clock_timestamp() FROM fhost.action_confirmations WHERE id = $1",
-        )
-        .bind(confirmation)
-        .fetch_one(&mut *tx)
-        .await?;
-        if expired {
-            return Err(ActionError::Stale);
-        }
         if operation != request.operation() || stored_reason != reason.as_str() {
             return Err(ActionError::Mismatch);
         }
@@ -751,8 +747,9 @@ pub async fn apply(
             return Err(ActionError::Stale);
         }
 
+        // Both deadlines are decided by the clock read after every lock wait.
         let now = clock(&mut tx).await?;
-        if hold_until.is_some_and(|deadline| deadline <= now) {
+        if expires_at <= now || hold_until.is_some_and(|deadline| deadline <= now) {
             return Err(ActionError::Stale);
         }
         let hold = hold_until.map(HoldDeadline::At);

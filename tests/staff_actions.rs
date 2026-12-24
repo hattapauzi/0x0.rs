@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -617,6 +617,62 @@ async fn confirmation_scope(pool: PgPool) {
             .unwrap();
     assert!(!stored.is_empty());
     assert!(stored.iter().all(|s| !s.contains("198.51.100")));
+}
+
+#[sqlx::test]
+async fn expiry_is_decided_after_locks(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    let link = site.publish(b"slow-lock", "slow.txt").await;
+    let action = json!({ "type": "ban", "subjects": [site.content_subject(&link).await] });
+    let impact = previewed(addr, &admin, &action).await;
+
+    let mut blocker = support::session(&pool).await;
+    let mut held = blocker.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM fhost.payloads FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE fhost.action_confirmations
+         SET expires_at = clock_timestamp() + interval '3 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expired = "SELECT expires_at <= clock_timestamp() FROM fhost.action_confirmations";
+
+    let release = async {
+        support::wait_for_blocker(&pool, pid).await;
+        let early: bool = sqlx::query_scalar(expired).fetch_one(&pool).await.unwrap();
+        assert!(!early, "apply must start waiting before the deadline");
+        while !sqlx::query_scalar::<_, bool>(expired)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        held.rollback().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        apply(addr, &admin, &action, "abuse", &impact, false),
+        release
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(site.blocked_payloads().await, 0);
+    let consumed: bool =
+        sqlx::query_scalar("SELECT consumed_at IS NOT NULL FROM fhost.action_confirmations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!consumed);
 }
 
 #[sqlx::test]
