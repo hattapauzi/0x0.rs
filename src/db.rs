@@ -10,6 +10,7 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 
+#[cfg(test)]
 pub async fn connect(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
     connect_with_max(options, DEFAULT_MAX_CONNECTIONS).await
 }
@@ -210,5 +211,25 @@ mod tests {
             .is_none()
         );
         fhost_first.close().await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn v03_database_upgrades_to_ready(pool: PgPool) {
+        let v03_dir = tempfile::tempdir().unwrap();
+        let src_migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for name in [
+            "0001_namespace.sql",
+            "0002_generations.sql",
+            "0003_links.sql",
+            "0004_recovery.sql",
+            "0005_file_facts.sql",
+        ] {
+            std::fs::copy(src_migrations.join(name), v03_dir.path().join(name)).unwrap();
+        }
+        let v03_migrator = sqlx::migrate::Migrator::new(v03_dir.path()).await.unwrap();
+        v03_migrator.run(&pool).await.unwrap();
+        assert!(!ready(&pool).await);
+        migrate(&pool).await.unwrap();
+        assert!(ready(&pool).await);
     }
 }

@@ -1,0 +1,164 @@
+use sqlx::{
+    Postgres, Transaction,
+    types::chrono::{DateTime, Utc},
+};
+use uuid::Uuid;
+
+use super::StaffError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditActor {
+    System,
+    Staff(Uuid),
+}
+
+impl AuditActor {
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Staff(_) => "staff",
+        }
+    }
+
+    pub const fn id(self) -> Option<Uuid> {
+        match self {
+            Self::System => None,
+            Self::Staff(id) => Some(id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditAction {
+    StaffBootstrap,
+    AccountCreate,
+    AccountUpdate,
+    TokenIssue,
+    TokenRevoke,
+    NetworkBlock,
+    NetworkUnblock,
+    AttributionRead,
+    AttributionScrub,
+    LinkRemove,
+    ContentQuarantine,
+    ContentBan,
+    HoldSet,
+    RestrictionRestore,
+    ContentPurge,
+}
+
+impl AuditAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StaffBootstrap => "staff_bootstrap",
+            Self::AccountCreate => "account_create",
+            Self::AccountUpdate => "account_update",
+            Self::TokenIssue => "token_issue",
+            Self::TokenRevoke => "token_revoke",
+            Self::NetworkBlock => "network_block",
+            Self::NetworkUnblock => "network_unblock",
+            Self::AttributionRead => "attribution_read",
+            Self::AttributionScrub => "attribution_scrub",
+            Self::LinkRemove => "link_remove",
+            Self::ContentQuarantine => "content_quarantine",
+            Self::ContentBan => "content_ban",
+            Self::HoldSet => "hold_set",
+            Self::RestrictionRestore => "restriction_restore",
+            Self::ContentPurge => "content_purge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditReason {
+    Bootstrap,
+    Administration,
+    PolicyViolation,
+    Abuse,
+    Spam,
+    Malware,
+    Nsfw,
+    Copyright,
+    Investigation,
+    FalsePositive,
+    OperatorRequest,
+    RetentionCutoff,
+}
+
+impl AuditReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+            Self::Administration => "administration",
+            Self::PolicyViolation => "policy_violation",
+            Self::Abuse => "abuse",
+            Self::Spam => "spam",
+            Self::Malware => "malware",
+            Self::Nsfw => "nsfw",
+            Self::Copyright => "copyright",
+            Self::Investigation => "investigation",
+            Self::FalsePositive => "false_positive",
+            Self::OperatorRequest => "operator_request",
+            Self::RetentionCutoff => "retention_cutoff",
+        }
+    }
+}
+
+/// Structured, immutable audit event written with PostgreSQL server time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub actor: AuditActor,
+    pub subject_id: Uuid,
+    pub action: AuditAction,
+    pub reason: AuditReason,
+}
+
+impl AuditEvent {
+    pub const fn new(
+        actor: AuditActor,
+        subject_id: Uuid,
+        action: AuditAction,
+        reason: AuditReason,
+    ) -> Self {
+        Self {
+            actor,
+            subject_id,
+            action,
+            reason,
+        }
+    }
+}
+
+/// Persisted structured audit record including database sequence and server timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub seq: i64,
+    pub occurred_at: DateTime<Utc>,
+    pub actor: AuditActor,
+    pub subject_id: Uuid,
+    pub action: AuditAction,
+    pub reason: AuditReason,
+}
+
+/// Appends an immutable structured audit event inside an active database transaction.
+///
+/// Server time is assigned by PostgreSQL (`clock_timestamp()`) inside the transaction.
+pub async fn append(
+    tx: &mut Transaction<'_, Postgres>,
+    event: AuditEvent,
+) -> Result<(), StaffError> {
+    sqlx::query(
+        "INSERT INTO fhost.staff_audit (actor_kind, actor_id, subject_id, action, reason)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(event.actor.kind_str())
+    .bind(event.actor.id())
+    .bind(event.subject_id)
+    .bind(event.action.as_str())
+    .bind(event.reason.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+
+    Ok(())
+}

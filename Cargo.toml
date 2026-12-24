@@ -36,6 +36,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

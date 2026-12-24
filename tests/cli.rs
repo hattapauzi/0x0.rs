@@ -521,3 +521,154 @@ fn staff_origin_is_validated_without_disclosure() {
     let unknown = check(dir.path(), &[DB]);
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("[access]"));
 }
+
+#[test]
+fn bootstrap_cli_requires_db_only_and_redacts_secrets() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    const PASSWORD_SENTINEL: &str = "bootstrap-stdin-password-sentinel";
+    const DB_PASSWORD_SENTINEL: &str = "db-password-sentinel";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+
+    // DB-only commands must not require [storage] settings or S3 secrets even if config.toml
+    // specifies an S3 backend without credentials.
+    fs::write(
+        &config,
+        "[storage]\nbackend = \"s3\"\nbucket = \"unused\"\nendpoint = \"https://s3.example\"\nregion = \"us-east-1\"\n",
+    )
+    .unwrap();
+
+    let run_with_stdin = |args: &[&str], vars: &[(&str, &str)], stdin_bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_0x0"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(vars.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Missing --password-stdin must fail without reading/echoing secrets.
+    let missing_flag = run_with_stdin(
+        &["staff", "bootstrap", "--name", "Admin"],
+        &[(
+            "DATABASE_URL",
+            &format!("postgres://user:{DB_PASSWORD_SENTINEL}@127.0.0.1:1/db"),
+        )],
+        PASSWORD_SENTINEL.as_bytes(),
+    );
+    assert_eq!(missing_flag.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing_flag.stdout),
+        String::from_utf8_lossy(&missing_flag.stderr)
+    );
+    assert!(!combined.contains(PASSWORD_SENTINEL));
+    assert!(!combined.contains(DB_PASSWORD_SENTINEL));
+
+    // Passing --password on argv must be rejected without echoing secrets.
+    let argv_pw = run_with_stdin(
+        &[
+            "staff",
+            "bootstrap",
+            "--name",
+            "Admin",
+            "--password",
+            PASSWORD_SENTINEL,
+        ],
+        &[(
+            "DATABASE_URL",
+            &format!("postgres://user:{DB_PASSWORD_SENTINEL}@127.0.0.1:1/db"),
+        )],
+        b"",
+    );
+    assert_eq!(argv_pw.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&argv_pw.stdout),
+        String::from_utf8_lossy(&argv_pw.stderr)
+    );
+    assert!(!combined.contains(PASSWORD_SENTINEL));
+    assert!(!combined.contains(DB_PASSWORD_SENTINEL));
+
+    // Invalid name with valid stdin must fail without echoing stdin password, name, or DB credentials.
+    let bad_name = run_with_stdin(
+        &[
+            "staff",
+            "bootstrap",
+            "--name",
+            "bad name!",
+            "--password-stdin",
+        ],
+        &[(
+            "DATABASE_URL",
+            &format!("postgres://user:{DB_PASSWORD_SENTINEL}@127.0.0.1:1/db"),
+        )],
+        format!("{PASSWORD_SENTINEL}\n").as_bytes(),
+    );
+    assert_eq!(bad_name.status.code(), Some(2));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_name.stdout),
+        String::from_utf8_lossy(&bad_name.stderr)
+    );
+    assert!(!combined.contains(PASSWORD_SENTINEL));
+    assert!(!combined.contains("bad name!"));
+    assert!(!combined.contains(DB_PASSWORD_SENTINEL));
+
+    // Unreachable DB with S3 config missing S3 secrets should attempt DB connect (not fail on storage)
+    // and must never echo stdin password or DB credentials.
+    let db_fail = run_with_stdin(
+        &["staff", "bootstrap", "--name", "Admin", "--password-stdin"],
+        &[(
+            "DATABASE_URL",
+            &format!("postgres://user:{DB_PASSWORD_SENTINEL}@127.0.0.1:1/db"),
+        )],
+        format!("{PASSWORD_SENTINEL}\n").as_bytes(),
+    );
+    assert_eq!(db_fail.status.code(), Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&db_fail.stdout),
+        String::from_utf8_lossy(&db_fail.stderr)
+    );
+    assert!(
+        combined.contains("database:"),
+        "expected DB failure (not storage failure), got: {combined}"
+    );
+    assert!(!combined.contains(PASSWORD_SENTINEL));
+    assert!(!combined.contains(DB_PASSWORD_SENTINEL));
+
+    // `migrate` with S3 config missing S3 secrets must also not fail on storage validation.
+    let migrate_db_fail = run_0x0(
+        dir.path(),
+        &["migrate"],
+        &[(
+            "DATABASE_URL",
+            &format!("postgres://user:{DB_PASSWORD_SENTINEL}@127.0.0.1:1/db"),
+        )],
+    );
+    assert_eq!(migrate_db_fail.status.code(), Some(1));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&migrate_db_fail.stdout),
+        String::from_utf8_lossy(&migrate_db_fail.stderr)
+    );
+    assert!(
+        combined.contains("database:"),
+        "expected DB failure (not storage failure), got: {combined}"
+    );
+    assert!(!combined.contains(DB_PASSWORD_SENTINEL));
+}

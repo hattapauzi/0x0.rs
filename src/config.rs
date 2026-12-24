@@ -94,6 +94,11 @@ pub enum Command {
     Migrate,
     /// Serve public traffic and private health endpoints.
     Serve,
+    /// Staff account and moderation commands.
+    Staff {
+        #[command(subcommand)]
+        command: StaffCommand,
+    },
     /// Run the isolated read-only, networkless, secretless media sidecar.
     MediaSandbox {
         #[arg(long)]
@@ -119,6 +124,33 @@ pub enum Command {
         #[arg(long = "deny")]
         deny: Vec<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum StaffCommand {
+    /// Provision the initial administrator account on an empty installation.
+    Bootstrap {
+        /// Staff account username.
+        #[arg(long)]
+        name: String,
+        /// Read the account password from standard input.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+}
+
+pub struct DatabaseSettings {
+    pub database: PgConnectOptions,
+    pub database_max_connections: u32,
+}
+
+impl fmt::Debug for DatabaseSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseSettings")
+            .field("database", &"[REDACTED]")
+            .field("database_max_connections", &self.database_max_connections)
+            .finish()
+    }
 }
 
 pub struct Settings {
@@ -185,23 +217,46 @@ struct ServerConfig {
 }
 
 impl Settings {
-    pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    fn read_file_config(cli: &Cli) -> Result<FileConfig, ConfigError> {
         let path = cli.config.as_deref().unwrap_or(Path::new("config.toml"));
-        let file = match fs::read_to_string(path) {
+        match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
                     "config: use valid TOML with only [server], [database], [public], [storage], [media], and [access] fields",
                 )
-            })?,
+            }),
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
-                FileConfig::default()
+                Ok(FileConfig::default())
             }
-            Err(_) => {
-                return Err(ConfigError(
-                    "config: provide a readable UTF-8 config.toml or --config file",
-                ));
-            }
-        };
+            Err(_) => Err(ConfigError(
+                "config: provide a readable UTF-8 config.toml or --config file",
+            )),
+        }
+    }
+
+    pub fn load_database(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<DatabaseSettings, ConfigError> {
+        let file = Self::read_file_config(cli)?;
+        let database = load_database(
+            lookup("DATABASE_URL"),
+            lookup("DATABASE_URL_FILE"),
+            file.database.url,
+        )?;
+        let database_max_connections = load_max_connections(
+            cli.database_max_connections,
+            lookup("DATABASE_MAX_CONNECTIONS"),
+            file.database.max_connections,
+        )?;
+        Ok(DatabaseSettings {
+            database,
+            database_max_connections,
+        })
+    }
+
+    pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let file = Self::read_file_config(cli)?;
 
         let public_bind = parse_bind(
             cli.public_bind

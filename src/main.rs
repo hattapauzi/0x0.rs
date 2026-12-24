@@ -2,16 +2,22 @@ mod config;
 mod db;
 mod http;
 
-use std::{env, io, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    io::{self, Read},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use clap::Parser;
-use config::{Cli, Command, Settings};
+use config::{Cli, Command, DatabaseSettings, Settings, StaffCommand};
 use http::PublicState;
-use sqlx::postgres::PgConnectOptions;
+use zeroize::Zeroize;
 
 use zero_host::{
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
+    staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
 };
 
 fn main() -> ExitCode {
@@ -77,9 +83,35 @@ async fn async_main(cli: Cli) -> ExitCode {
         };
     }
 
-    let settings = match Settings::load(&cli, |key| {
-        env::var_os(key).map(|value| value.into_string().unwrap_or_default())
-    }) {
+    let lookup = |key: &str| env::var_os(key).map(|value| value.into_string().unwrap_or_default());
+
+    match &cli.command {
+        Command::Migrate => {
+            let db_settings = match Settings::load_database(&cli, lookup) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(2);
+                }
+            };
+            return match run_migrate(db_settings).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        Command::Staff { command } => {
+            return run_staff_command(&cli, command, lookup).await;
+        }
+        Command::Check | Command::Serve => {}
+        Command::MediaSandbox { .. }
+        | Command::DecodeRaster { .. }
+        | Command::MediaLandlockProbe { .. } => unreachable!(),
+    }
+
+    let settings = match Settings::load(&cli, lookup) {
         Ok(settings) => settings,
         Err(error) => {
             eprintln!("{error}");
@@ -89,13 +121,6 @@ async fn async_main(cli: Cli) -> ExitCode {
 
     match cli.command {
         Command::Check => ExitCode::SUCCESS,
-        Command::Migrate => match run_migrate(settings.database).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::from(1)
-            }
-        },
         Command::Serve => {
             // Initialize tracing only after Settings::load so URI parsing cannot emit secrets.
             let _ = tracing_subscriber::fmt()
@@ -111,14 +136,16 @@ async fn async_main(cli: Cli) -> ExitCode {
                 }
             }
         }
-        Command::MediaSandbox { .. }
+        Command::Migrate
+        | Command::Staff { .. }
+        | Command::MediaSandbox { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
     }
 }
 
-async fn run_migrate(options: PgConnectOptions) -> Result<(), &'static str> {
-    let pool = db::connect(options)
+async fn run_migrate(settings: DatabaseSettings) -> Result<(), &'static str> {
+    let pool = db::connect_with_max(settings.database, settings.database_max_connections)
         .await
         .map_err(|_| "database: failed to connect to PostgreSQL")?;
     let result = db::migrate(&pool)
@@ -126,6 +153,107 @@ async fn run_migrate(options: PgConnectOptions) -> Result<(), &'static str> {
         .map_err(|_| "database: failed to apply migrations");
     pool.close().await;
     result
+}
+
+async fn run_staff_command(
+    cli: &Cli,
+    command: &StaffCommand,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> ExitCode {
+    match command {
+        StaffCommand::Bootstrap {
+            name,
+            password_stdin,
+        } => {
+            if !*password_stdin {
+                eprintln!("staff: --password-stdin is required");
+                return ExitCode::from(2);
+            }
+            if let Err(err) = normalize_name(name) {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+            let db_settings = match Settings::load_database(cli, lookup) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let password = match read_password_stdin() {
+                Ok(secret) => secret,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+            };
+            let pool = match db::connect_with_max(
+                db_settings.database,
+                db_settings.database_max_connections,
+            )
+            .await
+            {
+                Ok(pool) => pool,
+                Err(_) => {
+                    eprintln!("database: failed to connect to PostgreSQL");
+                    return ExitCode::from(1);
+                }
+            };
+            if !db::ready(&pool).await {
+                pool.close().await;
+                eprintln!("database: schema is not ready");
+                return ExitCode::from(1);
+            }
+            let code = match Staff::new(pool.clone()).bootstrap(name, password).await {
+                Ok(account_id) => {
+                    println!("{account_id}");
+                    ExitCode::SUCCESS
+                }
+                Err(err @ (StaffError::InvalidName | StaffError::InvalidPassword)) => {
+                    eprintln!("{err}");
+                    ExitCode::from(2)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
+            };
+            pool.close().await;
+            code
+        }
+    }
+}
+
+fn read_password_stdin() -> Result<Secret, &'static str> {
+    let mut bytes = Vec::new();
+    if io::stdin()
+        .take((MAX_PASSWORD_BYTES + 3) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        bytes.zeroize();
+        return Err("staff: failed to read password from standard input");
+    }
+    if bytes.pop_if(|byte| *byte == b'\n').is_some() {
+        bytes.pop_if(|byte| *byte == b'\r');
+    }
+    if bytes.is_empty() || bytes.len() > MAX_PASSWORD_BYTES {
+        bytes.zeroize();
+        return Err("staff: password must be between 1 and 1024 bytes");
+    }
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            return Err("staff: password must be valid UTF-8");
+        }
+    };
+    if text.contains(['\r', '\n', '\0']) {
+        text.zeroize();
+        return Err("staff: password must be a single line without NUL bytes");
+    }
+    Ok(Secret::new(text))
 }
 
 async fn run_serve(settings: Settings) -> Result<(), &'static str> {
