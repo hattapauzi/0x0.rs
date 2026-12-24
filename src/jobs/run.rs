@@ -200,7 +200,7 @@ impl Maintenance {
         }
 
         // Nothing is claimed for deletion before this.
-        if !self.storage_holds_files().await? {
+        if !self.right_storage().await? {
             return Ok(End::Failed(Failure::Storage));
         }
 
@@ -260,7 +260,7 @@ impl Maintenance {
 
     /// Moves every pending, confirmed purge as far as it can go now.
     async fn purges(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
-        if !self.storage_holds_files().await? {
+        if !self.right_storage().await? {
             return Ok(End::Failed(Failure::Storage));
         }
         let pace = Pace {
@@ -322,11 +322,20 @@ impl Maintenance {
         Ok(end(worst, End::Done))
     }
 
-    async fn storage_holds_files(&self) -> Result<bool, JobError> {
-        self.catalog
-            .storage_holds_files()
+    /// The server's marker, then a sample of the known files: the sample also covers a server
+    /// and a worker that share the same wrong settings.
+    async fn right_storage(&self) -> Result<bool, JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        Ok(self
+            .catalog
+            .storage_is_marked()
             .await
-            .map_err(|_| JobError::Unavailable)
+            .map_err(unavailable)?
+            && self
+                .catalog
+                .storage_holds_files()
+                .await
+                .map_err(unavailable)?)
     }
 
     fn stopping(&self) -> bool {

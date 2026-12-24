@@ -36,6 +36,7 @@ run_one() {
 }
 run_one --lib storage::tests::private_s3_round_trip
 run_one --test storage_contract s3_backend_contract
+run_one --test storage_contract s3_storage_marker
 if $memory; then
     for backend in local s3; do
         STORAGE_MEMORY_BASELINE=1 run_one --test storage_contract "${backend}_stream_memory"

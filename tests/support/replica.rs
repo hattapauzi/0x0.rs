@@ -116,6 +116,20 @@ impl Site {
             admin,
         };
         wait_ready(&mut replica.child, admin).await;
+        // Tests count stored objects: let the server finish marking the storage first.
+        timeout(WAIT, async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM fhost.storage_marker)",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("server did not mark its storage");
         replica
     }
 

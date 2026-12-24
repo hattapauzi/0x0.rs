@@ -1940,3 +1940,67 @@ async fn denial_matrix_impl(pool: PgPool) {
 
     s3_task.abort();
 }
+
+#[sqlx::test]
+async fn slow_poster_asks_to_retry(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::local(&root).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"video"))]).boxed())
+        .await
+        .unwrap();
+    let link = catalog
+        .publish(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            ByteKind::Binary,
+            Retention::Fixed { days: 1 },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts
+             (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height,
+              media_duration_ms)
+         SELECT generation, 1, 'binary', 'mp4', 'video', 640, 360, 1000 FROM fhost.payloads",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let settings = PublicSettings {
+        origin: "http://127.0.0.1:8080".into(),
+        ui: true,
+        max_bytes: 1024,
+        retention: Retention::default(),
+        storage: StorageSettings::Local {
+            root,
+            scratch: dir.path().to_path_buf(),
+        },
+    };
+    // A sidecar that takes the job and never answers, so the job's time limit passes.
+    let socket = dir.path().join("sidecar.sock");
+    let _sidecar = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut state = PublicState::for_test(catalog, Arc::new(settings));
+    let media = Arc::make_mut(&mut state.media_config);
+    media.socket = Some(socket);
+    media.timeout = std::time::Duration::from_millis(50);
+    let app = public_for_test(state);
+
+    for method in [Method::GET, Method::HEAD] {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(format!("/thumb/{}.mp4/poster.jpg", link.id))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method}"
+        );
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30", "{method}");
+    }
+}

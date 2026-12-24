@@ -12,6 +12,7 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+use zero_host::jobs::{JobKind, Maintenance, Ran, enqueue};
 use zero_host::{
     catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, PurgeStatus, Staged},
     limits::{LimitConfig, Limiter},
@@ -504,4 +505,48 @@ async fn s3_cancel_during_multipart_completion(pool: PgPool) {
         0
     );
     server.abort();
+}
+
+/// Workers trust S3 storage only while it holds the server's marker.
+#[sqlx::test]
+#[ignore = "requires the private fixture from tests/storage-s3.sh"]
+async fn s3_storage_marker(pool: PgPool) {
+    let store = S3Fixture::from_env().store();
+    let catalog = Catalog::new(pool.clone(), store.clone(), Limits::default()).unwrap();
+    let worker = Maintenance {
+        catalog: catalog.clone(),
+        pool: pool.clone(),
+        attribution_days: 7,
+        expired_link_days: 30,
+        stop: tokio::sync::watch::channel(false).1,
+    };
+    let run = async || {
+        sqlx::query("DELETE FROM fhost.jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
+        enqueue(&pool, JobKind::Reclaim).await.unwrap();
+        worker.run_one().await.unwrap()
+    };
+    let marker = async || -> Uuid {
+        sqlx::query_scalar("SELECT marker FROM fhost.storage_marker")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(run().await, Ran::Failed(JobKind::Reclaim));
+    catalog.ensure_storage_marker().await.unwrap();
+    let first = marker().await;
+    catalog.ensure_storage_marker().await.unwrap();
+    assert_eq!(marker().await, first);
+    assert_eq!(run().await, Ran::Done(JobKind::Reclaim));
+
+    store.delete(first).await.unwrap();
+    assert_eq!(run().await, Ran::Failed(JobKind::Reclaim));
+    catalog.ensure_storage_marker().await.unwrap();
+    let second = marker().await;
+    assert_ne!(second, first);
+    assert_eq!(run().await, Ran::Done(JobKind::Reclaim));
+    store.delete(second).await.unwrap();
 }

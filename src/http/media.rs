@@ -184,7 +184,7 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
                     "poster service temporarily unavailable",
                     BUSY_RETRY_AFTER_SECS,
                 ),
-                MediaError::Unavailable => PublicError::Unavailable(
+                MediaError::Unavailable | MediaError::Timeout => PublicError::Unavailable(
                     "service temporarily unavailable",
                     files::RETRY_AFTER_SECS,
                 ),
@@ -193,8 +193,7 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
                 MediaError::NotFound
                 | MediaError::Invalid
                 | MediaError::Unsupported
-                | MediaError::TooLarge
-                | MediaError::Timeout => PublicError::NotFound,
+                | MediaError::TooLarge => PublicError::NotFound,
             };
             return files::error_response(public_err, accept, Surface::Poster, is_head);
         }

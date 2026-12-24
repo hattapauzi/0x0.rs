@@ -34,7 +34,14 @@ use zero_host::{
     },
 };
 
-fn maintenance(pool: &PgPool, attribution_days: u32) -> (tempfile::TempDir, Maintenance) {
+/// Maintenance on storage that carries the marker, as after a server start.
+async fn maintenance(pool: &PgPool, attribution_days: u32) -> (tempfile::TempDir, Maintenance) {
+    let (root, m) = unmarked(pool, attribution_days);
+    m.catalog.ensure_storage_marker().await.unwrap();
+    (root, m)
+}
+
+fn unmarked(pool: &PgPool, attribution_days: u32) -> (tempfile::TempDir, Maintenance) {
     let (root, catalog) = catalog(pool, Limits::default());
     let maintenance = Maintenance {
         catalog,
@@ -136,7 +143,7 @@ async fn job(pool: &PgPool) -> (String, Option<String>) {
 
 #[sqlx::test]
 async fn zero_days_removes_all_attribution(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 0);
+    let (_root, m) = maintenance(&pool, 0).await;
     attributed(&pool, "fresh", "0 seconds").await;
     attributed(&pool, "older", "3 days").await;
     ban(&pool, account(&pool).await, "192.0.2.0/24", None).await;
@@ -153,7 +160,7 @@ async fn zero_days_removes_all_attribution(pool: PgPool) {
 
 #[sqlx::test]
 async fn attribution_boundary(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     attributed(&pool, "past", "7 days 1 second").await;
     attributed(&pool, "inside", "7 days -1 minute").await;
     run(&m, JobKind::Attribution).await;
@@ -170,7 +177,7 @@ async fn a_locked_row_is_not_reported_as_scrubbed(pool: PgPool) {
         .unwrap();
     // Every row goes at 0 days; at 7 only the age of these two makes them eligible.
     for days in [0, 7] {
-        let (_root, m) = maintenance(&pool, days);
+        let (_root, m) = maintenance(&pool, days).await;
         attributed(&pool, &format!("held{days}"), "8 days").await;
         attributed(&pool, &format!("free{days}"), "8 days").await;
         let mut lock = other.begin().await.unwrap();
@@ -191,7 +198,7 @@ async fn a_locked_row_is_not_reported_as_scrubbed(pool: PgPool) {
 
 #[sqlx::test]
 async fn ended_bans_are_removed(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let by = account(&pool).await;
     ban(&pool, by, "192.0.2.0/24", Some("-1 second")).await;
     ban(&pool, by, "198.51.100.0/24", Some("1 hour")).await;
@@ -212,7 +219,7 @@ async fn ended_bans_are_removed(pool: PgPool) {
 /// The budget runs out while the first batch waits for the policy lock.
 #[sqlx::test]
 async fn a_long_run_deletes_one_batch_and_goes_again(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     sqlx::query(
         "INSERT INTO fhost.network_bans (id, network, reason, created_by, created_at, expires_at)
          SELECT gen_random_uuid(), '192.0.2.0/24', 'spam', $1,
@@ -253,7 +260,7 @@ async fn a_long_run_deletes_one_batch_and_goes_again(pool: PgPool) {
 
 #[sqlx::test]
 async fn a_stale_batch_rolls_back(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 0);
+    let (_root, m) = maintenance(&pool, 0).await;
     attributed(&pool, "kept", "1 day").await;
     let by = account(&pool).await;
     ban(&pool, by, "192.0.2.0/24", Some("-1 second")).await;
@@ -290,7 +297,7 @@ async fn a_stale_batch_rolls_back(pool: PgPool) {
 
 #[sqlx::test]
 async fn invalid_days_are_an_internal_failure(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, u32::MAX);
+    let (_root, m) = maintenance(&pool, u32::MAX).await;
     assert_eq!(
         run(&m, JobKind::Attribution).await,
         Ran::Failed(JobKind::Attribution)
@@ -303,7 +310,7 @@ async fn invalid_days_are_an_internal_failure(pool: PgPool) {
 
 #[sqlx::test]
 async fn failures_are_recorded(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     ban(
         &pool,
         account(&pool).await,
@@ -379,7 +386,7 @@ fn sorted(ids: &[Uuid]) -> Vec<String> {
 
 #[sqlx::test]
 async fn housekeeping(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let staff = Staff::new(pool.clone());
     let limiter = Limiter::new(pool.clone(), LimitConfig::default());
     staff
@@ -453,7 +460,7 @@ async fn housekeeping(pool: PgPool) {
 /// An apply holds its session and confirmation locks: the job passes over both.
 #[sqlx::test]
 async fn housekeeping_skips_rows_in_use(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let account = account(&pool).await;
     let in_use = expired_session(&pool, account, "25 hours").await;
     let mut other = session(&pool).await;
@@ -505,9 +512,16 @@ async fn expire(pool: &PgPool, link: &Link, ago: &str) {
     .unwrap();
 }
 
+const MARKER: &[u8] = b"0x0 storage marker\n";
+
+/// Stored objects other than markers.
 fn objects(root: &tempfile::TempDir) -> usize {
     std::fs::read_dir(root.path().join("private"))
         .unwrap()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            std::fs::read(path).ok().as_deref() != Some(MARKER)
+        })
         .count()
 }
 
@@ -546,7 +560,7 @@ async fn pid(connection: &mut PgConnection) -> i32 {
 
 #[sqlx::test]
 async fn duplicate_uploads_leave_one_copy(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let mut link = upload(&m.catalog, b"same", "a").await;
     for _ in 0..4 {
         link = upload(&m.catalog, b"same", "a").await;
@@ -563,7 +577,7 @@ async fn duplicate_uploads_leave_one_copy(pool: PgPool) {
 
 #[sqlx::test]
 async fn expired_files_leave_disk(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let first = upload(&m.catalog, b"shared", "a").await;
     let alias = upload(&m.catalog, b"shared", "b").await;
     run(&m, JobKind::Reclaim).await;
@@ -584,7 +598,7 @@ async fn expired_files_leave_disk(pool: PgPool) {
 
 #[sqlx::test]
 async fn abandoned_uploads_are_swept(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     std::fs::create_dir_all(root.path().join("private")).unwrap();
     let generation = Uuid::new_v4();
     sqlx::query(
@@ -613,7 +627,7 @@ async fn abandoned_uploads_are_swept(pool: PgPool) {
 
 #[sqlx::test]
 async fn hold_and_reuse_win(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let held = upload(&m.catalog, b"held", "a").await;
     let reused = upload(&m.catalog, b"reused", "b").await;
     expire(&pool, &held, "1 second").await;
@@ -658,7 +672,7 @@ async fn hold_and_reuse_win(pool: PgPool) {
 /// Whatever changes while the reclaim waits for the digest is seen by it.
 #[sqlx::test]
 async fn reclaim_judges_again_after_the_digest_lock(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let link = upload(&m.catalog, b"raced", "a").await;
     let mut other = session(&pool).await;
     let holder = pid(&mut other).await;
@@ -687,7 +701,7 @@ async fn reclaim_judges_again_after_the_digest_lock(pool: PgPool) {
 
 #[sqlx::test]
 async fn expiry_judges_again_after_the_digest_lock(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let link = upload(&m.catalog, b"extended", "a").await;
     expire(&pool, &link, "1 second").await;
     let mut other = session(&pool).await;
@@ -720,7 +734,7 @@ async fn expiry_judges_again_after_the_digest_lock(pool: PgPool) {
 
 #[sqlx::test]
 async fn one_bad_object_does_not_stop_the_rest(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     for (bytes, name) in [(b"one", "a"), (b"two", "b"), (b"six", "c")] {
         let link = upload(&m.catalog, bytes, name).await;
         expire(&pool, &link, "1 second").await;
@@ -738,7 +752,7 @@ async fn one_bad_object_does_not_stop_the_rest(pool: PgPool) {
 
 #[sqlx::test]
 async fn twenty_refusals_in_a_row_end_the_run(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     exec(
         &pool,
         "INSERT INTO fhost.generations
@@ -805,7 +819,7 @@ async fn interrupting_store(
 
 #[sqlx::test]
 async fn a_lost_lease_stops_before_the_next_object(pool: PgPool) {
-    let (root, mut m) = maintenance(&pool, 7);
+    let (root, mut m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let purged = upload(&m.catalog, b"purged", "p").await;
     upload(&m.catalog, b"purged", "p").await;
@@ -886,7 +900,7 @@ async fn initiated(pool: &PgPool, ago: &str) {
 
 #[sqlx::test]
 async fn purges_finish_alone(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let link = upload(&m.catalog, b"purged", "a").await;
     purge(&m.catalog, &admin, &link).await;
@@ -938,7 +952,7 @@ async fn purges_finish_alone(pool: PgPool) {
 
 #[sqlx::test]
 async fn a_purge_that_cannot_delete_fails_the_job(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let stuck = upload(&m.catalog, b"stuck", "a").await;
     let other = upload(&m.catalog, b"other", "b").await;
@@ -970,7 +984,7 @@ async fn names(pool: &PgPool) -> Vec<String> {
 
 #[sqlx::test]
 async fn old_expired_links_are_forgotten(pool: PgPool) {
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let mut links = Vec::new();
     let files: [(&[u8], &str); 5] = [
@@ -1019,7 +1033,7 @@ async fn old_expired_links_are_forgotten(pool: PgPool) {
 
 #[sqlx::test]
 async fn forgetting_and_staff_actions_do_not_fail_each_other(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
 
     // Forgetting is first: the staff action waits and finds the link gone.
@@ -1079,7 +1093,7 @@ async fn forgetting_and_staff_actions_do_not_fail_each_other(pool: PgPool) {
 /// Both delete attribution rows, in different orders: one has to wait for the other whole.
 #[sqlx::test]
 async fn scrubbing_and_forgetting_take_turns(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 0);
+    let (_root, m) = maintenance(&pool, 0).await;
     attributed(&pool, "held", "8 days").await;
     exec(
         &pool,
@@ -1125,7 +1139,7 @@ async fn scrubbing_and_forgetting_take_turns(pool: PgPool) {
 
 #[sqlx::test]
 async fn discovery_is_one_pass(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     std::fs::create_dir_all(root.path().join("private")).unwrap();
     exec(
         &pool,
@@ -1182,7 +1196,7 @@ async fn discovery_is_one_pass(pool: PgPool) {
 /// The budget runs out while the first object waits for its digest.
 #[sqlx::test]
 async fn a_long_run_stops_between_objects(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let purged = upload(&m.catalog, b"purged", "p").await;
     upload(&m.catalog, b"purged", "p").await;
@@ -1257,7 +1271,7 @@ async fn due(pool: &PgPool) {
 
 #[sqlx::test]
 async fn a_refusal_in_backoff_is_not_success(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     // A jammed file looks absent: keep one that the storage check can find.
     upload(&m.catalog, b"kept", "k").await;
     let link = upload(&m.catalog, b"stuck", "a").await;
@@ -1368,7 +1382,7 @@ where
 #[sqlx::test]
 async fn hanging_purges_do_not_block_later_ones(pool: PgPool) {
     use axum::http::StatusCode;
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     let hanging = [Uuid::new_v4(), Uuid::new_v4()];
     // The sweep starts at a random digest: all but certainly between the second and third.
     seeded_purge(&pool, 0x00, Some(hanging[0])).await;
@@ -1398,7 +1412,7 @@ async fn hanging_purges_do_not_block_later_ones(pool: PgPool) {
 #[sqlx::test]
 async fn a_taken_over_copy_is_not_reported_as_gone(pool: PgPool) {
     use axum::http::StatusCode;
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     let copy = Uuid::new_v4();
     seeded_purge(&pool, 0x10, Some(copy)).await;
     let taken = Arc::new(AtomicUsize::new(0));
@@ -1430,7 +1444,7 @@ async fn a_taken_over_copy_is_not_reported_as_gone(pool: PgPool) {
 /// The budget also ends a run between purges that have nothing left to delete.
 #[sqlx::test]
 async fn a_long_run_stops_between_purges(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     seeded_purge(&pool, 0x20, None).await;
     seeded_purge(&pool, 0x30, None).await;
     let mut blocker = session(&pool).await;
@@ -1457,7 +1471,7 @@ async fn a_long_run_stops_between_purges(pool: PgPool) {
 
 #[sqlx::test]
 async fn restricted_and_held_content_keeps_its_links(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let files: [(&[u8], &str); 4] = [
         (b"banned", "banned"),
@@ -1505,7 +1519,7 @@ async fn restricted_and_held_content_keeps_its_links(pool: PgPool) {
 /// A hold or a content restriction that lands while forgetting waits for the digest wins.
 #[sqlx::test]
 async fn forgetting_judges_content_again_after_the_digest_lock(pool: PgPool) {
-    let (_root, m) = maintenance(&pool, 7);
+    let (_root, m) = maintenance(&pool, 7).await;
     let link = upload(&m.catalog, b"raced", "a").await;
     expire(&pool, &link, "31 days").await;
     exec(&pool, "UPDATE fhost.links SET state = 'expired'").await;
@@ -1537,7 +1551,7 @@ async fn forgetting_judges_content_again_after_the_digest_lock(pool: PgPool) {
 
 #[sqlx::test]
 async fn invalid_link_days_are_an_internal_failure(pool: PgPool) {
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     let link = upload(&m.catalog, b"kept", "a").await;
     expire(&pool, &link, "1 day").await;
     for days in [0, 3651, u32::MAX] {
@@ -1559,7 +1573,7 @@ async fn invalid_link_days_are_an_internal_failure(pool: PgPool) {
 /// A stop request during one delete lets it finish and starts no other.
 #[sqlx::test]
 async fn a_stop_releases_between_objects(pool: PgPool) {
-    let (root, mut m) = maintenance(&pool, 7);
+    let (root, mut m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     let purged = upload(&m.catalog, b"purged", "p").await;
     upload(&m.catalog, b"purged", "p").await;
@@ -1583,7 +1597,7 @@ async fn a_stop_releases_between_objects(pool: PgPool) {
 
 #[sqlx::test]
 async fn a_stop_releases_between_batches(pool: PgPool) {
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     sqlx::query(
         "INSERT INTO fhost.network_bans (id, network, reason, created_by, created_at, expires_at)
          SELECT gen_random_uuid(), '192.0.2.0/24', 'spam', $1,
@@ -1629,7 +1643,7 @@ impl Process {
         let scratch = tempfile::tempdir().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_0x0"));
         command.args(args);
-        if args[0] == "worker" {
+        if args[0] == "worker" || args[0] == "serve" {
             command
                 .args(["--storage-backend", "local", "--storage-root"])
                 .arg(root.path())
@@ -1741,7 +1755,7 @@ async fn command(url: &str, args: &[&str]) -> (Option<i32>, String, String) {
 
 #[sqlx::test]
 async fn prune_then_drain(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let url = database_url(&pool).await;
     for (bytes, name, ago) in [
         (b"old".as_slice(), "old", "2 days"),
@@ -1831,7 +1845,7 @@ async fn wait_until_blocking(pool: &PgPool, holder: i32) {
 
 #[sqlx::test]
 async fn sigterm_returns_the_job(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let mut blocker = session(&pool).await;
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let mut worker = blocked_worker(&pool, &m, &root, &mut blocker).await;
@@ -1851,7 +1865,7 @@ async fn sigterm_returns_the_job(pool: PgPool) {
 
 #[sqlx::test]
 async fn sigkill_is_recovered(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let mut blocker = session(&pool).await;
     let mut killed = blocked_worker(&pool, &m, &root, &mut blocker).await;
     killed.child.kill().await.unwrap();
@@ -1878,7 +1892,7 @@ async fn sigkill_is_recovered(pool: PgPool) {
 /// Both sleep between rounds, the scheduler for 30 s: a signal cuts that short.
 #[sqlx::test]
 async fn idle_processes_stop_promptly(pool: PgPool) {
-    let root = tempfile::tempdir().unwrap();
+    let (root, _m) = maintenance(&pool, 7).await;
     let url = database_url(&pool).await;
     for signal in [libc::SIGTERM, libc::SIGINT] {
         exec(&pool, "DELETE FROM fhost.jobs").await;
@@ -2036,7 +2050,7 @@ async fn status_judges_each_kind(pool: PgPool) {
 
 #[sqlx::test]
 async fn status_shows_failure(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     let url = database_url(&pool).await;
     let link = upload(&m.catalog, b"private", "private-name").await;
     sqlx::query(
@@ -2192,7 +2206,7 @@ async fn rows(pool: &PgPool) -> Vec<String> {
 /// A delete in storage that never held the file succeeds: nothing may be claimed there.
 #[sqlx::test]
 async fn a_worker_on_other_storage_deletes_nothing(pool: PgPool) {
-    let (root, mut m) = maintenance(&pool, 7);
+    let (root, mut m) = maintenance(&pool, 7).await;
     let admin = admin(&pool).await;
     upload(&m.catalog, b"live", "l").await;
     let expired = upload(&m.catalog, b"expired", "e").await;
@@ -2202,7 +2216,9 @@ async fn a_worker_on_other_storage_deletes_nothing(pool: PgPool) {
     initiated(&pool, "16 minutes").await;
     let before = rows(&pool).await;
 
+    // A server and a worker that share the same wrong settings.
     let (_other_root, other) = catalog(&pool, Limits::default());
+    other.ensure_storage_marker().await.unwrap();
     let right = std::mem::replace(&mut m.catalog, other);
     for kind in [JobKind::Reclaim, JobKind::Purges] {
         assert_eq!(run(&m, kind).await, Ran::Failed(kind));
@@ -2213,6 +2229,7 @@ async fn a_worker_on_other_storage_deletes_nothing(pool: PgPool) {
     assert_eq!(objects(&root), 3);
 
     m.catalog = right;
+    m.catalog.ensure_storage_marker().await.unwrap();
     for kind in [JobKind::Reclaim, JobKind::Purges] {
         assert_eq!(run(&m, kind).await, Ran::Done(kind));
     }
@@ -2222,7 +2239,7 @@ async fn a_worker_on_other_storage_deletes_nothing(pool: PgPool) {
 
 #[sqlx::test]
 async fn one_missing_file_does_not_block_cleanup(pool: PgPool) {
-    let (root, m) = maintenance(&pool, 7);
+    let (root, m) = maintenance(&pool, 7).await;
     upload(&m.catalog, b"lost", "a").await;
     let lost = generations(&pool, "present").await[0];
     upload(&m.catalog, b"kept", "b").await;
@@ -2233,18 +2250,29 @@ async fn one_missing_file_does_not_block_cleanup(pool: PgPool) {
     assert_eq!(objects(&root), 1);
 }
 
+const OBJECT_HEADERS: [(&str, &str); 3] = [
+    ("content-length", "1"),
+    ("etag", "\"fixture\""),
+    ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+];
+
 /// An S3 endpoint whose lookups run `sql` and then answer `status`.
 async fn head_store(
     pool: &PgPool,
     sql: &'static str,
     status: axum::http::StatusCode,
 ) -> (Catalog, tokio::task::JoinHandle<()>) {
+    use axum::{extract::Path, http::StatusCode};
     let pool_ = pool.clone();
+    let marker = marker(pool).await.to_string();
     let router = axum::Router::new().route(
         "/test-bucket/private/{id}",
-        axum::routing::head(move || async move {
+        axum::routing::head(move |Path(id): Path<String>| async move {
+            if id == marker {
+                return (StatusCode::OK, OBJECT_HEADERS);
+            }
             exec(&pool_, sql).await;
-            status
+            (status, OBJECT_HEADERS)
         }),
     );
     let (store, server) = support::s3_endpoint(router).await;
@@ -2255,7 +2283,7 @@ async fn head_store(
 #[sqlx::test]
 async fn a_file_another_worker_deleted_is_not_missing(pool: PgPool) {
     use axum::http::StatusCode;
-    let (_root, mut m) = maintenance(&pool, 7);
+    let (_root, mut m) = maintenance(&pool, 7).await;
     upload(&m.catalog, b"taken", "a").await;
     for (sql, status, ran) in [
         // Storage that cannot answer is not storage that agrees.
@@ -2342,4 +2370,303 @@ async fn a_closed_stdout_does_not_panic(pool: PgPool) {
         let log = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(code), "{args:?}: {log}");
     }
+}
+
+async fn marker(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar("SELECT marker FROM fhost.storage_marker")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn marker_object(root: &tempfile::TempDir, marker: Uuid) -> std::path::PathBuf {
+    root.path().join(format!("private/{marker}"))
+}
+
+fn files(root: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_dir(root.path().join("private"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// Both cleanup jobs fail for storage and leave every generation and purge as it was.
+async fn assert_refused(m: &Maintenance) {
+    let before = rows(&m.pool).await;
+    for kind in [JobKind::Reclaim, JobKind::Purges] {
+        assert_eq!(run(m, kind).await, Ran::Failed(kind));
+        assert_eq!(
+            job(&m.pool).await,
+            ("pending".into(), Some("storage".into()))
+        );
+        assert_eq!(rows(&m.pool).await, before, "{kind:?}");
+        exec(&m.pool, "DELETE FROM fhost.jobs").await;
+    }
+}
+
+/// With the only file just purged there is nothing left to sample.
+#[sqlx::test]
+async fn an_empty_root_is_refused_when_nothing_is_left_to_sample(pool: PgPool) {
+    let (root, mut m) = maintenance(&pool, 7).await;
+    let admin = admin(&pool).await;
+    let link = upload(&m.catalog, b"purged", "p").await;
+    purge(&m.catalog, &admin, &link).await;
+    initiated(&pool, "16 minutes").await;
+    let (_other_root, other) = catalog(&pool, Limits::default());
+    let right = std::mem::replace(&mut m.catalog, other);
+    assert_refused(&m).await;
+    assert!(completed_purges(&pool).await.is_empty());
+    assert_eq!(objects(&root), 1);
+
+    m.catalog = right;
+    assert_eq!(run(&m, JobKind::Purges).await, Ran::Done(JobKind::Purges));
+    assert_eq!(completed_purges(&pool).await.len(), 1);
+    assert_eq!(objects(&root), 0);
+}
+
+/// The server moved to a copy made without the marker. The old place still has the files.
+#[sqlx::test]
+async fn after_the_storage_changes_the_old_copy_is_refused(pool: PgPool) {
+    let (old_root, mut m) = maintenance(&pool, 7).await;
+    upload(&m.catalog, b"live", "l").await;
+    let expired = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &expired, "1 second").await;
+    let old = marker(&pool).await;
+    let (new_root, moved) = catalog(&pool, Limits::default());
+    std::fs::create_dir_all(new_root.path().join("private")).unwrap();
+    for name in files(&old_root) {
+        if name != old.to_string() {
+            let name = format!("private/{name}");
+            std::fs::copy(old_root.path().join(&name), new_root.path().join(&name)).unwrap();
+        }
+    }
+
+    moved.ensure_storage_marker().await.unwrap();
+    let new = marker(&pool).await;
+    assert_ne!(new, old);
+    assert!(marker_object(&new_root, new).exists());
+    moved.ensure_storage_marker().await.unwrap();
+    assert_eq!(marker(&pool).await, new);
+
+    assert_refused(&m).await;
+    assert_eq!(objects(&old_root), 2);
+    m.catalog = moved;
+    assert_eq!(run(&m, JobKind::Reclaim).await, Ran::Done(JobKind::Reclaim));
+    assert_eq!(objects(&new_root), 1);
+}
+
+/// Both servers have looked and written their object before either can record it.
+#[sqlx::test]
+async fn servers_starting_together_share_one_marker(pool: PgPool) {
+    let (root, m) = unmarked(&pool, 7);
+    let second = Catalog::new(
+        pool.clone(),
+        zero_host::storage::Store::local(root.path()).unwrap(),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut blocker = session(&pool).await;
+    let holder = pid(&mut blocker).await;
+    // First with no row, then with a row whose object is gone.
+    for round in ["insert", "replace"] {
+        let mut lock = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE fhost.storage_marker IN EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let release = async {
+            until(
+                &pool,
+                &format!(
+                    "(SELECT count(*) = 2 FROM pg_stat_activity
+                      WHERE datname = current_database() AND {holder} = ANY(pg_blocking_pids(pid)))"
+                ),
+            )
+            .await;
+            lock.rollback().await.unwrap();
+        };
+        let (a, b, ()) = tokio::join!(
+            m.catalog.ensure_storage_marker(),
+            second.ensure_storage_marker(),
+            release
+        );
+        assert_eq!((a, b), (Ok(()), Ok(())), "{round}");
+        let marker = marker(&pool).await;
+        assert_eq!(files(&root), [marker.to_string()], "{round}");
+        std::fs::remove_file(marker_object(&root, marker)).unwrap();
+    }
+}
+
+async fn serve(pool: &PgPool, root: &tempfile::TempDir) -> Process {
+    let (public, admin) = support::replica::server_addrs();
+    let (public, admin) = (public.to_string(), admin.to_string());
+    let origin = format!("http://{public}");
+    let args = [
+        "serve",
+        "--public-bind",
+        &public,
+        "--admin-bind",
+        &admin,
+        "--public-origin",
+        &origin,
+    ];
+    let mut server = Process::spawn(&database_url(pool).await, root, &args, &[]);
+    server.line("listeners bound").await;
+    server
+}
+
+async fn stop(server: Process) -> String {
+    server.signal(libc::SIGTERM);
+    let (code, log) = server.exit().await;
+    assert_eq!(code, Some(0), "{log}");
+    log
+}
+
+#[sqlx::test]
+async fn cleanup_waits_for_the_server_to_mark_storage(pool: PgPool) {
+    let (root, m) = unmarked(&pool, 7);
+    let link = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &link, "1 second").await;
+    assert_refused(&m).await;
+    // A worker never writes the marker.
+    enqueue(&pool, JobKind::Reclaim).await.unwrap();
+    let url = database_url(&pool).await;
+    let (code, log) = Process::spawn(&url, &root, &["worker", "--drain"], &[])
+        .exit()
+        .await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("v0.5.1 server has not started"), "{log}");
+    assert_eq!(files(&root).len(), 1);
+
+    let server = serve(&pool, &root).await;
+    until(&pool, "EXISTS (SELECT 1 FROM fhost.storage_marker)").await;
+    let marker = marker(&pool).await;
+    let log = format!("{log}{}", stop(server).await);
+    for secret in [
+        &marker.to_string(),
+        "private/",
+        root.path().to_str().unwrap(),
+    ] {
+        assert!(!log.contains(secret), "{secret}: {log}");
+    }
+    exec(&pool, "DELETE FROM fhost.jobs").await;
+    assert_eq!(run(&m, JobKind::Reclaim).await, Ran::Done(JobKind::Reclaim));
+    assert_eq!(objects(&root), 0);
+}
+
+#[sqlx::test]
+async fn a_server_starts_without_the_marker_and_retries(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    // A file where the objects go: nothing can be stored.
+    std::fs::write(root.path().join("private"), b"").unwrap();
+    let mut server = serve(&pool, &root).await;
+    server.line("storage marker not ensured").await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.storage_marker")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    std::fs::remove_file(root.path().join("private")).unwrap();
+    until(&pool, "EXISTS (SELECT 1 FROM fhost.storage_marker)").await;
+    assert_eq!(files(&root), [marker(&pool).await.to_string()]);
+    stop(server).await;
+}
+
+#[sqlx::test]
+async fn errors_while_ensuring_change_nothing(pool: PgPool) {
+    use axum::{Router, http::Method, http::StatusCode, routing::any};
+    // A database that refuses the row leaves no object behind.
+    let (root, m) = unmarked(&pool, 7);
+    exec(
+        &pool,
+        "ALTER TABLE fhost.storage_marker ADD CONSTRAINT refuse CHECK (false)",
+    )
+    .await;
+    assert!(m.catalog.ensure_storage_marker().await.is_err());
+    assert!(files(&root).is_empty());
+    exec(
+        &pool,
+        "ALTER TABLE fhost.storage_marker DROP CONSTRAINT refuse",
+    )
+    .await;
+    m.catalog.ensure_storage_marker().await.unwrap();
+    let old = marker(&pool).await;
+
+    // Storage that cannot say whether the object is there.
+    for status in [StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE] {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            "/test-bucket/private/{id}",
+            any({
+                let writes = writes.clone();
+                move |method: Method| async move {
+                    if method != Method::HEAD {
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    status
+                }
+            }),
+        );
+        let (store, server) = support::s3_endpoint(router).await;
+        let unsure = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+        assert!(unsure.ensure_storage_marker().await.is_err());
+        assert_eq!(marker(&pool).await, old);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+}
+
+#[sqlx::test]
+async fn cleanup_keeps_the_marker(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7).await;
+    let admin = admin(&pool).await;
+    let marker = marker(&pool).await;
+    let expired = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &expired, "40 days").await;
+    let purged = upload(&m.catalog, b"purged", "p").await;
+    purge(&m.catalog, &admin, &purged).await;
+    initiated(&pool, "16 minutes").await;
+    for kind in JobKind::ALL {
+        assert_eq!(run(&m, kind).await, Ran::Done(kind));
+    }
+    assert!(!m.catalog.reconcile_one().await.unwrap());
+    assert_eq!(files(&root), [marker.to_string()]);
+}
+
+/// The documented move: copy everything, delete the row, start the server on the copy.
+#[sqlx::test]
+async fn a_moved_storage_with_its_row_deleted_refuses_the_old_worker(pool: PgPool) {
+    let (old_root, m) = maintenance(&pool, 7).await;
+    let link = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &link, "1 second").await;
+    let new_root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(new_root.path().join("private")).unwrap();
+    for name in files(&old_root) {
+        let name = format!("private/{name}");
+        std::fs::copy(old_root.path().join(&name), new_root.path().join(&name)).unwrap();
+    }
+    let old = marker(&pool).await;
+    exec(&pool, "DELETE FROM fhost.storage_marker").await;
+
+    let server = serve(&pool, &new_root).await;
+    until(&pool, "EXISTS (SELECT 1 FROM fhost.storage_marker)").await;
+    assert_ne!(marker(&pool).await, old);
+    stop(server).await;
+    assert_refused(&m).await;
+    assert_eq!(objects(&old_root), 1);
+}
+
+#[sqlx::test]
+async fn sigterm_cuts_a_marker_retry_short(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    // A file where the objects go: every attempt fails.
+    std::fs::write(root.path().join("private"), b"").unwrap();
+    let mut server = serve(&pool, &root).await;
+    // The fifth failure starts a wait of 16 s, longer than the exit is given.
+    for _ in 0..5 {
+        server.line("storage marker not ensured").await;
+    }
+    timeout(Duration::from_secs(10), stop(server))
+        .await
+        .expect("the retry delayed the stop");
 }

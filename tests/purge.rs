@@ -50,9 +50,14 @@ async fn status(addr: SocketAddr, admin: &Session, subject: &str) -> Value {
     body
 }
 
+/// Stored objects other than the server's storage marker.
 fn objects(site: &Site) -> usize {
     std::fs::read_dir(site.dir.path().join("data/private"))
         .unwrap()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            std::fs::read(path).ok().as_deref() != Some(b"0x0 storage marker\n")
+        })
         .count()
 }
 

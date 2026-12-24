@@ -190,6 +190,10 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
         "PUBLIC_ORIGIN=$origin" "ACCESS_TRUSTED_PROXIES=127.0.0.1/32")
     spawn server serve
     wait_for "server ready" curl -q -fsS --noproxy '*' "http://127.0.0.1:$adm/readyz"
+    # Workers delete nothing until the server has marked its storage.
+    wait_for "the storage marker" is "SELECT count(*) FROM fhost.storage_marker" 1
+    local storage_marker
+    storage_marker=$(sql "SELECT marker FROM fhost.storage_marker")
 
     # Live links and their bytes, and links that will expire.
     declare -A bodies=()
@@ -208,7 +212,7 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
         sql "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 minute'
              WHERE id = '$(id_of "$path")'"
     done
-    (($(objects) >= 4)) || fail "expired bytes are not stored before maintenance"
+    (($(objects) >= 5)) || fail "expired bytes are not stored before maintenance"
 
     # Hold the first worker inside its reclaim run: it needs this content's row lock.
     PGAPPNAME=holder psql -q -d "$db" -c "BEGIN;
@@ -270,7 +274,8 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
     local digests stored
     digests=$(sql "SELECT count(DISTINCT digest) FROM fhost.links WHERE $live")
     stored=$(objects)
-    [[ $digests == 4 && $stored -eq 4 ]] || fail "$stored objects for $digests live digests, expected 4"
+    # One object for each live content, and the storage marker.
+    [[ $digests == 4 && $stored -eq 5 ]] || fail "$stored objects for $digests live digests, expected 5"
     for path in "${!bodies[@]}"; do
         printf '%s\n' "${bodies[$path]}" >"$dir/body"
         curl -q -fsS --noproxy '*' -o "$dir/got" "$origin/download$path" || fail "a live link failed"
@@ -293,7 +298,7 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
 
     echo "== $backend logs"
     grep -q 'job succeeded' "$dir/worker-b.log" || fail "worker logs are empty"
-    local forbidden=("$marker" "$client" 'postgres://' 'postgresql://')
+    local forbidden=("$marker" "$storage_marker" "$client" 'postgres://' 'postgresql://')
     [[ -z $db_password ]] || forbidden+=("$db_password")
     [[ $backend == local ]] || forbidden+=("$STORAGE_S3_ACCESS" "$STORAGE_S3_SECRET")
     printf '%s\n' "${forbidden[@]}" >"$dir/forbidden"
