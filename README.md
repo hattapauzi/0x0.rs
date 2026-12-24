@@ -273,7 +273,7 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - The first `reclaim` run deletes the records of links that expired more than 30 days ago. To keep them longer, set [`MAINTENANCE_EXPIRED_LINK_DAYS`](#expired-link-records) **before** you upgrade.
 - If you changed the storage of `app` in Compose (S3, or another volume), make the same change to `worker` **before** `docker compose up -d --build`.
 - With Compose, upgrade with `docker compose up -d --build`. The images are built on your host, so without `--build` the old ones keep running.
-- Uploads wait while the database migration builds its indexes. Downloads do not.
+- Upgrade at a quiet time. Uploads wait while the database migration builds its indexes; downloads normally continue, but many waiting uploads can use up the database connections. Avoid staff purges and quarantines until it is done. If `migrate` or a staff action fails during the upgrade, run it again: nothing is left half done.
 - The Compose service `scrub-attribution` is gone. **Remove any cron entry or timer that runs `docker compose run --rm scrub-attribution`**; it now fails.
 - A cron entry that runs `0x0 maintenance scrub-attribution` natively keeps working, but is no longer needed.
 
