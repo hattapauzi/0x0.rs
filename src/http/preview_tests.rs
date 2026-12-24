@@ -1502,3 +1502,177 @@ async fn media_html_shell_verifies_backing_object(pool: PgPool) {
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
     assert_eq!(absent.headers()[header::CACHE_CONTROL], "no-store");
 }
+
+#[sqlx::test]
+async fn denial_matrix_preview_fallback_and_shells(pool: PgPool) {
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let payload = [
+        0xff, 0xfe, 0x80, b'S', b'E', b'C', b'R', b'E', b'T', b'_', b'B', b'A', b'D', b'_', b'U',
+        b'T', b'F', b'8',
+    ];
+    let head_entered = Arc::new(Notify::new());
+    let head_resume = Arc::new(Notify::new());
+    let pause_head = Arc::new(AtomicBool::new(false));
+    let get_entered = Arc::new(Notify::new());
+    let get_resume = Arc::new(Notify::new());
+    let pause_get = Arc::new(AtomicBool::new(false));
+
+    let hent = Arc::clone(&head_entered);
+    let hres = Arc::clone(&head_resume);
+    let phead = Arc::clone(&pause_head);
+    let gent = Arc::clone(&get_entered);
+    let gres = Arc::clone(&get_resume);
+    let pget = Arc::clone(&pause_get);
+
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", s3_listener.local_addr().unwrap());
+    let s3_server = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |req: Request<Body>| {
+            let hent = Arc::clone(&hent);
+            let hres = Arc::clone(&hres);
+            let phead = Arc::clone(&phead);
+            let gent = Arc::clone(&gent);
+            let gres = Arc::clone(&gres);
+            let pget = Arc::clone(&pget);
+            async move {
+                if req.method() == Method::HEAD {
+                    if phead.swap(false, Ordering::SeqCst) {
+                        hent.notify_one();
+                        hres.notified().await;
+                    }
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if pget.swap(false, Ordering::SeqCst) {
+                    gent.notify_one();
+                    gres.notified().await;
+                }
+                let content_range = format!("bytes 0-{}/{}", payload.len() - 1, payload.len());
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_LENGTH, payload.len().to_string())
+                    .header(header::CONTENT_RANGE, content_range)
+                    .header(header::ETAG, "\"mock-etag\"")
+                    .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap()
+            }
+        }));
+        axum::serve(s3_listener, app).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(&endpoint)
+            .with_bucket_name("test-bucket")
+            .with_disable_bulk_delete(true)
+            .with_region("us-east-1")
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(5)))
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            }),
+    )
+    .unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
+    let app = public_for_test(PublicState::for_test(catalog, settings));
+    let other_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let generation = uuid::Uuid::new_v4();
+    let id = "e".repeat(64);
+    let digest = [11u8; 32];
+    sqlx::query("INSERT INTO fhost.payloads (digest, size, kind) VALUES ($1, $2, 'text')")
+        .bind(digest.as_slice())
+        .bind(payload.len() as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generations (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+         VALUES ($1, 'private/' || $1::text, 'ordinary', 'present', $4, clock_timestamp() + interval '1 hour', $2, $3)",
+    )
+    .bind(generation)
+    .bind(digest.as_slice())
+    .bind(payload.len() as i64)
+    .bind(uuid::Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE fhost.payloads SET generation = $1 WHERE digest = $2")
+        .bind(generation)
+        .bind(digest.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts (generation, revision, byte_kind, byte_class)
+         VALUES ($1, 1, 'text', 'text')",
+    )
+    .bind(generation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.links (id, extension, digest, canonical_name, state)
+         VALUES ($1, '.txt', $2, 'bad.txt', 'active')",
+    )
+    .bind(&id)
+    .bind(digest.as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Invalid UTF-8 .txt falls back to attachment: pause on the fallback verify_resolved HEAD
+    // (after text::render's open_resolved GET has read the invalid UTF-8 bytes) -> must return 451!
+    let app_c = app.clone();
+    let uri = format!("/{id}.txt");
+    let pause_head_c = Arc::clone(&pause_head);
+    let task = tokio::spawn(async move {
+        app_c
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    // Wait for text::render's GET to read the invalid UTF-8 bytes, then arm pause_head for fallback verify_resolved.
+    pause_get.store(true, Ordering::SeqCst);
+    let _ = tokio::time::timeout(Duration::from_secs(5), get_entered.notified()).await;
+    pause_head_c.store(true, Ordering::SeqCst);
+    get_resume.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), head_entered.notified())
+        .await
+        .expect("fallback HEAD never paused");
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    head_resume.notify_one();
+    let resp = task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert!(resp.headers().get(header::ETAG).is_none());
+
+    s3_server.abort();
+}

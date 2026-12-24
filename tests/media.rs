@@ -1282,3 +1282,348 @@ async fn native_bwrap_and_raster_use_config_scratch_dir() {
         })
     );
 }
+
+#[sqlx::test]
+async fn denial_matrix_poster_and_raw(pool: PgPool) {
+    Box::pin(denial_matrix_poster_and_raw_impl(pool)).await;
+}
+
+#[inline(never)]
+async fn start_media_barrier_s3() -> (
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    zero_host::storage::Store,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{
+        Router,
+        body::Body,
+        extract::State,
+        http::{HeaderMap, Method, StatusCode},
+        response::Response,
+        routing::{any, get},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    struct MockS3 {
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        head_armed: Arc<AtomicBool>,
+        head_entered: Arc<Notify>,
+        head_release: Arc<Notify>,
+    }
+
+    async fn handle_obj(
+        State(mock): State<MockS3>,
+        method: Method,
+        headers: HeaderMap,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                if mock.head_armed.swap(false, Ordering::SeqCst) {
+                    mock.head_entered.notify_one();
+                    mock.head_release.notified().await;
+                }
+                match mock.objects.lock().unwrap().get(&key) {
+                    Some(d) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap(),
+                    None => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap(),
+                }
+            }
+            Method::GET => {
+                let objs = mock.objects.lock().unwrap();
+                let Some(d) = objs.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                if let Some(spec) = headers
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                {
+                    let (a, b) = spec.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = if b.is_empty() {
+                        d.len() - 1
+                    } else {
+                        b.parse::<usize>().unwrap().min(d.len() - 1)
+                    };
+                    let slice = d[start..=end].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-range", format!("bytes {start}-{end}/{}", d.len()))
+                        .header("content-length", slice.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(slice))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(d.clone()))
+                        .unwrap()
+                }
+            }
+            Method::PUT => {
+                mock.objects.lock().unwrap().insert(key, body.to_vec());
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("etag", "\"mock-etag\"")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    async fn handle_mp(
+        State(mock): State<MockS3>,
+        method: Method,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        body: Bytes,
+    ) -> Response {
+        let q = query.unwrap_or_default();
+        if method == Method::POST && q.contains("uploads") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::POST && q.contains("uploadId=") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><ETag>\"mock-etag\"</ETag></CompleteMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::PUT && q.contains("partNumber=") {
+            mock.objects
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .extend_from_slice(&body);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("etag", "\"mock-etag\"")
+                .body(Body::empty())
+                .unwrap();
+        }
+        handle_obj(
+            State(mock),
+            method,
+            HeaderMap::new(),
+            axum::extract::Path(key),
+            body,
+        )
+        .await
+    }
+
+    let mock = MockS3::default();
+    let router = Router::new()
+        .route(
+            "/{*key}",
+            get(handle_obj)
+                .head(handle_obj)
+                .put(handle_mp)
+                .post(handle_mp),
+        )
+        .fallback(any(|| async { StatusCode::NOT_FOUND }))
+        .with_state(mock.clone());
+    let (store, handle) = support::s3_endpoint(router).await;
+    (
+        mock.objects,
+        mock.head_entered,
+        mock.head_release,
+        mock.head_armed,
+        store,
+        handle,
+    )
+}
+
+async fn denial_matrix_poster_and_raw_impl(pool: PgPool) {
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::Ordering;
+    use zero_host::catalog::Catalog;
+
+    let (objects, head_entered, head_release, head_armed, store, s3_task) =
+        Box::pin(start_media_barrier_s3()).await;
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let other_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_root = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_root).unwrap();
+
+    let mp4 = make_video_bytes("mp4");
+    let mut scratch = scratch_from(&mp4, &scratch_root).await;
+    let cfg = SandboxConfig::default();
+    let facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("mp4".into()),
+        revision: Some(1),
+        media: Some(
+            Box::pin(media::validate_with(
+                &mut scratch,
+                &format_facts("mp4"),
+                &cfg,
+            ))
+            .await
+            .unwrap(),
+        ),
+    };
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from(mp4))]).boxed())
+        .await
+        .unwrap();
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    let link = catalog
+        .publish_inspected(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            facts,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap();
+    let resolved = catalog
+        .resolve(&format!("{}{}", link.id, link.extension))
+        .await
+        .unwrap();
+
+    // Two independent poster caches (simulating two replicas).
+    let cache_a = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let cache_b = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let p_a = Box::pin(media::poster_with(
+        &resolved,
+        &catalog,
+        &cfg,
+        &cache_a,
+        &scratch_root,
+    ))
+    .await
+    .unwrap();
+    let p_b = Box::pin(media::poster_with(
+        &resolved,
+        &catalog,
+        &cfg,
+        &cache_b,
+        &scratch_root,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(p_a, p_b);
+
+    // Pause HEAD inside verify_resolved during a warm PosterCache hit; restrict via other_pool.
+    head_armed.store(true, Ordering::SeqCst);
+    let res_clone = resolved.clone();
+    let cat_clone = catalog.clone();
+    let cfg_clone = cfg.clone();
+    let cache_a_clone = cache_a.clone();
+    let sr_clone = scratch_root.clone();
+    let task = tokio::spawn(async move {
+        media::poster_with(
+            &res_clone,
+            &cat_clone,
+            &cfg_clone,
+            &cache_a_clone,
+            &sr_clone,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), head_entered.notified())
+        .await
+        .expect("poster verify_resolved HEAD never paused");
+
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&link.id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    head_release.notify_one();
+
+    assert_eq!(task.await.unwrap(), Err(MediaError::Restricted));
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::Restricted)
+    );
+
+    // Restore -> works again; expire -> NotFound; remove object -> NotFound.
+    sqlx::query("UPDATE fhost.links SET restricted = false WHERE id = $1")
+        .bind(&link.id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    assert!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root)
+            .await
+            .is_ok()
+    );
+
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&other_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::NotFound)
+    );
+
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() + interval '1 day' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&other_pool)
+    .await
+    .unwrap();
+    assert!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root)
+            .await
+            .is_ok()
+    );
+    objects.lock().unwrap().clear();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::NotFound)
+    );
+
+    s3_task.abort();
+}

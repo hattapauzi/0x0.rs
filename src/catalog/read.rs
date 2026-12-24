@@ -123,13 +123,13 @@ impl Catalog {
     }
 
     /// Re-authorize a resolved handle and verify backing object existence and size via HEAD.
+    /// Re-checks database authorization after storage I/O so restrictions, expiry, or
+    /// generation replacement landing during HEAD never leak cached or conditional success.
     pub async fn verify_resolved(&self, file: &Resolved) -> Result<(), Error> {
         let current = self.check_current(file).await?;
-        let actual_size = self
-            .store
-            .head_size(current.generation)
-            .await
-            .map_err(map_authorized_store_error)?;
+        let head_res = self.store.head_size(current.generation).await;
+        let _ = self.check_current(file).await?;
+        let actual_size = head_res.map_err(map_authorized_store_error)?;
         if actual_size != current.size {
             return Err(Error::Integrity);
         }
@@ -211,11 +211,13 @@ impl Catalog {
         if span.is_empty() || span.end > current.size {
             return Err(Error::Unsatisfiable { size: current.size });
         }
-        let stream = self
-            .store
-            .range(current.generation, span)
-            .await
-            .map_err(map_authorized_store_error)?;
+        // No database or cache locks are held across storage I/O or while streaming.
+        // Re-check database authorization after opening the range and before returning
+        // `Opened` (so headers are not emitted on restriction); once response bytes
+        // are streamed to the client, bytes already sent cannot be recalled.
+        let range_res = self.store.range(current.generation, span).await;
+        let _ = self.check_current(&current).await?;
+        let stream = range_res.map_err(map_authorized_store_error)?;
         Ok(Opened {
             link: current.link,
             size: current.size,

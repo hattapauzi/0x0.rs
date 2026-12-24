@@ -894,3 +894,453 @@ xxxxxxxxxx";
         );
     }
 }
+
+#[sqlx::test]
+async fn denial_matrix_two_replicas(pool: PgPool) {
+    use axum::{
+        body::Body,
+        extract::State,
+        http::{HeaderMap, Method},
+        response::Response,
+        routing::get,
+    };
+    use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder};
+    use sqlx::postgres::PgPoolOptions;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+    use zero_host::catalog::{Action, ByteClass, FileFacts};
+    use zero_host::limits::{LimitConfig, Limiter};
+    use zero_host::staff::{AuditReason, Role, Secret, Staff};
+
+    #[derive(Default)]
+    struct Barrier {
+        armed: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl Barrier {
+        fn arm(&self) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        async fn wait_and_pause(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockS3 {
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        head_barrier: Arc<Barrier>,
+    }
+
+    async fn handle_obj(
+        State(mock): State<MockS3>,
+        method: Method,
+        headers: HeaderMap,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                mock.head_barrier.wait_and_pause().await;
+                match mock.objects.lock().unwrap().get(&key) {
+                    Some(d) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap(),
+                    None => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap(),
+                }
+            }
+            Method::GET => {
+                let objs = mock.objects.lock().unwrap();
+                let Some(d) = objs.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                if let Some(spec) = headers
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                {
+                    let (a, b) = spec.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = if b.is_empty() {
+                        d.len() - 1
+                    } else {
+                        b.parse::<usize>().unwrap().min(d.len() - 1)
+                    };
+                    let slice = d[start..=end].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-range", format!("bytes {start}-{end}/{}", d.len()))
+                        .header("content-length", slice.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(slice))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(d.clone()))
+                        .unwrap()
+                }
+            }
+            Method::PUT => {
+                mock.objects.lock().unwrap().insert(key, body.to_vec());
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("etag", "\"mock-etag\"")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    async fn handle_mp(
+        State(mock): State<MockS3>,
+        method: Method,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        body: Bytes,
+    ) -> Response {
+        let q = query.unwrap_or_default();
+        if method == Method::POST && q.contains("uploads") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::POST && q.contains("uploadId=") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><ETag>\"mock-etag\"</ETag></CompleteMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::PUT && q.contains("partNumber=") {
+            mock.objects
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .extend_from_slice(&body);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("etag", "\"mock-etag\"")
+                .body(Body::empty())
+                .unwrap();
+        }
+        handle_obj(
+            State(mock),
+            method,
+            HeaderMap::new(),
+            axum::extract::Path(key),
+            body,
+        )
+        .await
+    }
+
+    let mock = MockS3::default();
+    let s3_router = Router::new()
+        .route(
+            "/{*key}",
+            get(handle_obj)
+                .head(handle_obj)
+                .put(handle_mp)
+                .post(handle_mp),
+        )
+        .fallback(any(|| async { StatusCode::NOT_FOUND }))
+        .with_state(mock.clone());
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_endpoint = format!("http://{}", s3_listener.local_addr().unwrap());
+    let s3_task = tokio::spawn(async move { axum::serve(s3_listener, s3_router).await.unwrap() });
+
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(&s3_endpoint)
+            .with_bucket_name("test-bucket")
+            .with_disable_bulk_delete(true)
+            .with_region("us-east-1")
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(5)))
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            }),
+    )
+    .unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+
+    let mod_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let scratch_a = dir_a.path().join("scratch");
+    let scratch_b = dir_b.path().join("scratch");
+    fs::create_dir_all(&scratch_a).unwrap();
+    fs::create_dir_all(&scratch_b).unwrap();
+
+    let replica_a = spawn_server(
+        &pool,
+        &[
+            ("--storage-backend", "s3"),
+            ("--storage-bucket", "test-bucket"),
+            ("--storage-endpoint", &s3_endpoint),
+            ("--storage-region", "us-east-1"),
+            ("--storage-scratch", scratch_a.to_str().unwrap()),
+        ],
+        &[
+            ("STORAGE_ACCESS_KEY", "test-access"),
+            ("STORAGE_SECRET_KEY", "test-secret"),
+        ],
+    )
+    .await;
+    let replica_b = spawn_server(
+        &pool,
+        &[
+            ("--storage-backend", "s3"),
+            ("--storage-bucket", "test-bucket"),
+            ("--storage-endpoint", &s3_endpoint),
+            ("--storage-region", "us-east-1"),
+            ("--storage-scratch", scratch_b.to_str().unwrap()),
+        ],
+        &[
+            ("STORAGE_ACCESS_KEY", "test-access"),
+            ("STORAGE_SECRET_KEY", "test-secret"),
+        ],
+    )
+    .await;
+
+    let staff = Staff::new(mod_pool.clone());
+    staff
+        .bootstrap("admin", Secret::new("admin-secret-123".into()))
+        .await
+        .unwrap();
+    let limiter = Limiter::new(mod_pool.clone(), LimitConfig::default());
+    let admin = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "admin",
+            Secret::new("admin-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    staff
+        .create_account(
+            &admin.principal,
+            "mod1",
+            Role::Moderator,
+            Secret::new("mod-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    let moderator = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "mod1",
+            Secret::new("mod-secret-123".into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+
+    let bin_bytes = format!("REPLICA_BIN_SECRET_{}", "b".repeat(260)).into_bytes();
+    let (bin_link, _) = publish_file(
+        &catalog,
+        Box::leak(bin_bytes.into_boxed_slice()),
+        "rep.bin",
+        ".bin",
+    )
+    .await;
+
+    let csv_bytes = format!("h1,h2\nREPLICA_CSV_SECRET,{}\n", "c".repeat(260)).into_bytes();
+    let csv_staged = catalog
+        .stage(stream::iter([Ok(Bytes::from(csv_bytes))]).boxed())
+        .await
+        .unwrap();
+    let csv_facts = FileFacts {
+        kind: ByteKind::Text,
+        class: ByteClass::Text,
+        revision: Some(1),
+        media: None,
+    };
+    catalog
+        .save_staged_facts(&csv_staged, &csv_facts)
+        .await
+        .unwrap();
+    let csv_link = catalog
+        .publish_inspected(
+            csv_staged,
+            CanonicalName::new("rep.csv", ".csv"),
+            csv_facts,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap();
+
+    // Prime both independent replica processes and capture ETags.
+    let dl_path = format!("/download/{}{}", bin_link.id, bin_link.extension);
+    let csv_tile = format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension);
+    let csv_cell = format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension);
+
+    let mut dl_etag = String::new();
+    let mut csv_etag = String::new();
+    for addr in [replica_a.addr, replica_b.addr] {
+        let r_dl = raw_request(addr, "GET", &dl_path, &[]).await;
+        assert_eq!(r_dl.status, 200);
+        dl_etag = r_dl.header("etag").unwrap().to_owned();
+
+        let r_csv = raw_request(addr, "GET", &csv_tile, &[]).await;
+        assert_eq!(r_csv.status, 200);
+        csv_etag = r_csv.header("etag").unwrap().to_owned();
+
+        let r_cell = raw_request(addr, "GET", &csv_cell, &[]).await;
+        assert_eq!(r_cell.status, 200);
+    }
+
+    // Deterministic HEAD barrier on Replica A while moderating via mod_pool.
+    let bin_sub: Uuid = sqlx::query_scalar("SELECT subject_id FROM fhost.links WHERE id = $1")
+        .bind(&bin_link.id)
+        .fetch_one(&mod_pool)
+        .await
+        .unwrap();
+
+    mock.head_barrier.arm();
+    let addr_a = replica_a.addr;
+    let dl_path_c = dl_path.clone();
+    let dl_etag_c = dl_etag.clone();
+    let req_task = tokio::spawn(async move {
+        raw_request(addr_a, "GET", &dl_path_c, &[("If-None-Match", &dl_etag_c)]).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), mock.head_barrier.entered.notified())
+        .await
+        .expect("head_barrier never fired");
+
+    let ban_out = catalog
+        .apply_action(
+            &moderator,
+            Action::RemoveLink {
+                subject_id: bin_sub,
+                reason: AuditReason::Abuse,
+            },
+        )
+        .await
+        .unwrap();
+    mock.head_barrier.release.notify_one();
+    let blocked_a = req_task.await.unwrap();
+    assert_eq!(blocked_a.status, 451);
+    assert_error_headers(&blocked_a);
+    assert!(blocked_a.header("etag").is_none());
+
+    // Restrict CSV as well and check BOTH replicas immediately enforce 451.
+    let csv_sub: Uuid = sqlx::query_scalar("SELECT subject_id FROM fhost.links WHERE id = $1")
+        .bind(&csv_link.id)
+        .fetch_one(&mod_pool)
+        .await
+        .unwrap();
+    let csv_ban = catalog
+        .apply_action(
+            &moderator,
+            Action::RemoveLink {
+                subject_id: csv_sub,
+                reason: AuditReason::Abuse,
+            },
+        )
+        .await
+        .unwrap();
+
+    for addr in [replica_a.addr, replica_b.addr] {
+        for (method, path, hdrs) in [
+            ("GET", dl_path.as_str(), vec![]),
+            ("HEAD", dl_path.as_str(), vec![]),
+            (
+                "GET",
+                dl_path.as_str(),
+                vec![("If-None-Match", dl_etag.as_str())],
+            ),
+            ("GET", dl_path.as_str(), vec![("Range", "bytes=999999-")]),
+            ("GET", csv_tile.as_str(), vec![]),
+            (
+                "GET",
+                csv_tile.as_str(),
+                vec![("If-None-Match", csv_etag.as_str())],
+            ),
+            ("GET", csv_cell.as_str(), vec![]),
+        ] {
+            let r = raw_request(addr, method, path, &hdrs).await;
+            assert_eq!(r.status, 451, "{method} {path}");
+            assert_error_headers(&r);
+            assert!(r.header("etag").is_none());
+            assert!(r.header("content-range").is_none());
+            let body_str = String::from_utf8_lossy(&r.body);
+            assert!(!body_str.contains("REPLICA_BIN_SECRET"));
+            assert!(!body_str.contains("REPLICA_CSV_SECRET"));
+        }
+    }
+
+    // Restore both and confirm both replicas return 200 / 304 again.
+    for rid in [
+        ban_out.restriction_id.unwrap(),
+        csv_ban.restriction_id.unwrap(),
+    ] {
+        catalog
+            .apply_action(
+                &moderator,
+                Action::Restore {
+                    restriction_id: rid,
+                    reason: AuditReason::FalsePositive,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for addr in [replica_a.addr, replica_b.addr] {
+        assert_eq!(
+            raw_request(addr, "GET", &dl_path, &[("If-None-Match", &dl_etag)])
+                .await
+                .status,
+            304
+        );
+        assert_eq!(raw_request(addr, "GET", &csv_tile, &[]).await.status, 200);
+    }
+
+    drop(replica_a);
+    drop(replica_b);
+    s3_task.abort();
+}

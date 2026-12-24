@@ -397,6 +397,10 @@ impl CsvIndex {
         max_json_bytes: usize,
     ) -> Result<Vec<u8>, CsvError> {
         if self.total_bytes != file.size {
+            catalog
+                .verify_resolved(file)
+                .await
+                .map_err(map_catalog_error)?;
             return Err(CsvError::Integrity);
         }
 
@@ -1105,6 +1109,14 @@ impl CsvCache {
                 last_used: clock,
             },
         );
+    }
+
+    pub fn remove(&self, cache_version: &str, revision: Option<u32>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (cache_version.to_owned(), revision);
+        if let Some(removed) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+        }
     }
 
     pub fn entry_count(&self) -> usize {

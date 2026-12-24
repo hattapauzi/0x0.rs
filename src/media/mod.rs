@@ -86,8 +86,16 @@ impl From<CatalogError> for MediaError {
         match err {
             CatalogError::Restricted => Self::Restricted,
             CatalogError::NotFound | CatalogError::Absent => Self::NotFound,
-            CatalogError::Integrity => Self::Integrity,
-            _ => Self::Unavailable,
+            CatalogError::Unavailable
+            | CatalogError::Conflict
+            | CatalogError::Stale
+            | CatalogError::Timeout => Self::Unavailable,
+            CatalogError::Integrity
+            | CatalogError::Unsatisfiable { .. }
+            | CatalogError::Empty
+            | CatalogError::TooLarge
+            | CatalogError::Input
+            | CatalogError::InvalidPolicy => Self::Integrity,
         }
     }
 }
@@ -459,12 +467,22 @@ pub async fn poster_with_limiter(
         None
     };
 
-    let result =
-        extract_poster_uncached(file, catalog, config, cache, scratch_root, format, key).await;
+    let result = extract_poster_uncached(file, catalog, config, cache, scratch_root, format).await;
     if let Some(permit) = work_permit {
         let _ = permit.release().await;
     }
-    result
+    let jpeg = result?;
+
+    // Re-authorize after extraction and permit release before caching/returning
+    // so revocation during extraction or permit settlement never leaks or caches bytes.
+    catalog.verify_resolved(file).await?;
+
+    cache
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, jpeg.clone());
+    Ok(jpeg)
 }
 
 async fn extract_poster_uncached(
@@ -474,7 +492,6 @@ async fn extract_poster_uncached(
     cache: &PosterCache,
     scratch_root: &Path,
     format: VideoFormat,
-    key: CacheKey,
 ) -> Result<Bytes, MediaError> {
     // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
     let _permit = Arc::clone(&cache.slots)
@@ -491,17 +508,7 @@ async fn extract_poster_uncached(
             _ => MediaError::Unavailable,
         })?;
 
-    let jpeg = sandbox::extract_poster(&mut scratch, format, config).await?;
-
-    // Re-authorize before caching/returning so revocation during extraction never leaks bytes.
-    catalog.verify_resolved(file).await?;
-
-    cache
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, jpeg.clone());
-    Ok(jpeg)
+    sandbox::extract_poster(&mut scratch, format, config).await
 }
 
 #[cfg(test)]

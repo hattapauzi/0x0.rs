@@ -248,11 +248,12 @@ fn format_duration(ms: u64) -> String {
 /// with a strict per-response nonce CSP and safe local OpenGraph metadata.
 pub fn media_page(file: &Resolved, origin: &str, is_head: bool) -> Response {
     let Some(mime) = media::validated_raw_mime(file) else {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .expect("valid 404 response");
+        return super::error_response(
+            crate::http::errors::PublicError::NotFound,
+            None,
+            crate::http::errors::Surface::Canonical,
+            is_head,
+        );
     };
     let (is_video, width, height, duration_display) = match file.facts.media {
         Some(MediaFacts::Image { width, height }) => (false, width, height, None),
@@ -262,11 +263,12 @@ pub fn media_page(file: &Resolved, origin: &str, is_head: bool) -> Response {
             duration_ms,
         }) => (true, width, height, duration_ms.map(format_duration)),
         _ => {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Body::empty())
-                .expect("valid 404 response");
+            return super::error_response(
+                crate::http::errors::PublicError::NotFound,
+                None,
+                crate::http::errors::Surface::Canonical,
+                is_head,
+            );
         }
     };
 
