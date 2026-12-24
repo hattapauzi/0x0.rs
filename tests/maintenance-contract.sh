@@ -264,7 +264,8 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
     spawn status prune --job reclaim
     wait "${pids[status]}" || fail "prune"
     unset "pids[status]"
-    wait_for "the second sweep" is "$reclaims" "$((before + 1))"
+    # The scheduler may queue one of its own as well.
+    wait_for "the second sweep" is "SELECT ($reclaims) > $before" t
 
     local digests stored
     digests=$(sql "SELECT count(DISTINCT digest) FROM fhost.links WHERE $live")

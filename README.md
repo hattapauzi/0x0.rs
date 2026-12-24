@@ -149,7 +149,7 @@ Pick **one** of the two ways to run it: Compose or a systemd timer. Running both
 
 ### With Docker Compose
 
-`docker compose up -d` starts `scheduler` and `worker`. Nothing else is needed. The worker uses the same database and storage volume as the server.
+`docker compose up -d` starts `scheduler` and `worker`. With the shipped `compose.yaml`, nothing else is needed: the worker uses the same database and storage volume as the server. If you changed the storage of `app` (S3, or another volume), make the same change to `worker` before `up -d`.
 
 ```bash
 docker compose exec worker 0x0 maintenance status
@@ -171,6 +171,10 @@ The unit expects these names. If yours differ, edit the unit before installing i
 | Settings file | `/etc/0x0/maintenance.env` |
 | Storage and scratch | `/var/lib/0x0/data`, `/var/lib/0x0/scratch` (the only paths it may write; not under `/home`) |
 
+If your server already runs under another user, set `User=` and `Group=` in the unit to that user. Do not give its storage directory to a new user. Skip the `useradd` and storage `install -d` lines below.
+
+If your server already stores files elsewhere, use that real absolute path, both in the settings file and in `ReadWritePaths=`.
+
 ```bash
 cargo build --locked --release
 sudo install -m 0755 target/release/0x0 /usr/local/bin/0x0
@@ -181,7 +185,7 @@ sudo install -m 0600 /dev/null /etc/0x0/maintenance.env   # secrets: keep it roo
 sudoedit /etc/0x0/maintenance.env
 ```
 
-Put the database and storage settings in that file. They must be the **same** as the server's. A worker pointed at other storage cannot delete the server's files.
+Put the database and storage settings in that file. They must be the **same** as the server's. If the worker finds that its storage does not hold the files the database knows about, it deletes nothing, and `reclaim` and `purges` fail with `failure=storage`. This check cannot catch every mismatch, so compare the settings yourself.
 
 ```ini
 DATABASE_URL=postgresql://fhost:PASSWORD@127.0.0.1:5432/fhost
@@ -193,7 +197,11 @@ STORAGE_SCRATCH=/var/lib/0x0/scratch
 #MAINTENANCE_EXPIRED_LINK_DAYS=30
 ```
 
-For S3 storage, set the `STORAGE_*` values the server uses, and remove `/var/lib/0x0/data` from `ReadWritePaths=` in the unit (the unit does not start if a listed path is missing). If the server is configured by a `config.toml`, add `--config /path/to/config.toml` to both `ExecStart=` lines; `zero-host` must be able to read it.
+For S3 storage, set the `STORAGE_*` values the server uses, and remove `/var/lib/0x0/data` from `ReadWritePaths=` in the unit (the unit does not start if a listed path is missing).
+
+If the server is configured by a `config.toml`, add `--config /path/to/config.toml` to both `ExecStart=` lines. Leave the `STORAGE_*` lines out of the settings file, because they override the TOML. Use absolute paths in the TOML: under systemd a relative path starts at `/`.
+
+The unit's user must be able to read the `config.toml` and any key files (`STORAGE_ACCESS_KEY_FILE`, `STORAGE_SECRET_KEY_FILE`). None of them may be under `/home`.
 
 Apply migrations (`0x0 migrate`) first. Then install the units and run one pass by hand:
 
@@ -223,13 +231,13 @@ One line per job:
 reclaim state=succeeded last_success=2026-12-24T10:00:03Z attempts=1 failure=none health=ok
 ```
 
-Exit code `0` means every job is `ok`. Exit code `1` means something needs attention, or the database could not be read.
+Exit code `0` means every job is `ok`. Exit code `1` means something needs attention, or the database could not be read. Exit code `2` means the configuration is invalid.
 
 | `health` | Meaning |
 | --- | --- |
 | `ok` | It succeeded within the last two intervals. |
 | `never-succeeded` | No run has succeeded yet. Normal for a moment after installing. If it stays, check that a scheduler and a worker are running. |
-| `overdue` | The last success is older than two intervals. Check that a scheduler and a worker are running. A job with a very large backlog can also show this while it is still working. |
+| `overdue` | The last success is older than two intervals. Check that a scheduler and a worker are running. A job with a very large backlog can also show this while it is still working, and during a long systemd pass other jobs can show it too. |
 | `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database` or `internal`. A new run is queued at the next interval. |
 | `stalled` | The worker running it stopped reporting. Another worker takes it over. If it stays, no worker is running. |
 | `clock-jumped` | The database clock went backwards. Nothing new is queued for this job until the clock catches up. |
@@ -257,6 +265,7 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 ### Upgrading from v0.4
 
 - The first `reclaim` run deletes the records of links that expired more than 30 days ago. To keep them longer, set [`MAINTENANCE_EXPIRED_LINK_DAYS`](#expired-link-records) **before** you upgrade.
+- If you changed the storage of `app` in Compose (S3, or another volume), make the same change to `worker` **before** `docker compose up -d`.
 - The Compose service `scrub-attribution` is gone. **Remove any cron entry or timer that runs `docker compose run --rm scrub-attribution`**; it now fails.
 - A cron entry that runs `0x0 maintenance scrub-attribution` natively keeps working, but is no longer needed.
 
