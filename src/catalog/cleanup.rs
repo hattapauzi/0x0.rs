@@ -238,13 +238,26 @@ impl Catalog {
 
     /// Whether the configured storage is the one holding the known files. A delete
     /// anywhere else finds nothing, succeeds and would be recorded as done.
-    /// Known limit: a store that lost every sampled file also stops cleanup until one
-    /// is found again; the bytes stay, which is the safe side.
+    /// Known limits: each check samples from a random point, so lost files fail it only
+    /// until a sample holds one that exists (with none left, cleanup stays stopped and the
+    /// bytes stay). With no `present` generation it cannot judge and passes.
     pub(crate) async fn storage_holds_files(&self) -> Result<bool, Error> {
+        self.storage_holds_files_from(Uuid::new_v4()).await
+    }
+
+    async fn storage_holds_files_from(&self, start: Uuid) -> Result<bool, Error> {
+        // Wraps around: an empty sample passes, so a start past the last file must not give one.
+        // Both halves are ordered to use the partial index `generations_present`.
         let sample: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT generation FROM fhost.generations WHERE state = 'present' LIMIT $1",
+            "(SELECT generation FROM fhost.generations
+              WHERE state = 'present' AND generation >= $2 ORDER BY generation LIMIT $1)
+             UNION ALL
+             (SELECT generation FROM fhost.generations
+              WHERE state = 'present' AND generation < $2 ORDER BY generation LIMIT $1)
+             LIMIT $1",
         )
         .bind(STORAGE_SAMPLE)
+        .bind(start)
         .fetch_all(&self.pool)
         .await?;
         let mut missing = false;
@@ -367,5 +380,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((found, next), (vec![id(2), id(3), id(4)], None));
+    }
+
+    /// `count` present generations from `first` up, in ID order.
+    async fn seed_present(pool: &PgPool, first: u128, count: u128) {
+        for id in first..first + count {
+            sqlx::query(
+                "INSERT INTO fhost.generations
+                     (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+                 VALUES ($1, 'private/' || $1::text, 'ordinary', 'present', $1,
+                         clock_timestamp(), sha256($1::text::bytea), 1)",
+            )
+            .bind(Uuid::from_u128(id))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn store_with(root: &std::path::Path, ids: impl IntoIterator<Item = u128>) -> Store {
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        for id in ids {
+            let file = format!("private/{}", Uuid::from_u128(id));
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        Store::local(root).unwrap()
+    }
+
+    /// The lost rows come first in the table and in ID order, right after one good file.
+    /// Only a start between those two samples lost files alone, and no v4 UUID falls there.
+    #[sqlx::test]
+    async fn lost_files_do_not_stop_every_storage_check(pool: PgPool) {
+        seed_present(&pool, 2, 5).await;
+        seed_present(&pool, 1, 1).await;
+        let high = u128::MAX / 2;
+        seed_present(&pool, high, 5).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = store_with(root.path(), [1].into_iter().chain(high..high + 5));
+        let catalog = Catalog::new(pool, store, Default::default()).unwrap();
+        for _ in 0..20 {
+            assert_eq!(catalog.storage_holds_files().await, Ok(true));
+        }
+    }
+
+    #[sqlx::test]
+    async fn a_start_past_every_file_still_samples(pool: PgPool) {
+        seed_present(&pool, 1, 3).await;
+        let root = tempfile::tempdir().unwrap();
+        let store = store_with(root.path(), []);
+        let catalog = Catalog::new(pool, store, Default::default()).unwrap();
+        let past = Uuid::max();
+        assert_eq!(catalog.storage_holds_files_from(past).await, Ok(false));
     }
 }

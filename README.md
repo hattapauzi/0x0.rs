@@ -173,7 +173,7 @@ The unit expects these names. If yours differ, edit the unit before installing i
 
 If your server already runs under another user, set `User=` and `Group=` in the unit to that user. Do not give its storage directory to a new user. Skip the `useradd` and storage `install -d` lines below.
 
-If your server already stores files elsewhere, use that real absolute path, both in the settings file and in `ReadWritePaths=`.
+If your server already stores files elsewhere, use that real absolute path, both in the settings file and in `ReadWritePaths=`. The same goes for a scratch directory it already has: point `STORAGE_SCRATCH` and `ReadWritePaths=` at it, because the skipped `install -d` line would have created the unit's.
 
 ```bash
 cargo build --locked --release
@@ -185,7 +185,7 @@ sudo install -m 0600 /dev/null /etc/0x0/maintenance.env   # secrets: keep it roo
 sudoedit /etc/0x0/maintenance.env
 ```
 
-Put the database and storage settings in that file. They must be the **same** as the server's. If the worker finds that its storage does not hold the files the database knows about, it deletes nothing, and `reclaim` and `purges` fail with `failure=storage`. This check cannot catch every mismatch, so compare the settings yourself.
+Put the database and storage settings in that file. They must be the **same** as the server's. If the worker finds that its storage does not hold the files the database knows about, it deletes nothing, and `reclaim` and `purges` fail with `failure=storage`. This check cannot catch every mismatch, so compare the settings yourself. It cannot tell an old copy from the real store: if you copy the files elsewhere (for example to S3), change the worker together with the server.
 
 ```ini
 DATABASE_URL=postgresql://fhost:PASSWORD@127.0.0.1:5432/fhost
@@ -221,6 +221,7 @@ To check the status, or to queue jobs for the next pass:
 sudo systemd-run --wait --pipe --quiet -p User=zero-host -p EnvironmentFile=/etc/0x0/maintenance.env \
     /usr/local/bin/0x0 maintenance status
 # replace "maintenance status" with "prune" or "prune --job reclaim"
+# if you changed User= in the unit, use that user here
 ```
 
 ### Reading `maintenance status`
