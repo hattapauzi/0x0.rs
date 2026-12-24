@@ -60,7 +60,7 @@ fi
 CLAMD_TEST_SOCKET=$scratch/run/clamd.sock CLAMD_TEST_FIXTURES=$scratch/fixtures \
     cargo test --locked --test scan real_clamd -- --ignored --test-threads=1 --nocapture |
     tee "$scratch/results"
-grep -Eq '^test result: ok\. 3 passed; 0 failed;' "$scratch/results" || {
-    echo 'expected the three clamd tests' >&2
+grep -Eq '^test result: ok\. 4 passed; 0 failed;' "$scratch/results" || {
+    echo 'expected the four clamd tests' >&2
     exit 1
 }

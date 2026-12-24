@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf, time::Duration};
+use std::{future::Future, os::fd::AsRawFd, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
@@ -162,6 +162,32 @@ async fn early_answer_is_never_clean() {
 }
 
 #[tokio::test]
+async fn reset_after_ok_is_unavailable() {
+    // Reads all but the terminator, waits for it, answers and drops it unread.
+    let (_dir, scanner, _daemon) = fake(|mut stream| async move {
+        stream.read_exact(&mut [0; 10 + 4 + 7]).await.unwrap();
+        let mut end = [0u8; 4];
+        // SAFETY: the descriptor is open and the buffer holds four bytes.
+        while unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                end.as_mut_ptr().cast(),
+                4,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        } != 4
+        {
+            tokio::task::yield_now().await;
+        }
+        stream.write_all(b"stream: OK\0").await.unwrap();
+    });
+    assert_eq!(
+        scan(&scanner, b"payload").await,
+        Err(ScanError::Unavailable)
+    );
+}
+
+#[tokio::test]
 async fn cut_off_is_unavailable() {
     // No answer after part of the stream, or after all of it.
     let (_dir, scanner, _daemon) = fake(|mut stream| async move {
@@ -263,12 +289,43 @@ async fn slow_daemon_times_out() {
     assert_eq!(scan(&scanner, b"x").await, Err(ScanError::Unavailable));
     assert_eq!(start.elapsed().as_secs(), 280);
 
-    let (_dir, scanner, _daemon) = fake(|_stream| async move {
+    let (_dir, scanner, _daemon) = fake(|stream| async move {
+        // Named inside the block, so that the socket stays open.
+        let _open = stream;
         std::future::pending::<()>().await;
     });
     let start = tokio::time::Instant::now();
     assert_eq!(scanner.engine().await.err(), Some(ScanError::Unavailable));
-    assert!(start.elapsed() < Duration::from_secs(11));
+    assert_eq!(start.elapsed().as_secs(), 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_that_stops_reading_times_out() {
+    let (_dir, scanner, _daemon) = fake(|stream| async move {
+        // Named inside the block, so that the socket stays open.
+        let _open = stream;
+        std::future::pending::<()>().await;
+    });
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        scan(&scanner, &vec![0; 4 << 20]).await,
+        Err(ScanError::Unavailable)
+    );
+    assert_eq!(start.elapsed().as_secs(), 280);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trickled_reply_times_out() {
+    let (_dir, scanner, _daemon) = fake(|mut stream| async move {
+        instream(&mut stream).await;
+        for byte in b"stream: OK\0" {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            let _ = stream.write_all(&[*byte]).await;
+        }
+    });
+    let start = tokio::time::Instant::now();
+    assert_eq!(scan(&scanner, b"x").await, Err(ScanError::Unavailable));
+    assert_eq!(start.elapsed().as_secs(), 280);
 }
 
 #[tokio::test]
@@ -394,6 +451,23 @@ async fn real_clamd_finds_eicar() {
         );
     }
     assert_eq!(scan(&real(), b"hello").await, Ok(Verdict::Clean));
+}
+
+#[tokio::test]
+#[ignore = "needs clamd"]
+async fn real_clamd_accepts_a_mismatched_link() {
+    // A saved email whose link shows a bank's domain and leads elsewhere.
+    let mail = concat!(
+        "From: PayPal <service@paypal.com>\r\n",
+        "To: someone@example.org\r\n",
+        "Subject: Your account\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=us-ascii\r\n",
+        "\r\n",
+        "<html><body><a href=\"http://login.example.net/verify\">",
+        "https://www.paypal.com/signin</a></body></html>\r\n",
+    );
+    assert_eq!(scan(&real(), mail.as_bytes()).await, Ok(Verdict::Clean));
 }
 
 #[tokio::test]

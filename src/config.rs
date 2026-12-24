@@ -649,6 +649,8 @@ fn load_expired_link_days(
 }
 
 fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, ConfigError> {
+    // ClamAV silently lowers a larger MaxFileSize to this.
+    const LARGEST: u64 = 2_147_483_645;
     const GUIDANCE: &str = "scan: max_bytes must be a positive integer";
     let value = match env {
         Some(raw) => public::parse_u64(&raw, GUIDANCE)?,
@@ -656,6 +658,11 @@ fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, Co
     };
     if value == 0 {
         return Err(ConfigError(GUIDANCE));
+    }
+    if value > LARGEST {
+        return Err(ConfigError(
+            "scan: max_bytes must be at most 2147483645, the largest file ClamAV scans",
+        ));
     }
     Ok(value)
 }
@@ -1155,10 +1162,17 @@ mod tests {
         };
         let socket = ("SCAN_CLAMD_SOCKET", "/clamd.sock");
         let above = ("PUBLIC_MAX_BYTES", "536870913");
-        assert!(load_with(&[socket, above]).is_err());
+        let mismatch = "scan: public max_bytes must not exceed scan max_bytes";
+        let message = |vars: &[(&str, &str)]| load_with(vars).unwrap_err().to_string();
+        assert_eq!(message(&[socket, above]), mismatch);
         // Without a scanner, its cap limits nothing.
         assert!(load_with(&[above]).is_ok());
-        assert!(load_with(&[socket, ("SCAN_MAX_BYTES", "1")]).is_err());
+        assert_eq!(message(&[socket, ("SCAN_MAX_BYTES", "1")]), mismatch);
+        assert!(load_with(&[("SCAN_MAX_BYTES", "2147483645")]).is_ok());
+        assert_eq!(
+            message(&[("SCAN_MAX_BYTES", "2147483646")]),
+            "scan: max_bytes must be at most 2147483645, the largest file ClamAV scans"
+        );
         for bad in ["0", "", "-1", "512M"] {
             assert!(load_with(&[("SCAN_MAX_BYTES", bad)]).is_err());
         }
