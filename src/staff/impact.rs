@@ -51,17 +51,20 @@ pub enum ActionKind {
     Quarantine,
     Ban,
     SetHold,
+    /// Ends an active hold early. Admin only.
+    ReleaseHold,
     Restore,
     /// Irreversible and admin only.
     Purge,
 }
 
 impl ActionKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::RemoveLink,
         Self::Quarantine,
         Self::Ban,
         Self::SetHold,
+        Self::ReleaseHold,
         Self::Restore,
         Self::Purge,
     ];
@@ -72,6 +75,7 @@ impl ActionKind {
             Self::Quarantine => "quarantine",
             Self::Ban => "ban",
             Self::SetHold => "set_hold",
+            Self::ReleaseHold => "release_hold",
             Self::Restore => "restore",
             Self::Purge => "purge",
         }
@@ -87,13 +91,14 @@ impl ActionKind {
             Self::RemoveLink => Some("link_remove"),
             Self::Quarantine => Some("quarantine"),
             Self::Ban => Some("ban"),
-            Self::SetHold | Self::Restore | Self::Purge => None,
+            Self::SetHold | Self::ReleaseHold | Self::Restore | Self::Purge => None,
         }
     }
 
     const fn permission(self) -> Permission {
         match self {
             Self::Purge => Permission::Purge,
+            Self::ReleaseHold => Permission::ReleaseHold,
             _ => Permission::Moderate,
         }
     }
@@ -432,12 +437,18 @@ async fn lock_impact(
         .bind(&digests)
         .execute(&mut **tx)
         .await?;
-    sqlx::query(
+    // A release ends holds on replaced copies too, so it locks every copy, not only the current.
+    let releasing = request.kind == ActionKind::ReleaseHold;
+    sqlx::query(if releasing {
+        "SELECT generation FROM fhost.generations
+         WHERE digest = ANY($1) AND state <> 'absent'
+         ORDER BY digest, generation FOR UPDATE"
+    } else {
         "SELECT g.generation FROM fhost.payloads p
          JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
          WHERE p.digest = ANY($1)
-         ORDER BY p.digest FOR UPDATE OF g",
-    )
+         ORDER BY p.digest FOR UPDATE OF g"
+    })
     .bind(&digests)
     .execute(&mut **tx)
     .await?;
@@ -483,6 +494,10 @@ async fn lock_impact(
                AND (link_id = ANY($2) OR (scope = 'digest' AND digest = ANY($1)) OR digest = ANY($3))
              UNION ALL
              SELECT concat_ws('|', 'target', target) FROM unnest($5::uuid[]) AS target
+             UNION ALL
+             SELECT concat_ws('|', 'hold', generation, extract(epoch FROM hold_until))
+             FROM fhost.generations
+             WHERE $6 AND digest = ANY($1) AND state <> 'absent' AND hold_until IS NOT NULL
          ) AS impact",
     )
     .bind(&digests)
@@ -490,6 +505,7 @@ async fn lock_impact(
     .bind(&alias_digests)
     .bind(now)
     .bind(&subjects)
+    .bind(releasing)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -534,6 +550,20 @@ async fn check_preconditions(
             if purging {
                 return Err(ModerationError::PurgePending.into());
             }
+        }
+    }
+    if request.kind == ActionKind::ReleaseHold {
+        // Its own statement, so the clock it reads follows every lock wait.
+        // The same copies whose holds veto a purge.
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT digest) FROM fhost.generations
+             WHERE digest = ANY($1) AND state <> 'absent' AND hold_until > clock_timestamp()",
+        )
+        .bind(digests)
+        .fetch_one(&mut **tx)
+        .await?;
+        if held != digests.len() as i64 {
+            return Err(ModerationError::NoActiveHold.into());
         }
     }
     if request.hold.is_some() {
@@ -633,17 +663,26 @@ pub async fn preview(
     .fetch_all(&mut *tx)
     .await?;
     let alias_count = rows.first().map_or(0, |row| row.get("total"));
-    let content: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT p.subject_id, g.hold_until
+    // A release shows the latest deadline it ends, whichever copy carries it.
+    let content: Vec<(Uuid, Option<DateTime<Utc>>)> =
+        sqlx::query_as(if request.kind == ActionKind::ReleaseHold {
+            "SELECT p.subject_id, max(g.hold_until)
+         FROM fhost.payloads p
+         JOIN fhost.generations g ON g.digest = p.digest AND g.state <> 'absent'
+         WHERE p.digest = ANY($1)
+         GROUP BY p.subject_id
+         ORDER BY p.subject_id"
+        } else {
+            "SELECT p.subject_id, g.hold_until
          FROM fhost.payloads p
          LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
               AND g.state = 'present' AND g.zone = 'ordinary'
          WHERE p.digest = ANY($1)
-         ORDER BY p.subject_id",
-    )
-    .bind(&locked.digests)
-    .fetch_all(&mut *tx)
-    .await?;
+         ORDER BY p.subject_id"
+        })
+        .bind(&locked.digests)
+        .fetch_all(&mut *tx)
+        .await?;
 
     if let Selection::Network(ban_id) = request.selection {
         audit_attribution(&mut tx, principal, ban_id).await?;
@@ -701,6 +740,14 @@ pub async fn preview(
                 false,
                 false,
                 vec!["hold_cannot_be_shortened"],
+                "unchanged",
+            ),
+            ActionKind::ReleaseHold => (
+                "digest",
+                false,
+                false,
+                false,
+                vec!["bytes_lose_cleanup_and_purge_protection"],
                 "unchanged",
             ),
             ActionKind::Purge => (
@@ -796,6 +843,7 @@ pub async fn apply(
                     ModerationError::NotFound
                     | ModerationError::Conflict
                     | ModerationError::NoPresentGeneration
+                    | ModerationError::NoActiveHold
                     | ModerationError::PurgePending
                     | ModerationError::Protected,
                 ),
@@ -836,6 +884,10 @@ pub async fn apply(
                 ActionKind::SetHold => {
                     let deadline = hold.ok_or(ActionError::InvalidTarget)?;
                     moderation::set_hold_tx(&mut tx, actor, digest, subject, deadline, reason, now)
+                        .await?
+                }
+                ActionKind::ReleaseHold => {
+                    moderation::release_hold_tx(&mut tx, actor, digest, subject, reason, now)
                         .await?
                 }
                 ActionKind::Restore => {

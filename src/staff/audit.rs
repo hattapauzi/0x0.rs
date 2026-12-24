@@ -19,6 +19,7 @@ const MODERATOR_ACTIONS: &[AuditAction] = &[
     AuditAction::ContentQuarantine,
     AuditAction::ContentBan,
     AuditAction::HoldSet,
+    AuditAction::HoldRelease,
     AuditAction::RestrictionRestore,
     AuditAction::ContentPurge,
 ];
@@ -60,6 +61,7 @@ pub enum AuditAction {
     ContentQuarantine,
     ContentBan,
     HoldSet,
+    HoldRelease,
     RestrictionRestore,
     ContentPurge,
 }
@@ -80,6 +82,7 @@ impl AuditAction {
             Self::ContentQuarantine => "content_quarantine",
             Self::ContentBan => "content_ban",
             Self::HoldSet => "hold_set",
+            Self::HoldRelease => "hold_release",
             Self::RestrictionRestore => "restriction_restore",
             Self::ContentPurge => "content_purge",
         }

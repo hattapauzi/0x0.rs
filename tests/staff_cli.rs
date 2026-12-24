@@ -574,7 +574,15 @@ async fn an_unusable_issue_reply_warns_that_a_token_may_exist(pool: PgPool) {
         });
         let (listener, origin) = listener().await;
         let replica = site
-            .replica_with(&site.dir.path().join("scratch"), &origin, &[])
+            // Every command signs in again, so lift the default login budget.
+            .replica_with(
+                &site.dir.path().join("scratch"),
+                &origin,
+                &[
+                    ("ACCESS_LOGIN_ATTEMPTS", "200"),
+                    ("ACCESS_ACCOUNT_LOGIN_ATTEMPTS", "200"),
+                ],
+            )
             .await;
         relay(&tls, listener, replica.admin, gate);
         let out = cwd.path().join(format!("token{index}"));
@@ -795,6 +803,37 @@ async fn remote_without_db(pool: PgPool) {
     .unwrap();
     assert_eq!(status.code(), Some(130));
     stack.no_live_sessions().await;
+
+    // A mistyped hold is released through the same preview and confirmation.
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 hour'
+         FROM fhost.links l WHERE l.id = $1 AND l.digest = fhost.generations.digest",
+    )
+    .bind(&link.id)
+    .execute(&stack.site.pool)
+    .await
+    .unwrap();
+    let release = [
+        "action",
+        "apply",
+        "release_hold",
+        "--reason",
+        "operator_request",
+        "--subject",
+        &subject,
+    ];
+    let released = stack.cli(&release, &[PASSWORD, "apply"]).await;
+    assert!(released.status.success(), "{}", text(&released));
+    stack.no_live_sessions().await;
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM fhost.generations WHERE hold_until IS NOT NULL")
+            .await,
+        0
+    );
+    let again = stack.cli(&release, &[PASSWORD, "apply"]).await;
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again));
+    assert!(text(&again).contains("409"), "{}", text(&again));
 
     // The maintenance entry point needs the database only.
     stack.site.attribute(&link.id, 8).await;

@@ -80,6 +80,7 @@ pub enum ModerationError {
     Forbidden,
     NotFound,
     NoPresentGeneration,
+    NoActiveHold,
     PurgePending,
     /// An unresolved hold or protected operation vetoes a purge.
     Protected,
@@ -97,6 +98,7 @@ impl fmt::Display for ModerationError {
             Self::Forbidden => "moderation: forbidden",
             Self::NotFound => "moderation: target not found",
             Self::NoPresentGeneration => "moderation: no present ordinary generation for hold",
+            Self::NoActiveHold => "moderation: no active hold to release",
             Self::PurgePending => "moderation: pending purge prevents unblocking digest",
             Self::Protected => "moderation: hold or protected operation prevents purge",
             Self::Conflict => "moderation: concurrent state conflict",
@@ -671,6 +673,56 @@ pub(crate) async fn set_hold_tx(
         link_restricted: None,
         digest_blocked,
         hold_until: Some(hold_until),
+        visible_links_remaining,
+    })
+}
+
+/// Ends every active hold on the digest's stored copies, including replaced ones, and nothing
+/// else. The caller holds the digest and generation locks, has revalidated an admin and read `now` after those locks.
+pub(crate) async fn release_hold_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let released = sqlx::query(
+        "UPDATE fhost.generations SET hold_until = NULL
+         WHERE digest = $1 AND state <> 'absent' AND hold_until > $2",
+    )
+    .bind(digest.as_slice())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    if released.rows_affected() == 0 {
+        return Err(ModerationError::NoActiveHold);
+    }
+
+    let digest_blocked: bool =
+        sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE digest = $1")
+            .bind(digest.as_slice())
+            .fetch_one(&mut **tx)
+            .await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(actor_id),
+            payload_subject_id,
+            AuditAction::HoldRelease,
+            reason,
+        ),
+    )
+    .await?;
+
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: None,
+        link_restricted: None,
+        digest_blocked,
+        hold_until: None,
         visible_links_remaining,
     })
 }

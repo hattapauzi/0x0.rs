@@ -219,14 +219,22 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 
 `file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
 
-Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+
+A hold keeps stored bytes from cleanup and purge until its deadline, and `set_hold` can only extend it. To undo a mistyped one, an Admin ends it early:
+
+```bash
+0x0 staff action apply release_hold --reason operator_request --subject <uuid>
+```
+
+It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once, and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
 
 ### Roles and revocation
 
 | Role | May |
 | --- | --- |
-| Admin | Everything, including accounts, fetch tokens and purge |
-| Moderator | Find, list and inspect files, preview and apply non-purge actions (except lifting the ban on purged content), manage network bans, read audit |
+| Admin | Everything, including accounts, fetch tokens, purge and releasing holds |
+| Moderator | Find, list and inspect files, preview and apply actions other than purge and releasing holds (and not lifting the ban on purged content), manage network bans, read audit |
 
 Disabling an account, changing its role or password, or `token revoke` takes effect on every replica at once; sessions also expire after 8 hours. The last enabled administrator cannot be disabled or demoted. Fetch tokens are only for later fetch features and are never accepted as staff credentials.
 

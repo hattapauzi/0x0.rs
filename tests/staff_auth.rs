@@ -1786,6 +1786,7 @@ async fn domain_interfaces_and_auth(pool: PgPool) {
         Permission::Moderate,
         Permission::Purge,
         Permission::ReleaseMalware,
+        Permission::ReleaseHold,
     ] {
         assert_eq!(admin.require(perm), Ok(()));
     }
@@ -1825,6 +1826,7 @@ async fn domain_interfaces_and_auth(pool: PgPool) {
         Permission::ManageTokens,
         Permission::Purge,
         Permission::ReleaseMalware,
+        Permission::ReleaseHold,
     ] {
         assert_eq!(
             mod_login.principal.require(forbidden),

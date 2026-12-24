@@ -803,3 +803,271 @@ fn debug_output_redacts_links() {
         }
     }
 }
+
+async fn hold_of(pool: &PgPool, link_id: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT (extract(epoch FROM g.hold_until) * 1000000)::bigint FROM fhost.links l
+         JOIN fhost.payloads p USING (digest)
+         JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+         WHERE l.id = $1",
+    )
+    .bind(link_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Everything a release must leave alone.
+async fn untouched(pool: &PgPool, link_id: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT concat_ws('|', p.blocked, p.purge_pending, g.state, g.operation_until,
+                          l.state, l.restricted, l.expires_at,
+                          (SELECT string_agg(r::text, ';') FROM fhost.restrictions r
+                            WHERE r.digest = p.digest),
+                          (SELECT count(*) FROM fhost.purges q WHERE q.digest = p.digest))
+         FROM fhost.links l
+         JOIN fhost.payloads p USING (digest)
+         JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+         WHERE l.id = $1",
+    )
+    .bind(link_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn release_hold(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+    let (status, other) = send(
+        addr,
+        &admin,
+        "POST",
+        "/api/v1/accounts",
+        &json!({ "name": "admin2", "role": "admin", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(status, 201, "{other}");
+    let other_id = other["id"].as_str().unwrap().to_owned();
+    let other = login(addr, "admin2").await;
+
+    let held = site.publish(b"release-held", "a.txt").await;
+    let free = site.publish(b"release-free", "b.txt").await;
+    let subject = site.content_subject(&held).await;
+    let free_subject = site.content_subject(&free).await;
+    let release = json!({ "type": "release_hold", "subjects": [subject] });
+    let purge = json!({ "type": "purge", "subjects": [subject] });
+
+    // Nothing to release: refused, not reported as done.
+    let (status, body) = preview(addr, &admin, &release, "abuse").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "no active hold to release");
+
+    // A quarantine with a mistyped hold: the link is denied and purge refused.
+    let quarantine = json!({ "type": "quarantine", "subjects": [subject], "hold_seconds": 3600 });
+    let impact = previewed(addr, &moderator, &quarantine).await;
+    let (status, body) = apply(addr, &moderator, &quarantine, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+    sqlx::query(
+        "UPDATE fhost.generations SET operation_until = clock_timestamp() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(preview(addr, &admin, &purge, "abuse").await.0, 409);
+
+    // A batch is atomic: one target without a hold refuses all of it.
+    let batch = json!({ "type": "release_hold", "subjects": [subject, free_subject] });
+    let (status, body) = preview(addr, &admin, &batch, "abuse").await;
+    assert_eq!(status, 409, "{body}");
+
+    let (status, body) = preview(addr, &moderator, &release, "abuse").await;
+    assert_eq!(status, 403, "{body}");
+    let network = json!({ "type": "release_hold", "network_id": Uuid::new_v4().to_string() });
+    assert_eq!(preview(addr, &admin, &network, "abuse").await.0, 422);
+    let timed = json!({ "type": "release_hold", "subjects": [subject], "hold_seconds": 60 });
+    assert_eq!(preview(addr, &admin, &timed, "abuse").await.0, 422);
+
+    let impact = previewed(addr, &admin, &release).await;
+    assert_eq!(impact["scope"], "digest");
+    assert_eq!(impact["reversible"], false);
+    assert_eq!(
+        impact["irreversible"],
+        json!(["bytes_lose_cleanup_and_purge_protection"])
+    );
+    assert_eq!(impact["deadlines"]["hold_until"], serde_json::Value::Null);
+    let shown = impact["deadlines"]["content"][0]["hold_until"]
+        .as_str()
+        .expect("current deadline shown");
+    let shown = sqlx::types::chrono::DateTime::parse_from_rfc3339(shown).unwrap();
+    assert_eq!(
+        Some(shown.timestamp_micros()),
+        hold_of(&pool, &held.id).await
+    );
+    let (status, body) = apply(addr, &moderator, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 403, "{body}");
+
+    // A hold changed after the preview makes the confirmation stale.
+    let longer = json!({ "type": "set_hold", "subjects": [subject], "hold_seconds": 7200 });
+    let extend = previewed(addr, &moderator, &longer).await;
+    let (status, body) = apply(addr, &moderator, &longer, "abuse", &extend, false).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = apply(addr, &admin, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(hold_of(&pool, &held.id).await.is_some());
+
+    // So does one that lapsed by itself.
+    let impact = previewed(addr, &admin, &release).await;
+    let deadline = hold_of(&pool, &held.id).await.unwrap();
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() WHERE hold_until IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = apply(addr, &admin, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 409, "{body}");
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = to_timestamp($1::bigint / 1000000.0)
+         WHERE hold_until IS NOT NULL",
+    )
+    .bind(deadline)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // An Admin demoted between preview and apply is refused.
+    let pending = previewed(addr, &other, &release).await;
+    sqlx::query("UPDATE fhost.staff_accounts SET role = 'moderator' WHERE id = $1::uuid")
+        .bind(&other_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = apply(addr, &other, &release, "abuse", &pending, false).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(hold_of(&pool, &held.id).await.is_some());
+
+    let before = untouched(&pool, &held.id).await;
+    let impact = previewed(addr, &admin, &release).await;
+    let (status, body) = apply(addr, &admin, &release, "operator_request", &impact, false).await;
+    assert_eq!(status, 409, "changed reason: {body}");
+    let (status, body) = apply(addr, &admin, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["hold_until"], serde_json::Value::Null);
+    assert_eq!(hold_of(&pool, &held.id).await, None);
+    assert_eq!(untouched(&pool, &held.id).await, before);
+    let path = format!("/{}{}", held.id, held.extension);
+    let (status, _) = raw(replica.public, "GET", &path, &[("Host", HOST)], "").await;
+    assert_eq!(status, 451);
+
+    // Audited as its own action, visible to moderators.
+    let (status, audit) = get(addr, &moderator, "/api/v1/audit").await;
+    assert_eq!(status, 200, "{audit}");
+    let released: Vec<_> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["action"] == "hold_release")
+        .collect();
+    assert_eq!(released.len(), 1, "{audit}");
+    assert_eq!(released[0]["subject_id"], subject.as_str());
+    assert_eq!(released[0]["reason"], "abuse");
+
+    // The purge the hold refused now goes through.
+    let impact = previewed(addr, &admin, &purge).await;
+    let (status, body) = apply(addr, &admin, &purge, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+fn remove_files(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_files(&path);
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// A hold stays on a copy that a re-upload replaced, and still vetoes purge there.
+#[sqlx::test]
+async fn release_hold_covers_replaced_copies(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+
+    let link = site.publish(b"release-replaced", "a.txt").await;
+    let subject = site.content_subject(&link).await;
+    let hold = json!({ "type": "set_hold", "subjects": [subject], "hold_seconds": 3600 });
+    let impact = previewed(addr, &admin, &hold).await;
+    let (status, body) = apply(addr, &admin, &hold, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+    remove_files(&site.dir.path().join("data"));
+    site.publish(b"release-replaced", "a.txt").await;
+    let copies: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT state, hold_until IS NOT NULL FROM fhost.generations ORDER BY hold_until",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        copies,
+        [("deleting".into(), true), ("present".into(), false)]
+    );
+
+    let purge = json!({ "type": "purge", "subjects": [subject] });
+    assert_eq!(preview(addr, &admin, &purge, "abuse").await.0, 409);
+    let release = json!({ "type": "release_hold", "subjects": [subject] });
+    let impact = previewed(addr, &admin, &release).await;
+    assert!(impact["deadlines"]["content"][0]["hold_until"].is_string());
+
+    // A change to the replaced copy's hold makes the confirmation stale too.
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = hold_until + interval '1 hour'
+         WHERE state = 'deleting'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = apply(addr, &admin, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 409, "{body}");
+
+    // With holds on both copies the preview shows the latest deadline, and both end.
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 minute'
+         WHERE state = 'present'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let latest: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM max(hold_until)) * 1000000)::bigint FROM fhost.generations",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let impact = previewed(addr, &admin, &release).await;
+    let shown = impact["deadlines"]["content"][0]["hold_until"]
+        .as_str()
+        .unwrap();
+    let shown = sqlx::types::chrono::DateTime::parse_from_rfc3339(shown).unwrap();
+    assert_eq!(shown.timestamp_micros(), latest);
+    let (status, body) = apply(addr, &admin, &release, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fhost.generations WHERE hold_until IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(held, 0);
+    let impact = previewed(addr, &admin, &purge).await;
+    let (status, body) = apply(addr, &admin, &purge, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+}

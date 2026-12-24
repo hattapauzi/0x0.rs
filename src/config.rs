@@ -284,6 +284,8 @@ pub enum ActionType {
     Quarantine,
     Ban,
     SetHold,
+    /// Admin only.
+    ReleaseHold,
     Restore,
     Purge,
 }
@@ -295,6 +297,7 @@ impl ActionType {
             Self::Quarantine => "quarantine",
             Self::Ban => "ban",
             Self::SetHold => "set_hold",
+            Self::ReleaseHold => "release_hold",
             Self::Restore => "restore",
             Self::Purge => "purge",
         }

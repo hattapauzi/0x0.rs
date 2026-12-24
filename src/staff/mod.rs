@@ -34,6 +34,7 @@ pub enum Permission {
     Moderate,
     Purge,
     ReleaseMalware,
+    ReleaseHold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

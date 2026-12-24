@@ -111,6 +111,7 @@ impl From<ActionError> for StaffHttpError {
                 ModerationError::Forbidden => Self::Forbidden,
                 ModerationError::NotFound => Self::NotFound,
                 ModerationError::NoPresentGeneration => Self::Conflict("no stored object to hold"),
+                ModerationError::NoActiveHold => Self::Conflict("no active hold to release"),
                 ModerationError::PurgePending => Self::Conflict("purge pending"),
                 ModerationError::Protected => {
                     Self::Conflict("hold or protected operation prevents purge")
