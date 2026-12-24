@@ -723,7 +723,7 @@ pub async fn preview(
             ActionKind::Quarantine | ActionKind::Ban => {
                 let mut irreversible = vec!["link_expiry_continues"];
                 if held {
-                    irreversible.push("hold_cannot_be_shortened");
+                    irreversible.push("only_an_admin_can_end_the_hold_early");
                 }
                 (
                     "digest",
@@ -739,7 +739,7 @@ pub async fn preview(
                 false,
                 false,
                 false,
-                vec!["hold_cannot_be_shortened"],
+                vec!["only_an_admin_can_end_the_hold_early"],
                 "unchanged",
             ),
             ActionKind::ReleaseHold => (

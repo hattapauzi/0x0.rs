@@ -158,6 +158,7 @@ Named staff inspect and restrict uploads through a private API on the internal l
 - Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API rejects any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
 - Never route the public hostname to the admin port.
 - Keep the proxy's access log: the app does not record failed sign-ins, so this is where password guessing shows (`POST /api/v1/sessions` answered `401` or `429`).
+- The `log_format` below covers only the access log: nginx's error log still records full request lines, link IDs included.
 
 ```nginx
 # Goes in the http context, outside server {}. $uri has no query string, so no link IDs.
@@ -231,7 +232,7 @@ A hold keeps stored bytes from cleanup and purge until its deadline, and `set_ho
 0x0 staff action apply release_hold --reason operator_request --subject <uuid>
 ```
 
-It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once, and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
+It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once (a purge is still refused while an operation on the bytes is in progress), and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
 
 ### Roles and revocation
 

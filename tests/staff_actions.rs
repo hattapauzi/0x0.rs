@@ -487,7 +487,7 @@ async fn replicas_and_atomic_batches(pool: PgPool) {
     assert!(
         impact["irreversible"]
             .to_string()
-            .contains("hold_cannot_be_shortened")
+            .contains("only_an_admin_can_end_the_hold_early")
     );
 
     // Fail the audit insert of whichever target the batch processes second.
