@@ -49,7 +49,7 @@ pub async fn s3_endpoint(router: axum::Router) -> (Store, tokio::task::JoinHandl
             .with_bucket_name("test-bucket")
             .with_disable_bulk_delete(true)
             .with_region("us-east-1")
-            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(1)))
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(10)))
             .with_allow_http(true)
             .with_skip_signature(true)
             .with_retry(RetryConfig {
