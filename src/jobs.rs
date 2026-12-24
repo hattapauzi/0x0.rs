@@ -418,8 +418,7 @@ impl Lease {
         .await
     }
 
-    /// Schedules a retry, or ends the job as `failed` on its last attempt. A scanner
-    /// failure has no retry: the next interval's job asks again.
+    /// Schedules a retry, or ends the job as `failed` on its last attempt.
     pub async fn fail(self, failure: Failure) -> Result<(), JobError> {
         let sql = fenced(
             "state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
@@ -427,15 +426,10 @@ impl Lease {
              run_after = clock_timestamp() + make_interval(secs => $4 * power(2, attempts - 1)),
              failure = $5, lease_token = NULL, lease_until = NULL",
         );
-        let attempts = if failure == Failure::Scanner {
-            1
-        } else {
-            MAX_ATTEMPTS
-        };
         let changed = sqlx::query(&sql)
             .bind(self.id)
             .bind(self.token)
-            .bind(attempts)
+            .bind(MAX_ATTEMPTS)
             .bind(f64::from(FIRST_RETRY_SECONDS))
             .bind(failure.as_str())
             .execute(&self.pool)

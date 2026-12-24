@@ -3188,7 +3188,7 @@ async fn library(
 
 /// Queues the scans job, if nothing has yet, and runs it.
 async fn pass(pool: &PgPool, catalog: &Catalog) -> Ran {
-    enqueue(pool, JobKind::Scans).await.unwrap();
+    due_scans_job(pool).await;
     let ran = timeout(SLOW, maintenance(pool, catalog).run_one()).await;
     ran.unwrap().unwrap()
 }
@@ -3197,9 +3197,20 @@ async fn pass(pool: &PgPool, catalog: &Catalog) -> Ran {
 fn passing(pool: &PgPool, maintenance: Maintenance) -> JoinHandle<Result<Ran, JobError>> {
     let pool = pool.clone();
     tokio::spawn(async move {
-        enqueue(&pool, JobKind::Scans).await.unwrap();
+        due_scans_job(&pool).await;
         maintenance.run_one().await
     })
+}
+
+/// A scans job that is due now: a new one, or the one that waits to be tried again.
+async fn due_scans_job(pool: &PgPool) {
+    enqueue(pool, JobKind::Scans).await.unwrap();
+    sql(
+        pool,
+        "UPDATE fhost.jobs SET run_after = clock_timestamp()
+         WHERE kind = 'scans' AND state = 'pending'",
+    )
+    .await;
 }
 
 const DONE: Ran = Ran::Done(JobKind::Scans);
@@ -3326,10 +3337,16 @@ async fn outage_keeps_links_and_fails_visibly(pool: PgPool) {
     // Asked afresh, as the answer about the engine stands for a few seconds.
     let catalog = catalog.with_scanner(scanner(&daemon));
     assert_eq!(pass(&pool, &catalog).await, FAILED);
-    // One try: the next one is the next hour's.
     assert_eq!(
         scans_job(&pool).await,
-        ("failed".into(), 1, Some("scanner".into()))
+        ("pending".into(), 2, Some("scanner".into()))
+    );
+    for _ in 2..5 {
+        assert_eq!(pass(&pool, &catalog).await, FAILED);
+    }
+    assert_eq!(
+        scans_job(&pool).await,
+        ("failed".into(), 5, Some("scanner".into()))
     );
     assert!(truth(&pool, untouched).await);
     assert_eq!(resolved(&catalog, &links[0]).await, Ok(()));
@@ -3337,7 +3354,7 @@ async fn outage_keeps_links_and_fails_visibly(pool: PgPool) {
     assert_eq!(code, Some(1));
     assert!(
         stdout.contains(
-            "scans state=failed last_success=never attempts=1 failure=scanner health=failed\n"
+            "scans state=failed last_success=never attempts=5 failure=scanner health=failed\n"
         ),
         "{stdout}"
     );

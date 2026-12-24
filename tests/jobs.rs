@@ -126,16 +126,33 @@ async fn a_v05_worker_does_not_claim_the_scans_job(pool: PgPool) {
     assert_eq!(v05().await.as_deref(), Some("bans"));
 }
 
-/// The pass asked the scanner once already; the next hour asks again.
+/// A scanner that is still starting is asked again soon, not only at the next interval.
 #[sqlx::test]
-async fn a_scanner_failure_ends_the_job_at_once(pool: PgPool) {
+async fn a_scanner_failure_is_retried_like_any_other(pool: PgPool) {
     enqueue(&pool, JobKind::Scans).await.unwrap();
+    for (attempt, delay) in [30.0, 60.0, 120.0, 240.0].into_iter().enumerate() {
+        claimed(&pool).await.fail(Failure::Scanner).await.unwrap();
+        let (state, attempts, failure, _) = job(&pool).await;
+        assert_eq!(
+            (state.as_str(), attempts, failure.as_deref()),
+            ("pending", attempt as i32 + 1, Some("scanner"))
+        );
+        // The scans job keeps its time in `due_after`.
+        let due: f64 = sqlx::query_scalar(
+            "SELECT EXTRACT(EPOCH FROM due_after - clock_timestamp())::float8 FROM fhost.jobs",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(due > delay - 10.0 && due <= delay, "{due}");
+        sqlx::query("UPDATE fhost.jobs SET run_after = clock_timestamp()")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     claimed(&pool).await.fail(Failure::Scanner).await.unwrap();
-    let (state, attempts, failure, _) = job(&pool).await;
-    assert_eq!(
-        (state.as_str(), attempts, failure.as_deref()),
-        ("failed", 1, Some("scanner"))
-    );
+    let (state, attempts, ..) = job(&pool).await;
+    assert_eq!((state.as_str(), attempts), ("failed", 5));
 }
 
 #[sqlx::test]

@@ -1994,8 +1994,15 @@ async fn a_scans_job_nobody_takes_is_not(pool: PgPool) {
     // Failed, and the next one not yet claimed.
     exec(&pool, "DELETE FROM fhost.jobs WHERE kind = 'scans'").await;
     enqueue(&pool, JobKind::Scans).await.unwrap();
-    let lease = claim(&pool).await.unwrap().unwrap();
-    lease.fail(Failure::Scanner).await.unwrap();
+    for _ in 0..5 {
+        exec(
+            &pool,
+            "UPDATE fhost.jobs SET run_after = clock_timestamp() WHERE state = 'pending'",
+        )
+        .await;
+        let lease = claim(&pool).await.unwrap().unwrap();
+        lease.fail(Failure::Scanner).await.unwrap();
+    }
     enqueue(&pool, JobKind::Scans).await.unwrap();
     alarms("failed").await;
 }
