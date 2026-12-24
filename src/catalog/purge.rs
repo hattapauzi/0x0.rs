@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Catalog, Error, ModerationError, Outcome,
-    cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
+    cleanup::{DELETE_LEASE_SECONDS, DeleteClaim, Deletion},
     moderation::{
         has_pending_purge_tx, insert_digest_restriction_tx, lock_digest_mod,
         recompute_payload_blocked_tx, resolve_digest_subject_unlocked,
@@ -400,12 +400,12 @@ impl Catalog {
     /// Takes over the delete token of each remaining generation of a purged digest, then
     /// deletes outside SQL locks. A pending purge takes them all. A completed one takes
     /// only unattached copies, and unfinished uploads only while the digest is blocked.
-    /// `false` if storage refused any of them.
+    /// Returns the worst outcome among them.
     pub(crate) async fn destroy(
         &self,
         digest: [u8; 32],
         pace: Option<(Pace<'_>, &mut bool)>,
-    ) -> Result<bool, Stop> {
+    ) -> Result<Deletion, Stop> {
         let mut tx = self.pool.begin().await?;
         lock_digest_mod(&mut tx, digest).await?;
         let pending = has_pending_purge_tx(&mut tx, digest).await?;
@@ -429,7 +429,7 @@ impl Catalog {
         tx.commit().await?;
 
         let mut pace = pace;
-        let mut deleted = true;
+        let mut worst = Deletion::Done;
         for (generation, key, token) in claims {
             // Claims left behind by stopping lapse and are taken again.
             if let Some((pace, attempted)) = &mut pace {
@@ -439,15 +439,14 @@ impl Catalog {
                 pace.lease.renew().await.map_err(Stop::Lease)?;
                 **attempted = true;
             }
-            deleted &= self
-                .delete_claimed(DeleteClaim {
-                    generation,
-                    key,
-                    token,
-                })
-                .await?;
+            let claim = DeleteClaim {
+                generation,
+                key,
+                token,
+            };
+            worst = worst.max(self.delete_claimed(claim).await?);
         }
-        Ok(deleted)
+        Ok(worst)
     }
 
     /// Drops this process's expired derivatives and those of detached generations. The

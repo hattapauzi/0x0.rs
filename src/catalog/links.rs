@@ -56,7 +56,8 @@ impl Catalog {
     }
 
     /// Deletes up to `batch` links that expired more than `days` ago, with their
-    /// attribution. Purged links, and links any restriction ever named, are kept.
+    /// attribution. Purged links are kept, as is every link of content that was ever
+    /// restricted or is under a hold.
     pub async fn forget_links(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -69,7 +70,9 @@ impl Catalog {
             "SELECT id, digest FROM fhost.links l
              WHERE state = 'expired' AND NOT purged AND NOT restricted
                AND expires_at < statement_timestamp() - make_interval(days => $1)
-               AND NOT EXISTS (SELECT 1 FROM fhost.restrictions r WHERE r.link_id = l.id)
+               AND NOT EXISTS (SELECT 1 FROM fhost.restrictions r WHERE r.digest = l.digest)
+               AND NOT EXISTS (SELECT 1 FROM fhost.generations g
+                               WHERE g.digest = l.digest AND g.hold_until > statement_timestamp())
              ORDER BY expires_at LIMIT $2",
         )
         .bind(days)
@@ -85,7 +88,9 @@ impl Catalog {
             "DELETE FROM fhost.links l
              WHERE id = ANY($1) AND state = 'expired' AND NOT purged AND NOT restricted
                AND expires_at < $2 - make_interval(days => $3)
-               AND NOT EXISTS (SELECT 1 FROM fhost.restrictions r WHERE r.link_id = l.id)",
+               AND NOT EXISTS (SELECT 1 FROM fhost.restrictions r WHERE r.digest = l.digest)
+               AND NOT EXISTS (SELECT 1 FROM fhost.generations g
+                               WHERE g.digest = l.digest AND g.hold_until > $2)",
         )
         .bind(&ids)
         .bind(now)

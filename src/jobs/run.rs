@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{Failure, JobError, JobKind, Lease, claim};
 use crate::{
-    catalog::{Catalog, Error, Pace, Reclaimed, Stop, attribution},
+    catalog::{Catalog, Deletion, Error, Pace, Reclaimed, Stop, attribution},
     staff::sessions,
 };
 
@@ -23,6 +23,8 @@ const RUN_BUDGET: Duration = Duration::from_secs(60);
 const PAGE: u32 = 1000;
 /// This many storage refusals in a row end a run: the backend is likely down.
 const REFUSALS: u32 = 20;
+/// The range of `expired_link_days`.
+const LINK_DAYS: std::ops::RangeInclusive<u32> = 1..=3650;
 
 /// How a run that kept its lease ended.
 enum End {
@@ -70,6 +72,9 @@ impl Maintenance {
             }
             JobKind::Attribution | JobKind::Bans | JobKind::Housekeeping => {
                 self.batches(&lease, started).await
+            }
+            JobKind::Reclaim if !LINK_DAYS.contains(&self.expired_link_days) => {
+                Ok(End::Failed(Failure::Internal))
             }
             JobKind::Reclaim => self.reclaim(&lease, started).await,
             JobKind::Purges => self.purges(&lease, started + RUN_BUDGET).await,
@@ -141,10 +146,10 @@ impl Maintenance {
             loop {
                 let (found, next) = self
                     .catalog
-                    .reclaimable(after, PAGE)
+                    .reclaimable_to(after, last, PAGE)
                     .await
                     .map_err(unavailable)?;
-                for generation in found.into_iter().take_while(|id| *id <= last) {
+                for generation in found {
                     if attempted && started.elapsed() >= RUN_BUDGET {
                         return Ok(end(refused, End::Again));
                     }
@@ -164,12 +169,14 @@ impl Maintenance {
                         Err(_) => return Err(JobError::Unavailable),
                     }
                 }
-                match next.filter(|next| *next < last) {
+                match next {
                     Some(next) => after = Some(next),
                     None => break,
                 }
             }
         }
+        // Earlier refusals still in backoff were not found, and still count.
+        refused = refused || self.catalog.deletion_refused().await.map_err(unavailable)?;
         Ok(end(refused, End::Done))
     }
 
@@ -177,43 +184,53 @@ impl Maintenance {
     async fn purges(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
         let pace = Pace { lease, until };
         let mut attempted = false;
-        let mut refused = false;
-        let mut after = None;
-        let end = |refused, otherwise| {
-            if refused {
-                End::Failed(Failure::Storage)
-            } else {
-                otherwise
-            }
+        let mut processed = false;
+        let mut worst = Deletion::Done;
+        let end = |worst, otherwise| match worst {
+            Deletion::Refused => End::Failed(Failure::Storage),
+            // A copy another worker holds is work left.
+            Deletion::TakenOver => End::Again,
+            Deletion::Done => otherwise,
         };
-        loop {
-            let digests = self
-                .catalog
-                .pending_purges(after, PAGE)
-                .await
-                .map_err(|_| JobError::Unavailable)?;
-            let Some(last) = digests.last().copied() else {
-                return Ok(end(refused, End::Done));
-            };
-            after = Some(last);
-            for digest in digests {
-                lease.renew().await?;
-                match self
+        // Random start and around, as in `reclaim`: hanging objects cannot always be first.
+        let mut start = [0; 32];
+        getrandom::fill(&mut start).map_err(|_| JobError::Unavailable)?;
+        for (mut after, last) in [(Some(start), [0xff; 32]), (None, start)] {
+            loop {
+                let digests = self
                     .catalog
-                    .destroy(digest, Some((pace, &mut attempted)))
-                    .await
-                {
-                    Ok(deleted) => refused |= !deleted,
-                    Err(Stop::Budget) => return Ok(end(refused, End::Again)),
-                    Err(Stop::Lease(error)) => return Err(error),
-                    Err(Stop::Catalog(_)) => return Err(JobError::Unavailable),
-                }
-                self.catalog
-                    .refresh(digest)
+                    .pending_purges(after, PAGE)
                     .await
                     .map_err(|_| JobError::Unavailable)?;
+                after = digests.last().copied();
+                let more = after.is_some_and(|after| after < last);
+                for digest in digests.into_iter().take_while(|digest| *digest <= last) {
+                    if processed && Instant::now() >= until {
+                        return Ok(end(worst, End::Again));
+                    }
+                    processed = true;
+                    lease.renew().await?;
+                    match self
+                        .catalog
+                        .destroy(digest, Some((pace, &mut attempted)))
+                        .await
+                    {
+                        Ok(outcome) => worst = worst.max(outcome),
+                        Err(Stop::Budget) => return Ok(end(worst, End::Again)),
+                        Err(Stop::Lease(error)) => return Err(error),
+                        Err(Stop::Catalog(_)) => return Err(JobError::Unavailable),
+                    }
+                    self.catalog
+                        .refresh(digest)
+                        .await
+                        .map_err(|_| JobError::Unavailable)?;
+                }
+                if !more {
+                    break;
+                }
             }
         }
+        Ok(end(worst, End::Done))
     }
 
     /// Deletes up to `BATCH` rows in one transaction and reports whether more may remain.

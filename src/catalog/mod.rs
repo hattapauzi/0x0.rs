@@ -13,7 +13,7 @@ pub use attribution::{
     Attribution, MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink,
     NetworkBan, NetworkBanPage, NetworkError, NetworkExpiry, UploadContext,
 };
-pub(crate) use cleanup::Reclaimed;
+pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};

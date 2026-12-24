@@ -949,8 +949,15 @@ async fn old_expired_links_are_forgotten(pool: PgPool) {
     let (_root, mut m) = maintenance(&pool, 7);
     let admin = admin(&pool).await;
     let mut links = Vec::new();
-    for name in ["old", "young", "purged", "restored", "removed"] {
-        links.push(upload(&m.catalog, b"aged", name).await);
+    let files: [(&[u8], &str); 5] = [
+        (b"old", "old"),
+        (b"young", "young"),
+        (b"purged", "purged"),
+        (b"restored", "restored"),
+        (b"removed", "removed"),
+    ];
+    for (bytes, name) in files {
+        links.push(upload(&m.catalog, bytes, name).await);
     }
     // One lifted restriction, one active.
     for (link, lift) in [(&links[3], true), (&links[4], false)] {
@@ -1134,7 +1141,12 @@ async fn discovery_is_one_pass(pool: PgPool) {
     assert_eq!((pages, all.len()), (3, 10));
     assert!(all.is_sorted());
 
+    record_statements();
+    SENT.take();
     assert_eq!(run(&m, JobKind::Reclaim).await, Ran::Done(JobKind::Reclaim));
+    // One pass, split where the sweep starts: a page on each side of it.
+    let sent = String::from_utf8(SENT.take()).unwrap();
+    assert_eq!(sent.matches("OFFSET GREATEST").count(), 2);
     assert_eq!(generations(&pool, "absent").await, all);
     assert_eq!(generations(&pool, "present").await.len(), 5000);
 }
@@ -1179,5 +1191,337 @@ async fn a_long_run_stops_between_objects(pool: PgPool) {
         assert_eq!(job(&pool).await, ("pending".into(), None));
         assert_eq!(m.run_one().await, Ok(Ran::Done(kind)));
         assert_eq!(objects(&root), 0, "{kind:?}");
+    }
+}
+
+thread_local! {
+    /// What this test's thread logged; `sqlx::test` runs each test on its own.
+    static SENT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Sent;
+
+impl std::io::Write for Sent {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        SENT.with_borrow_mut(|sent| sent.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// SQLx logs each statement it sends. Global, because a scoped subscriber races the
+/// callsite cache that tests on other threads fill.
+fn record_statements() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(|| Sent)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+}
+
+async fn due(pool: &PgPool) {
+    exec(pool, "UPDATE fhost.jobs SET run_after = clock_timestamp()").await;
+}
+
+#[sqlx::test]
+async fn a_refusal_in_backoff_is_not_success(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    let link = upload(&m.catalog, b"stuck", "a").await;
+    expire(&pool, &link, "1 second").await;
+    let generation = found(&m.catalog).await[0];
+    jam(&root, generation);
+    // The longest backoff: the job's retry finds nothing to try.
+    exec(&pool, "UPDATE fhost.generations SET delete_failures = 7").await;
+    let failed = ("pending".into(), Some("storage".into()));
+    assert_eq!(
+        run(&m, JobKind::Reclaim).await,
+        Ran::Failed(JobKind::Reclaim)
+    );
+    due(&pool).await;
+    assert_eq!(m.run_one().await, Ok(Ran::Failed(JobKind::Reclaim)));
+    assert_eq!(job(&pool).await, failed);
+
+    // A held one is kept on purpose.
+    exec(
+        &pool,
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 hour'",
+    )
+    .await;
+    due(&pool).await;
+    assert_eq!(m.run_one().await, Ok(Ran::Done(JobKind::Reclaim)));
+
+    std::fs::remove_dir_all(root.path().join(format!("private/{generation}"))).unwrap();
+    exec(
+        &pool,
+        "UPDATE fhost.generations SET hold_until = NULL, lease_until = clock_timestamp()",
+    )
+    .await;
+    assert_eq!(run(&m, JobKind::Reclaim).await, Ran::Done(JobKind::Reclaim));
+    assert_eq!(generations(&pool, "absent").await, [generation]);
+}
+
+/// A confirmed purge of a made-up digest, old enough to complete, with one copy to delete.
+async fn seeded_purge(pool: &PgPool, byte: u8, copy: Option<Uuid>) {
+    let digest = [byte; 32];
+    sqlx::query(
+        "INSERT INTO fhost.payloads (digest, size, kind, purge_pending)
+         VALUES ($1, 1, 'text', true)",
+    )
+    .bind(digest)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.purges (id, digest, initiated_at)
+         VALUES (gen_random_uuid(), $1, clock_timestamp() - interval '1 hour')",
+    )
+    .bind(digest)
+    .execute(pool)
+    .await
+    .unwrap();
+    if let Some(generation) = copy {
+        sqlx::query(
+            "INSERT INTO fhost.generations
+                 (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+             VALUES ($1, 'private/' || $1::text, 'ordinary', 'deleting', $1,
+                     clock_timestamp(), $2, 1)",
+        )
+        .bind(generation)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn completed_purges(pool: &PgPool) -> Vec<String> {
+    strings(
+        pool,
+        "SELECT encode(substr(digest, 1, 1), 'hex') FROM fhost.purges
+         WHERE completed_at IS NOT NULL ORDER BY 1",
+    )
+    .await
+}
+
+/// An S3 endpoint whose deletes run `on_delete` with the generation and then answer.
+async fn delete_store<F, A>(pool: &PgPool, on_delete: F) -> (Catalog, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Uuid) -> A + Clone + Send + Sync + 'static,
+    A: Future<Output = axum::http::StatusCode> + Send + 'static,
+{
+    use axum::{Router, extract::Path, http::StatusCode, routing::delete};
+    let router = Router::new().route(
+        "/test-bucket/private/{id}",
+        delete(move |Path(id): Path<String>| on_delete(Uuid::parse_str(&id).unwrap())).head(
+            || async {
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-length", "1"),
+                        ("etag", "\"fixture\""),
+                        ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+                    ],
+                )
+            },
+        ),
+    );
+    let (store, server) = support::s3_endpoint(router).await;
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    (catalog, server)
+}
+
+/// Each hanging delete costs 31 s of a 60 s budget, on a paused clock.
+#[sqlx::test]
+async fn hanging_purges_do_not_block_later_ones(pool: PgPool) {
+    use axum::http::StatusCode;
+    let (_root, mut m) = maintenance(&pool, 7);
+    let hanging = [Uuid::new_v4(), Uuid::new_v4()];
+    // The sweep starts at a random digest: all but certainly between the second and third.
+    seeded_purge(&pool, 0x00, Some(hanging[0])).await;
+    seeded_purge(&pool, 0x01, Some(hanging[1])).await;
+    seeded_purge(&pool, 0xff, Some(Uuid::new_v4())).await;
+    let (catalog, server) = delete_store(&pool, move |id| async move {
+        if !hanging.contains(&id) {
+            return StatusCode::NO_CONTENT;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+    .await;
+    m.catalog = catalog;
+    for _ in 0..3 {
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+        enqueue(&pool, JobKind::Purges).await.unwrap();
+        // No timeout of its own: the advanced clock would fire it.
+        m.run_one().await.unwrap();
+    }
+    assert_eq!(completed_purges(&pool).await, ["ff"]);
+    server.abort();
+}
+
+#[sqlx::test]
+async fn a_taken_over_copy_is_not_reported_as_gone(pool: PgPool) {
+    use axum::http::StatusCode;
+    let (_root, mut m) = maintenance(&pool, 7);
+    let copy = Uuid::new_v4();
+    seeded_purge(&pool, 0x10, Some(copy)).await;
+    let taken = Arc::new(AtomicUsize::new(0));
+    let (catalog, server) = delete_store(&pool, {
+        let pool = pool.clone();
+        move |_| {
+            let (pool, first) = (pool.clone(), taken.fetch_add(1, Ordering::Relaxed) == 0);
+            async move {
+                if first {
+                    exec(
+                        &pool,
+                        "UPDATE fhost.generations SET delete_token = gen_random_uuid()",
+                    )
+                    .await;
+                }
+                StatusCode::NO_CONTENT
+            }
+        }
+    })
+    .await;
+    m.catalog = catalog;
+    assert_eq!(run(&m, JobKind::Purges).await, Ran::Again(JobKind::Purges));
+    assert_eq!(generations(&pool, "deleting").await, [copy]);
+    assert_eq!(m.run_one().await, Ok(Ran::Done(JobKind::Purges)));
+    assert_eq!(completed_purges(&pool).await, ["10"]);
+    server.abort();
+}
+
+/// The budget also ends a run between purges that have nothing left to delete.
+#[sqlx::test]
+async fn a_long_run_stops_between_purges(pool: PgPool) {
+    let (_root, m) = maintenance(&pool, 7);
+    seeded_purge(&pool, 0x20, None).await;
+    seeded_purge(&pool, 0x30, None).await;
+    let mut blocker = session(&pool).await;
+    let holder = pid(&mut blocker).await;
+    let mut lock = blocker.begin().await.unwrap();
+    sqlx::query("SELECT digest FROM fhost.payloads FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    enqueue(&pool, JobKind::Purges).await.unwrap();
+    let release = async {
+        wait_for_blocker(&pool, holder).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        lock.rollback().await.unwrap();
+    };
+    let (ran, ()) = tokio::join!(m.run_one(), release);
+    assert_eq!(ran, Ok(Ran::Again(JobKind::Purges)));
+    assert_eq!(completed_purges(&pool).await.len(), 1);
+    assert_eq!(m.run_one().await, Ok(Ran::Done(JobKind::Purges)));
+    assert_eq!(completed_purges(&pool).await.len(), 2);
+}
+
+#[sqlx::test]
+async fn restricted_and_held_content_keeps_its_links(pool: PgPool) {
+    let (_root, m) = maintenance(&pool, 7);
+    let admin = admin(&pool).await;
+    let files: [(&[u8], &str); 4] = [
+        (b"banned", "banned"),
+        (b"lifted", "lifted"),
+        (b"held", "held"),
+        (b"plain", "plain"),
+    ];
+    for (bytes, name) in files {
+        let link = upload(&m.catalog, bytes, name).await;
+        if name == "banned" || name == "lifted" {
+            let action = Action::Ban {
+                subject_id: subject(&pool, &link).await,
+                reason: AuditReason::Abuse,
+            };
+            let outcome = m.catalog.apply_action(&admin, action).await.unwrap();
+            if name == "lifted" {
+                let action = Action::Restore {
+                    restriction_id: outcome.restriction_id.unwrap(),
+                    reason: AuditReason::FalsePositive,
+                };
+                m.catalog.apply_action(&admin, action).await.unwrap();
+            }
+        }
+        expire(&pool, &link, "31 days").await;
+    }
+    exec(&pool, "UPDATE fhost.links SET state = 'expired'").await;
+    exec(
+        &pool,
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 hour'
+         WHERE digest = sha256('held')",
+    )
+    .await;
+    assert_eq!(forget(&m, 30).await, 1);
+    assert_eq!(names(&pool).await, ["banned", "held", "lifted"]);
+    exec(
+        &pool,
+        "UPDATE fhost.generations SET hold_until = clock_timestamp()
+         WHERE digest = sha256('held')",
+    )
+    .await;
+    assert_eq!(forget(&m, 30).await, 1);
+    assert_eq!(names(&pool).await, ["banned", "lifted"]);
+}
+
+/// A hold or a content restriction that lands while forgetting waits for the digest wins.
+#[sqlx::test]
+async fn forgetting_judges_content_again_after_the_digest_lock(pool: PgPool) {
+    let (_root, m) = maintenance(&pool, 7);
+    let link = upload(&m.catalog, b"raced", "a").await;
+    expire(&pool, &link, "31 days").await;
+    exec(&pool, "UPDATE fhost.links SET state = 'expired'").await;
+    let mut other = session(&pool).await;
+    let holder = pid(&mut other).await;
+    for protect in [
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 hour'",
+        "INSERT INTO fhost.restrictions (id, scope, kind, digest, reason, created_by_kind)
+         SELECT gen_random_uuid(), 'digest', 'ban', digest, 'abuse', 'system'
+         FROM fhost.payloads",
+    ] {
+        exec(&pool, "UPDATE fhost.generations SET hold_until = NULL").await;
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("SELECT digest FROM fhost.payloads FOR UPDATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let change = async {
+            wait_for_blocker(&pool, holder).await;
+            sqlx::query(protect).execute(&mut *lock).await.unwrap();
+            lock.commit().await.unwrap();
+        };
+        let (forgotten, ()) = timeout(WAIT, async { tokio::join!(forget(&m, 30), change) })
+            .await
+            .unwrap();
+        assert_eq!(forgotten, 0, "{protect}");
+    }
+}
+
+#[sqlx::test]
+async fn invalid_link_days_are_an_internal_failure(pool: PgPool) {
+    let (_root, mut m) = maintenance(&pool, 7);
+    let link = upload(&m.catalog, b"kept", "a").await;
+    expire(&pool, &link, "1 day").await;
+    for days in [0, 3651, u32::MAX] {
+        m.expired_link_days = days;
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+        assert_eq!(
+            run(&m, JobKind::Reclaim).await,
+            Ran::Failed(JobKind::Reclaim),
+            "{days}"
+        );
+        assert_eq!(
+            job(&pool).await,
+            ("pending".into(), Some("internal".into()))
+        );
+        assert_eq!(names(&pool).await, ["a"]);
     }
 }

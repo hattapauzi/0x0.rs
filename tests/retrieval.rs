@@ -212,7 +212,8 @@ async fn outage_is_not_absence(pool: PgPool) {
         }));
         let (store, server) = s3_endpoint(router).await;
         let remote = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
-        timeout(WAIT, async {
+        // The hanging request ends only at the client's own 10 s timeout.
+        timeout(2 * WAIT, async {
             assert_open_error(&remote, &path(&first), None, Error::Unavailable).await;
             received.notified().await;
         })

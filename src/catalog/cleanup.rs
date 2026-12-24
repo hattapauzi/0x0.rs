@@ -19,6 +19,16 @@ pub(super) struct DeleteClaim {
     pub(super) token: Uuid,
 }
 
+/// What became of a claimed deletion; a run reports the worst of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Deletion {
+    Done,
+    /// Another worker took the claim over: the copy is not recorded as gone by us.
+    TakenOver,
+    /// Storage refused; the claim is released for a later attempt.
+    Refused,
+}
+
 pub(crate) enum Reclaimed {
     /// No longer eligible, or another worker finishes it.
     Skipped,
@@ -52,6 +62,16 @@ impl Catalog {
         after: Option<Uuid>,
         limit: u32,
     ) -> Result<(Vec<Uuid>, Option<Uuid>), Error> {
+        self.reclaimable_to(after, Uuid::max(), limit).await
+    }
+
+    /// [`Catalog::reclaimable`] that reads no further than `last`.
+    pub(crate) async fn reclaimable_to(
+        &self,
+        after: Option<Uuid>,
+        last: Uuid,
+        limit: u32,
+    ) -> Result<(Vec<Uuid>, Option<Uuid>), Error> {
         // Each half is an ordered scan of its own partial index. A page filled by unfinished
         // generations stops the present scan at its last one, so later pages do not rescan
         // live files. The nil UUID is never issued.
@@ -60,7 +80,7 @@ impl Catalog {
                  SELECT g.generation FROM fhost.generations g
                  WHERE (g.state IN ('pending', 'verified', 'deleting')
                         OR (g.state = 'absent' AND g.sweep_pending))
-                   AND g.generation > $1
+                   AND g.generation > $1 AND g.generation <= $3
                    AND g.lease_until <= statement_timestamp()
                    AND (g.hold_until IS NULL OR g.hold_until <= statement_timestamp())
                    AND (g.operation_until IS NULL OR g.operation_until <= statement_timestamp())
@@ -70,7 +90,7 @@ impl Catalog {
                 AND g.generation <= COALESCE(
                     (SELECT generation FROM unfinished ORDER BY generation
                      OFFSET GREATEST($2 - 1, 0) LIMIT 1),
-                    'ffffffff-ffff-ffff-ffff-ffffffffffff')
+                    $3)
                 AND (g.hold_until IS NULL OR g.hold_until <= statement_timestamp())
                 AND (g.operation_until IS NULL OR g.operation_until <= statement_timestamp())
                 AND NOT EXISTS (
@@ -83,6 +103,7 @@ impl Catalog {
         )
         .bind(after.unwrap_or_default())
         .bind(i64::from(limit))
+        .bind(last)
         .fetch_all(&self.pool)
         .await?;
         let next = found
@@ -197,17 +218,34 @@ impl Catalog {
         }))
     }
 
-    /// Deletes an already committed claim outside SQL locks, and reports whether storage
-    /// accepted. A refusal releases the claim, leaving the generation for a later attempt.
-    pub(super) async fn delete_claimed(&self, claim: DeleteClaim) -> Result<bool, Error> {
+    /// Whether an unfinished, unprotected generation still carries a storage refusal.
+    /// Backoff hides it from discovery, so a run that found nothing has not succeeded.
+    pub(crate) async fn deletion_refused(&self) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM fhost.generations
+                 WHERE (state IN ('pending', 'verified', 'deleting')
+                        OR (state = 'absent' AND sweep_pending))
+                   AND delete_failures > 0
+                   AND (hold_until IS NULL OR hold_until <= statement_timestamp())
+                   AND (operation_until IS NULL OR operation_until <= statement_timestamp()))",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Deletes an already committed claim outside SQL locks. A refusal releases the claim,
+    /// leaving the generation for a later attempt.
+    pub(super) async fn delete_claimed(&self, claim: DeleteClaim) -> Result<Deletion, Error> {
         if self.remove(&claim).await.is_err() {
             tracing::warn!("generation deletion failed; it remains claimable");
             self.retry(&claim).await?;
-            return Ok(false);
+            return Ok(Deletion::Refused);
         }
         match self.finalize(claim).await {
+            Ok(()) => Ok(Deletion::Done),
             // A stale claim means another worker took over and will finalize.
-            Ok(()) | Err(Error::Stale) => Ok(true),
+            Err(Error::Stale) => Ok(Deletion::TakenOver),
             Err(error) => Err(error),
         }
     }
@@ -258,5 +296,38 @@ impl Catalog {
         )
         .bind(claim.generation).bind(claim.token).execute(&self.pool).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::{catalog::Catalog, storage::Store};
+
+    #[sqlx::test]
+    async fn discovery_stops_at_its_upper_bound(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO fhost.generations
+                 (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+             SELECT g, 'private/' || g::text, 'ordinary', s, g, clock_timestamp(),
+                    sha256(g::text::bytea), 1
+             FROM (SELECT ('00000000-0000-0000-0000-00000000000' || n)::uuid AS g,
+                          CASE WHEN n % 2 = 0 THEN 'present' ELSE 'deleting' END AS s
+                   FROM generate_series(1, 6) n) seeded",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::local(root.path()).unwrap();
+        let catalog = Catalog::new(pool, store, Default::default()).unwrap();
+        let id = |n| Uuid::from_u128(n);
+        let (found, next) = catalog
+            .reclaimable_to(Some(id(1)), id(4), 10)
+            .await
+            .unwrap();
+        assert_eq!((found, next), (vec![id(2), id(3), id(4)], None));
     }
 }
