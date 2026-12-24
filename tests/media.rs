@@ -29,6 +29,9 @@ use zero_host::{
 
 mod support;
 
+/// Raster decodes share process-wide slots, and one test takes them all.
+static RASTER_SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct ServerGuard {
     child: Child,
     addr: SocketAddr,
@@ -584,6 +587,7 @@ async fn raw_matrix(pool: PgPool) {
 
 #[tokio::test]
 async fn huge_raster_frame_rejected_before_allocation() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     // 8000 x 6000 = 48_000_000 pixels > 40 MP limit!
     let huge_png = make_oversized_png_header(8000, 6000);
@@ -1006,6 +1010,7 @@ fn landlock_restricts_unrelated_paths_and_sockets() {
 
 #[tokio::test]
 async fn raster_decode_valid_formats_and_busy_limit() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_dir = dir.path().join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
@@ -1079,6 +1084,7 @@ async fn raster_decode_valid_formats_and_busy_limit() {
 
 #[tokio::test]
 async fn raster_decode_timeout_kills_worker() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_dir = dir.path().join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
@@ -1224,6 +1230,7 @@ async fn crafted_mp4_valid_metadata_corrupt_mdat_rejected() {
 
 #[tokio::test]
 async fn native_bwrap_and_raster_use_config_scratch_dir() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_parent = dir.path().join("custom-scratch");
     fs::create_dir_all(&scratch_parent).unwrap();

@@ -546,12 +546,7 @@ async fn login_starts(pool: &PgPool) -> Vec<i32> {
 
 #[sqlx::test]
 async fn refund_returns_only_its_own_window(pool: PgPool) {
-    let cfg = LimitConfig {
-        account_login_attempts: 2,
-        login_window: Duration::from_secs(2),
-        ..test_config()
-    };
-    let limiter = Limiter::new(pool.clone(), cfg);
+    let limiter = Limiter::new(pool.clone(), test_config());
     let charge = || limiter.reserve(RateKey::account("alice"), Class::Login);
     let reset = async || {
         sqlx::query("TRUNCATE fhost.rate_windows")
@@ -579,7 +574,10 @@ async fn refund_returns_only_its_own_window(pool: PgPool) {
     // The window expires between charge and refund: the new window keeps its failure.
     reset().await;
     let success = charge().await.unwrap();
-    sleep(Duration::from_millis(2100)).await;
+    sqlx::query("UPDATE fhost.rate_windows SET expires_at = clock_timestamp()")
+        .execute(&pool)
+        .await
+        .unwrap();
     let _failure = charge().await.unwrap();
     success.refund().await.unwrap();
     assert_eq!(login_starts(&pool).await, [1]);
@@ -617,17 +615,20 @@ async fn refund_racing_a_charge_does_not_lose_it(pool: PgPool) {
         .await
         .unwrap();
     let waiting = async |count: i64| {
-        while sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND wait_event_type = 'Lock'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-            < count
-        {
-            sleep(Duration::from_millis(10)).await;
-        }
+        let queued = async {
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+                < count
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(WAIT, queued).await.expect("writers never queued");
     };
 
     // Queue the refund, then the next charge, behind one writer of the row, so that the
