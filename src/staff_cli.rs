@@ -46,6 +46,8 @@ pub enum CliError {
     Usage(String),
     Failed(String),
     Interrupted(u8),
+    /// A signal that arrived during work which had to finish, with what that work did.
+    InterruptedAfter(u8, String),
 }
 
 impl CliError {
@@ -53,7 +55,7 @@ impl CliError {
         match self {
             Self::Failed(_) => 1,
             Self::Usage(_) => 2,
-            Self::Interrupted(code) => *code,
+            Self::Interrupted(code) | Self::InterruptedAfter(code, _) => *code,
         }
     }
 }
@@ -62,6 +64,7 @@ impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage(message) | Self::Failed(message) => write!(f, "staff: {message}"),
+            Self::InterruptedAfter(_, message) => write!(f, "staff: interrupted; {message}"),
             Self::Interrupted(_) => {
                 f.write_str("staff: interrupted; check the audit log for any change in flight")
             }
@@ -529,14 +532,14 @@ async fn execute(
     api: &Api,
     input: Input,
     command: &StaffCommand,
-    prepared: Prepared,
+    new_password: Option<Zeroizing<String>>,
 ) -> Result<(), CliError> {
     let value = match command {
         StaffCommand::Bootstrap { .. } => return Err(usage("bootstrap is a database command")),
         StaffCommand::Account { command } => match command {
             AccountCommand::List(args) => api.get(&page("/accounts", args)).await?,
             AccountCommand::Create { username, role } => {
-                let password = prepared.new_password.as_deref();
+                let password = new_password.as_deref();
                 let body = json!({ "name": username, "role": role, "password": password });
                 api.post(Method::POST, "/accounts", &body).await?
             }
@@ -550,7 +553,7 @@ async fn execute(
                 if let Some(enabled) = enabled {
                     body.insert("enabled".into(), json!(enabled));
                 }
-                if let Some(password) = prepared.new_password.as_deref() {
+                if let Some(password) = new_password.as_deref() {
                     body.insert("password".into(), json!(password));
                 }
                 let path = format!("/accounts/{id}");
@@ -559,35 +562,7 @@ async fn execute(
         },
         StaffCommand::Token { command } => match command {
             TokenCommand::List(args) => api.get(&page("/tokens", args)).await?,
-            TokenCommand::Issue { name, .. } => {
-                let body = json!({ "name": name });
-                let mut issued = api.post(Method::POST, "/tokens", &body).await?;
-                let token = issued
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove("token"));
-                let mut destination = prepared
-                    .destination
-                    .ok_or_else(|| failed("no token destination"))?;
-                let written = token.as_ref().and_then(Value::as_str).is_some_and(|token| {
-                    // On a terminal the metadata comes first, then the token.
-                    (!matches!(destination, Destination::Terminal) || show(&issued).is_ok())
-                        && destination.write(token).is_ok()
-                });
-                if !written {
-                    let id = issued["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
-                    let id = id.ok_or_else(|| failed("could not deliver the token"))?;
-                    return Err(match api.delete(&format!("/tokens/{id}")).await {
-                        Ok(_) => failed("could not deliver the token; it was revoked"),
-                        Err(_) => CliError::Failed(format!(
-                            "could not deliver or revoke the token; revoke it with: token revoke {id}"
-                        )),
-                    });
-                }
-                if matches!(destination, Destination::Terminal) {
-                    return Ok(());
-                }
-                issued
-            }
+            TokenCommand::Issue { .. } => return Err(usage("issuing is not cancellable")),
             TokenCommand::Revoke { id } => api.delete(&format!("/tokens/{id}")).await?,
         },
         StaffCommand::File { command } => match command {
@@ -650,6 +625,41 @@ async fn execute(
     show(&value)
 }
 
+/// Issues a token and delivers it, or revokes it. A signal must not cancel this part way, or a live
+/// token nobody holds would be left behind. Returns what became of the token.
+async fn issue(api: &Api, name: &str, destination: Destination) -> Result<String, CliError> {
+    let mut destination = destination;
+    let body = json!({ "name": name });
+    let mut issued = api.post(Method::POST, "/tokens", &body).await?;
+    let token = issued
+        .as_object_mut()
+        .and_then(|fields| fields.remove("token"));
+    let id = issued["id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        .ok_or_else(|| failed("invalid response; check the token list"))?;
+    let terminal = matches!(destination, Destination::Terminal);
+    let delivered = token.as_ref().and_then(Value::as_str).is_some_and(|token| {
+        // On a terminal the metadata comes first, then the token.
+        (!terminal || show(&issued).is_ok()) && destination.write(token).is_ok()
+    });
+    if !delivered {
+        return Err(match api.delete(&format!("/tokens/{id}")).await {
+            Ok(_) => failed("could not deliver the token; it was revoked"),
+            Err(_) => CliError::Failed(format!(
+                "could not deliver or revoke the token; revoke it with: token revoke {id}"
+            )),
+        });
+    }
+    let kept = format!("the token {id} was delivered and kept");
+    if !terminal && show(&issued).is_err() {
+        return Err(CliError::Failed(format!(
+            "cannot write to standard output; {kept}"
+        )));
+    }
+    Ok(kept)
+}
+
 struct Interrupts {
     interrupt: Signal,
     terminate: Signal,
@@ -664,6 +674,31 @@ impl Interrupts {
             terminate: listen(SignalKind::terminate())?,
             hangup: listen(SignalKind::hangup())?,
         })
+    }
+
+    /// Fails if a signal has already arrived.
+    async fn check(&mut self) -> Result<(), CliError> {
+        self.guard(std::future::ready(Ok(()))).await
+    }
+
+    /// Runs `work` to completion even if a signal arrives, then reports the signal together with
+    /// what the work did. A signal that arrived beforehand still prevents it.
+    async fn finish(
+        &mut self,
+        work: impl Future<Output = Result<String, CliError>>,
+    ) -> Result<(), CliError> {
+        self.check().await?;
+        let outcome = work.await;
+        match self.check().await {
+            Err(CliError::Interrupted(code)) => Err(CliError::InterruptedAfter(
+                code,
+                match outcome {
+                    Ok(done) | Err(CliError::Failed(done) | CliError::Usage(done)) => done,
+                    Err(error) => error.to_string(),
+                },
+            )),
+            _ => outcome.map(drop),
+        }
     }
 
     /// Runs `work` unless a signal arrives (or already arrived) first.
@@ -703,9 +738,19 @@ pub async fn run(command: StaffCommand, endpoint: StaffEndpoint) -> Result<(), C
     // Not cancellable: abandoning a sent login could leave a session nobody can end.
     api.login(&name, &password).await?;
     drop(password);
-    let result = interrupts
-        .guard(execute(&api, input, &command, prepared))
-        .await;
+    let result = match (&command, prepared.destination) {
+        (
+            StaffCommand::Token {
+                command: TokenCommand::Issue { name, .. },
+            },
+            Some(destination),
+        ) => interrupts.finish(issue(&api, name, destination)).await,
+        _ => {
+            interrupts
+                .guard(execute(&api, input, &command, prepared.new_password))
+                .await
+        }
+    };
     let ended = api.delete("/sessions/current").await;
     match (result, ended) {
         (Ok(()), Err(error)) => Err(CliError::Failed(format!(

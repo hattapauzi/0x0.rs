@@ -7,13 +7,17 @@ mod support;
 use std::{
     io::{BufRead, BufReader, Write},
     net::SocketAddr,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -22,6 +26,7 @@ use support::{PASSWORD, Replica, Site};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -137,6 +142,97 @@ fn terminate(tls: &Tls, listener: TcpListener, upstream: SocketAddr) {
     });
 }
 
+/// Pauses a request whose request line starts with `prefix`, so a test can act mid-flight:
+/// before the server sees it, or after the server has acted and before the CLI hears back.
+struct Hold {
+    prefix: &'static str,
+    after_server: bool,
+    seen: Notify,
+    release: Notify,
+}
+
+impl Hold {
+    fn new(prefix: &'static str, after_server: bool) -> Arc<Self> {
+        Arc::new(Self {
+            prefix,
+            after_server,
+            seen: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    async fn pause(&self) {
+        self.seen.notify_one();
+        self.release.notified().await;
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    holds: Vec<Arc<Hold>>,
+    /// Requests starting with this are answered 503 without reaching the server.
+    deny: Option<&'static str>,
+    /// Every byte the server sent, so a test can learn secrets the CLI must not print.
+    replies: Mutex<Vec<u8>>,
+}
+
+/// One `Content-Length` framed HTTP/1.1 message.
+async fn message(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        bytes.push(stream.read_u8().await.ok()?);
+    }
+    let length = String::from_utf8_lossy(&bytes)
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let head = bytes.len();
+    bytes.resize(head + length, 0);
+    stream.read_exact(&mut bytes[head..]).await.ok()?;
+    Some(bytes)
+}
+
+/// Like `terminate`, but request by request through `gate`.
+fn relay(tls: &Tls, listener: TcpListener, upstream: SocketAddr, gate: Arc<Gate>) {
+    let acceptor = tls.acceptor();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, gate) = (acceptor.clone(), gate.clone());
+            tokio::spawn(async move {
+                let Ok(mut client) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut server = TcpStream::connect(upstream).await.unwrap();
+                while let Some(request) = message(&mut client).await {
+                    let starts = |prefix: &str| request.starts_with(prefix.as_bytes());
+                    let hold = gate.holds.iter().find(|hold| starts(hold.prefix));
+                    if let Some(hold) = hold.filter(|hold| !hold.after_server) {
+                        hold.pause().await;
+                    }
+                    let reply = if gate.deny.is_some_and(starts) {
+                        b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec()
+                    } else {
+                        server.write_all(&request).await.unwrap();
+                        message(&mut server).await.unwrap()
+                    };
+                    gate.replies.lock().unwrap().extend_from_slice(&reply);
+                    if let Some(hold) = hold.filter(|hold| hold.after_server) {
+                        hold.pause().await;
+                    }
+                    if client.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let _ = client.flush().await;
+                }
+            });
+        }
+    });
+}
+
 /// Answers every TLS request with one canned response and counts the requests.
 fn canned(tls: &Tls, listener: TcpListener, response: String) -> Arc<AtomicUsize> {
     let acceptor = tls.acceptor();
@@ -168,6 +264,10 @@ struct Stack {
 
 impl Stack {
     async fn new(pool: &PgPool) -> Self {
+        Self::gated(pool, Arc::default()).await
+    }
+
+    async fn gated(pool: &PgPool, gate: Arc<Gate>) -> Self {
         let site = Site::new(pool).await;
         let tls = Tls::new();
         let (listener, origin) = listener().await;
@@ -182,7 +282,7 @@ impl Stack {
                 ],
             )
             .await;
-        terminate(&tls, listener, replica.admin);
+        relay(&tls, listener, replica.admin, gate);
         let cwd = tempfile::tempdir().unwrap();
         // A remote command must not even read the server's configuration file.
         std::fs::write(cwd.path().join("config.toml"), "not toml [").unwrap();
@@ -269,6 +369,164 @@ fn text(output: &Output) -> String {
 fn dangerous(c: char) -> bool {
     (c.is_control() && c != '\n')
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Runs `token issue` into `out`, signalling the CLI while each of `holds` is paused. With
+/// `undeliverable` the output file can be created but not written.
+async fn issue_interrupted(
+    stack: &Stack,
+    out: &Path,
+    holds: &[Arc<Hold>],
+    signal: i32,
+    undeliverable: bool,
+) -> Output {
+    let mut command = stack.command(&["token", "issue", "ci", "--output-file"]);
+    command
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if undeliverable {
+        // SAFETY: only async-signal-safe calls run between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                match libc::setrlimit(libc::RLIMIT_FSIZE, &none) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+    }
+    let mut child = command.spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{PASSWORD}").unwrap();
+    for hold in holds {
+        tokio::time::timeout(support::WAIT, hold.seen.notified())
+            .await
+            .expect("request never sent");
+        // SAFETY: signals only the child spawned above, which has not been reaped.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hold.release.notify_one();
+    }
+    tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn tokens(stack: &Stack) -> Vec<(String, bool)> {
+    sqlx::query_as("SELECT id::text, revoked_at IS NULL FROM fhost.api_tokens")
+        .fetch_all(&stack.site.pool)
+        .await
+        .unwrap()
+}
+
+/// The token the server handed out, which must appear nowhere in the CLI's output.
+fn secret_of(gate: &Gate) -> String {
+    let replies = String::from_utf8_lossy(&gate.replies.lock().unwrap()).into_owned();
+    let (_, rest) = replies
+        .split_once("\"token\":\"")
+        .expect("a token was issued");
+    rest.split_once('"').unwrap().0.to_owned()
+}
+
+#[sqlx::test]
+async fn signal_during_issue_keeps_a_delivered_token(pool: PgPool) {
+    let hold = Hold::new("POST /api/v1/tokens ", true);
+    let gate = Arc::new(Gate {
+        holds: vec![hold.clone()],
+        ..Gate::default()
+    });
+    let stack = Stack::gated(&pool, gate.clone()).await;
+    let out = stack.cwd.path().join("token");
+    let output = issue_interrupted(&stack, &out, &[hold], libc::SIGINT, false).await;
+
+    let secret = secret_of(&gate);
+    assert_eq!(output.status.code(), Some(130), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(&out).unwrap().trim_end(), secret);
+    let tokens = tokens(&stack).await;
+    let [(id, true)] = &tokens[..] else {
+        panic!("the delivered token must stay live: {tokens:?}");
+    };
+    let shown = text(&output);
+    assert!(shown.contains("delivered and kept"), "{shown}");
+    assert!(shown.contains(id.as_str()), "{shown}");
+    assert!(!shown.contains(&secret) && !shown.contains(PASSWORD));
+    stack.no_live_sessions().await;
+}
+
+#[sqlx::test]
+async fn signals_cannot_cancel_the_revoke_of_an_undelivered_token(pool: PgPool) {
+    let issue = Hold::new("POST /api/v1/tokens ", true);
+    let revoke = Hold::new("DELETE /api/v1/tokens/", false);
+    let gate = Arc::new(Gate {
+        holds: vec![issue.clone(), revoke.clone()],
+        ..Gate::default()
+    });
+    let stack = Stack::gated(&pool, gate.clone()).await;
+    let out = stack.cwd.path().join("token");
+    let output = issue_interrupted(&stack, &out, &[issue, revoke], libc::SIGHUP, true).await;
+
+    let secret = secret_of(&gate);
+    assert_eq!(output.status.code(), Some(129), "{}", text(&output));
+    assert!(!out.exists());
+    let tokens = tokens(&stack).await;
+    assert!(matches!(&tokens[..], [(_, false)]), "{tokens:?}");
+    let shown = text(&output);
+    assert!(shown.contains("it was revoked"), "{shown}");
+    assert!(!shown.contains(&secret) && !shown.contains(PASSWORD));
+    stack.no_live_sessions().await;
+}
+
+#[sqlx::test]
+async fn a_signal_during_the_revoke_lets_it_finish(pool: PgPool) {
+    let revoke = Hold::new("DELETE /api/v1/tokens/", false);
+    let gate = Arc::new(Gate {
+        holds: vec![revoke.clone()],
+        ..Gate::default()
+    });
+    let stack = Stack::gated(&pool, gate.clone()).await;
+    let out = stack.cwd.path().join("token");
+    let output = issue_interrupted(&stack, &out, &[revoke], libc::SIGTERM, true).await;
+
+    assert_eq!(output.status.code(), Some(143), "{}", text(&output));
+    assert!(!out.exists());
+    let tokens = tokens(&stack).await;
+    assert!(matches!(&tokens[..], [(_, false)]), "{tokens:?}");
+    assert!(
+        text(&output).contains("it was revoked"),
+        "{}",
+        text(&output)
+    );
+    assert!(!text(&output).contains(&secret_of(&gate)));
+    stack.no_live_sessions().await;
+}
+
+#[sqlx::test]
+async fn failed_revoke_names_the_token(pool: PgPool) {
+    let gate = Arc::new(Gate {
+        deny: Some("DELETE /api/v1/tokens/"),
+        ..Gate::default()
+    });
+    let stack = Stack::gated(&pool, gate.clone()).await;
+    let out = stack.cwd.path().join("token");
+    let output = issue_interrupted(&stack, &out, &[], libc::SIGINT, true).await;
+
+    let secret = secret_of(&gate);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(!out.exists());
+    let tokens = tokens(&stack).await;
+    let [(id, true)] = &tokens[..] else {
+        panic!("the refused revoke leaves the token: {tokens:?}");
+    };
+    let shown = text(&output);
+    assert!(shown.contains(&format!("token revoke {id}")), "{shown}");
+    assert!(!shown.contains(&secret) && !shown.contains(PASSWORD));
+    stack.no_live_sessions().await;
 }
 
 #[sqlx::test]
