@@ -1,0 +1,274 @@
+//! The job queue and its fenced leases. What each kind does lives elsewhere.
+
+use std::fmt;
+
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+const LEASE_SECONDS: i32 = 120;
+const MAX_ATTEMPTS: i32 = 5;
+/// Doubles with each further failed attempt.
+const FIRST_RETRY_SECONDS: i32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Reclaim,
+    Attribution,
+    Bans,
+    Purges,
+    Housekeeping,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reclaim => "reclaim",
+            Self::Attribution => "attribution",
+            Self::Bans => "bans",
+            Self::Purges => "purges",
+            Self::Housekeeping => "housekeeping",
+        }
+    }
+
+    fn parse(kind: &str) -> Option<Self> {
+        [
+            Self::Reclaim,
+            Self::Attribution,
+            Self::Bans,
+            Self::Purges,
+            Self::Housekeeping,
+        ]
+        .into_iter()
+        .find(|candidate| candidate.as_str() == kind)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    Created(Uuid),
+    Existing(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobError {
+    /// The lease expired or another worker owns the job now.
+    Stale,
+    Unavailable,
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale => f.write_str("job lease lost"),
+            Self::Unavailable => f.write_str("job queue unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<sqlx::Error> for JobError {
+    // Driver text is dropped on purpose.
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Database,
+    Storage,
+    Internal,
+}
+
+impl Failure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Storage => "storage",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Queues `kind` unless a job of that kind is already pending or running.
+pub async fn enqueue(pool: &PgPool, kind: JobKind) -> Result<Enqueued, JobError> {
+    // A second round is only needed if the conflicting job finished in between.
+    for _ in 0..4 {
+        // Read first: an insert conflicting with a running batch would wait for it.
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM fhost.jobs WHERE kind = $1 AND state IN ('pending', 'running')",
+        )
+        .bind(kind.as_str())
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = existing {
+            return Ok(Enqueued::Existing(id));
+        }
+        let created: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO fhost.jobs (id, kind) VALUES ($1, $2)
+             ON CONFLICT (kind) WHERE state IN ('pending', 'running') DO NOTHING
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(kind.as_str())
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = created {
+            return Ok(Enqueued::Created(id));
+        }
+    }
+    Err(JobError::Unavailable)
+}
+
+/// Takes the longest-due job, including one whose owner's lease has elapsed.
+pub async fn claim(pool: &PgPool) -> Result<Option<Lease>, JobError> {
+    // A job abandoned on its last attempt fails instead of running again.
+    sqlx::query(
+        "UPDATE fhost.jobs SET state = 'failed', failure = 'internal',
+             lease_token = NULL, lease_until = NULL, finished_at = clock_timestamp()
+         WHERE id IN (
+             SELECT id FROM fhost.jobs
+             WHERE state = 'running' AND lease_until <= clock_timestamp() AND attempts >= $1
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(MAX_ATTEMPTS)
+    .execute(pool)
+    .await?;
+    let token = Uuid::new_v4();
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1,
+             lease_token = $1, lease_until = clock_timestamp() + make_interval(secs => $2)
+         WHERE id = (
+             SELECT id FROM fhost.jobs
+             WHERE (state = 'pending' AND run_after <= clock_timestamp())
+                OR (state = 'running' AND lease_until <= clock_timestamp() AND attempts < $3)
+             ORDER BY run_after
+             FOR UPDATE SKIP LOCKED
+             LIMIT 1)
+         RETURNING id, kind",
+    )
+    .bind(token)
+    .bind(f64::from(LEASE_SECONDS))
+    .bind(MAX_ATTEMPTS)
+    .fetch_optional(pool)
+    .await?;
+    let Some((id, kind)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Lease {
+        pool: pool.clone(),
+        id,
+        kind: JobKind::parse(&kind).ok_or(JobError::Unavailable)?,
+        token,
+    }))
+}
+
+/// Ownership of one running job. Every method fails with `Stale` once it is lost.
+pub struct Lease {
+    pool: PgPool,
+    id: Uuid,
+    kind: JobKind,
+    token: Uuid,
+}
+
+impl Lease {
+    pub fn kind(&self) -> JobKind {
+        self.kind
+    }
+
+    /// Renews the lease and hands over the transaction, which keeps the job row
+    /// locked until the batch commits or rolls back.
+    pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, JobError> {
+        let mut tx = self.pool.begin().await?;
+        self.extend(&mut *tx).await?;
+        Ok(tx)
+    }
+
+    pub async fn renew(&self) -> Result<(), JobError> {
+        self.extend(&self.pool).await
+    }
+
+    pub async fn complete(self) -> Result<(), JobError> {
+        self.update(
+            "state = 'succeeded', failure = NULL, finished_at = clock_timestamp(),
+             lease_token = NULL, lease_until = NULL",
+        )
+        .await
+    }
+
+    /// Back to pending now with a full set of attempts, for work left to do.
+    pub async fn again(self) -> Result<(), JobError> {
+        self.update(
+            "state = 'pending', attempts = 0, failure = NULL, run_after = clock_timestamp(),
+             lease_token = NULL, lease_until = NULL",
+        )
+        .await
+    }
+
+    /// Back to pending now without counting this attempt, for a worker shutting down.
+    pub async fn release(self) -> Result<(), JobError> {
+        self.update(
+            "state = 'pending', attempts = attempts - 1, run_after = clock_timestamp(),
+             lease_token = NULL, lease_until = NULL",
+        )
+        .await
+    }
+
+    /// Schedules a retry, or ends the job as `failed` on its last attempt.
+    pub async fn fail(self, failure: Failure) -> Result<(), JobError> {
+        let changed = sqlx::query(
+            "UPDATE fhost.jobs SET
+                 state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
+                 finished_at = CASE WHEN attempts >= $3 THEN clock_timestamp() END,
+                 run_after = clock_timestamp()
+                     + make_interval(secs => $4 * power(2, attempts - 1)),
+                 failure = $5, lease_token = NULL, lease_until = NULL
+             WHERE id = $1 AND lease_token = $2 AND state = 'running'
+               AND lease_until > clock_timestamp()",
+        )
+        .bind(self.id)
+        .bind(self.token)
+        .bind(MAX_ATTEMPTS)
+        .bind(f64::from(FIRST_RETRY_SECONDS))
+        .bind(failure.as_str())
+        .execute(&self.pool)
+        .await?;
+        owned(changed.rows_affected())
+    }
+
+    async fn extend(&self, executor: impl PgExecutor<'_>) -> Result<(), JobError> {
+        let changed = sqlx::query(
+            "UPDATE fhost.jobs SET lease_until = clock_timestamp() + make_interval(secs => $3)
+             WHERE id = $1 AND lease_token = $2 AND state = 'running'
+               AND lease_until > clock_timestamp()",
+        )
+        .bind(self.id)
+        .bind(self.token)
+        .bind(f64::from(LEASE_SECONDS))
+        .execute(executor)
+        .await?;
+        owned(changed.rows_affected())
+    }
+
+    async fn update(&self, assignments: &'static str) -> Result<(), JobError> {
+        let changed = sqlx::query(&format!(
+            "UPDATE fhost.jobs SET {assignments}
+             WHERE id = $1 AND lease_token = $2 AND state = 'running'
+               AND lease_until > clock_timestamp()"
+        ))
+        .bind(self.id)
+        .bind(self.token)
+        .execute(&self.pool)
+        .await?;
+        owned(changed.rows_affected())
+    }
+}
+
+fn owned(rows: u64) -> Result<(), JobError> {
+    if rows == 0 {
+        Err(JobError::Stale)
+    } else {
+        Ok(())
+    }
+}
