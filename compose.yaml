@@ -63,8 +63,9 @@ services:
     # The image's own start script needs root. These two programs do not. A clamd that dies ends
     # the container, so Docker restarts it.
     user: clamav
-    # FreshClam waits for clamd, or an early update would not reach it for ten minutes.
-    entrypoint: ["sh", "-c", "(clamdscan --ping 900:1 >/dev/null 2>&1 && exec freshclam --daemon --foreground --stdout --checks=12) & exec clamd --foreground"]
+    # FreshClam waits for clamd, or an early update would not reach it for ten minutes. It can
+    # exit for good, after a refusal by the mirror for instance, so it is run again after an hour.
+    entrypoint: ["sh", "-c", "(clamdscan --ping 900:1 >/dev/null 2>&1 && while :; do freshclam --daemon --foreground --stdout --checks=12; sleep 3600; done) & exec clamd --foreground"]
     init: true
     environment:
       # clamd reports the signature date in its local time.
@@ -147,6 +148,8 @@ services:
       # 512 MiB when unset. Keep it equal to the sizes in packaging/clamav/clamd.conf.
       SCAN_MAX_BYTES:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
+      # 512 MiB when unset, and never above SCAN_MAX_BYTES.
+      PUBLIC_MAX_BYTES:
       ACCESS_STAFF_ORIGIN:
       ACCESS_TRUSTED_PROXIES:
       ACCESS_ATTRIBUTION_DAYS:
@@ -218,6 +221,7 @@ services:
       SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
       SCAN_MAX_BYTES:
       # Passed through only when set in the shell or .env.
+      PUBLIC_MAX_BYTES:
       ACCESS_ATTRIBUTION_DAYS:
       # 30 when unset. Set but empty is passed on, and refused at startup.
       MAINTENANCE_EXPIRED_LINK_DAYS: ${MAINTENANCE_EXPIRED_LINK_DAYS-30}

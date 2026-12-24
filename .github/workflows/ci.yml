@@ -11,6 +11,8 @@ jobs:
   rust:
     name: Rust format, lint, offline build, tests and contract
     runs-on: ubuntu-latest
+    # About 20 minutes before the scanner steps, which add a few more.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16-alpine
@@ -72,12 +74,31 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/maintenance-contract.sh
 
+      - name: Name today's signature cache
+        id: signatures
+        run: |
+          set -euo pipefail
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          # FreshClam writes here as the user of the ClamAV image, not as the runner.
+          mkdir -m 0777 "$RUNNER_TEMP/clamav"
+
+      # One download a day instead of one a run: the mirror rate-limits.
+      - name: Cache ClamAV signatures
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: clamav
+          shared-key: ${{ steps.signatures.outputs.day }}
+          cache-directories: ${{ runner.temp }}/clamav
+          cache-targets: false
+          cache-bin: false
+
       - name: Run scanner tests against the pinned clamd
         run: bash tests/clamd.sh
 
       - name: Run scan contract (real clamd and fresh signatures, two replicas and a worker, local and S3)
         env:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+          SCAN_SIGNATURES: ${{ runner.temp }}/clamav
         run: bash tests/scan-contract.sh
 
       - name: Run media sandbox verification (host bwrap and Compose sidecar)

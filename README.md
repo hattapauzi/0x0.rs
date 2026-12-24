@@ -92,7 +92,7 @@ The scanner needs, on top of the rest of the stack:
 - **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
 - **Internet:** `clamav` downloads signatures from `database.clamav.net`.
 
-**The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why.
+**The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why. A download that fails or is refused is tried again, at the latest after an hour; `docker compose restart clamav` tries it at once.
 
 Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) are served **only** on the admin port and return `404` on the public port.
 
@@ -143,7 +143,7 @@ SCAN_VIRUS=off
 docker compose up -d --scale clamav=0   # without --scale, clamav keeps running
 ```
 
-**Off means not scanned:** new uploads are published without any check, and nothing is rescanned. Blocked content stays blocked. To turn scanning on again, remove the line and run `docker compose up -d`; the `worker` then scans every file without a current result, starting within the hour (`0x0 prune --job scans` starts it at once). Keep `--scale clamav=0` on every later `up` for as long as scanning is off.
+**Off means not scanned:** new uploads are published without any check, and nothing is rescanned. Blocked content stays blocked. To turn scanning on again, remove the line and run `docker compose up -d`; the `worker` then scans every file without a current result. Keep `--scale clamav=0` on every later `up` for as long as scanning is off.
 
 ### Settings
 
@@ -156,7 +156,9 @@ docker compose up -d --scale clamav=0   # without --scale, clamav keeps running
 
 The rule lives in the database, so every server follows the same one. `SCAN_VIRUS` and `SCAN_RESCAN_DAYS` do nothing until `0x0 policy apply` stores them; Compose runs it at every `docker compose up -d`, and the same values again change nothing. Without a stored rule nothing is scanned.
 
-Compose passes `SCAN_VIRUS`, `SCAN_RESCAN_DAYS` and `SCAN_MAX_BYTES` from the shell or `.env`. `SCAN_MAX_BYTES` must not be lower than `PUBLIC_MAX_BYTES`. If you change it, change `StreamMaxLength` and `MaxFileSize` in `packaging/clamav/clamd.conf` to the same number, and `MaxScanSize` to at least that. `clamav` reads that file from your checkout, so it must be readable by others (`chmod 644`).
+Compose passes `SCAN_VIRUS`, `SCAN_RESCAN_DAYS`, `SCAN_MAX_BYTES` and `PUBLIC_MAX_BYTES` from the shell or `.env`.
+
+**Three values belong together:** `PUBLIC_MAX_BYTES` (the largest upload) must not exceed `SCAN_MAX_BYTES` (the largest file scanned), and `StreamMaxLength` and `MaxFileSize` in `packaging/clamav/clamd.conf` must equal `SCAN_MAX_BYTES` (`MaxScanSize` at least that). After editing `clamd.conf`, run `docker compose restart clamav`; after changing the other two, `docker compose up -d`. `clamav` reads `clamd.conf` from your checkout, so it must be readable by others (`chmod 644`).
 
 The signature age is judged by the database clock. Keep the database host and the scanner host [synchronised](#keep-the-clock-synchronised).
 
@@ -174,7 +176,6 @@ These steps follow Debian's packages; adapt them elsewhere. The shipped `clamd.c
 sudo apt install clamav-daemon clamav-freshclam
 sed 's|/run/clamav/clamd.sock|/run/clamav/clamd.ctl|' packaging/clamav/clamd.conf | sudo tee /etc/clamav/clamd.conf >/dev/null
 sudo systemctl edit clamav-daemon     # add the two lines below
-sudo systemctl restart clamav-daemon clamav-freshclam
 ```
 
 ```ini
@@ -182,10 +183,18 @@ sudo systemctl restart clamav-daemon clamav-freshclam
 Environment=TZ=UTC
 ```
 
+`clamd` does not start before FreshClam has downloaded the first signatures, and `systemctl` skips it without an error. Wait until both files are there, then restart `clamd` only; restarting FreshClam would interrupt its download.
+
+```bash
+ls /var/lib/clamav/main.c?d /var/lib/clamav/daily.c?d   # repeat until both are listed
+sudo systemctl restart clamav-daemon
+systemctl is-active clamav-daemon                       # must print: active
+```
+
 - `clamd` reports the date of its signatures in local time, so it must run with `TZ=UTC`.
 - `clamd.ctl` is the path that Debian's `clamav-daemon.socket` listens on.
 - With your own `clamd.conf`, keep `AlertExceedsMax yes`: without it a file beyond a limit counts as clean. Keep the sizes as described under [Settings](#settings).
-- Anyone who reaches the socket can use `clamd`, and stop it. To keep it private, add these lines to the `[Service]` section above, run `sudo usermod -aG clamav zero-host` (the user of the server and the worker), and restart them:
+- Anyone who reaches the socket can use `clamd`, and stop it. To keep it private, add these lines to the `[Service]` section above, run `sudo usermod -aG clamav zero-host` (the user of the server and the worker), and restart `clamav-daemon`, the server and the worker:
 
   ```ini
   ExecStartPre=/bin/chown clamav:clamav /run/clamav
@@ -342,7 +351,7 @@ One line per job:
 reclaim state=succeeded last_success=2026-12-24T10:00:03Z attempts=1 failure=none health=ok
 ```
 
-Exit code `0` means every job is `ok`. Exit code `1` means something needs attention, or the database could not be read. Exit code `2` means the configuration is invalid.
+Exit code `0` means every job is `ok` or `working`. Exit code `1` means something needs attention, or the database could not be read. Exit code `2` means the configuration is invalid.
 
 | `health` | Meaning |
 | --- | --- |
@@ -356,7 +365,7 @@ Exit code `0` means every job is `ok`. Exit code `1` means something needs atten
 
 `failure=storage` means that nothing was deleted, or not everything: storage refused or could not be reached, or the worker's storage is not the server's. The second case includes a server that has not started since the upgrade to v0.5.1. The worker log says which. Fix the cause; the next run tries again.
 
-`failure=scanner` means that `clamd` could not be reached or its signatures are too old. A `scans` job gives up at once then, and the next one comes within the hour; `0x0 prune --job scans` queues it now.
+`failure=scanner` means that `clamd` could not be reached or its signatures are too old. Like any failed job it is tried again, after 30, 60, 120 and 240 seconds, and then at the next interval.
 
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
@@ -384,11 +393,14 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 
 ### Upgrading from v0.5
 
+**Back up the database before the upgrade; going back means restoring that backup** into an empty database. There is no downgrade. Files uploaded in between are lost with it: their links answer `404`, and their bytes stay in storage, unused. Links whose files were deleted in between come back without them.
+
 Stop the old servers and workers **first**, then migrate and start. A v0.5 server that is still running cannot publish once scanning is on, and a v0.5 worker does not know the `scans` job.
 
 With Compose:
 
 ```bash
+docker compose exec -T db pg_dump -U fhost -Fc fhost > before-v0.6.dump
 git pull
 docker compose build
 docker compose stop app worker scheduler
@@ -398,7 +410,7 @@ docker compose up -d
 Scanning is on afterwards. To upgrade without it, put [`SCAN_VIRUS=off`](#turning-scanning-off) in `.env` first. Natively: stop the server and the timer (let a running pass end), set up [`clamd`](#natively-debian), run `0x0 migrate` and `0x0 policy apply`, then start the new server and timer.
 
 - Uploads answer `503` until the signatures are downloaded. Downloads work, and files that were stored before stay available while they wait to be scanned.
-- The `worker` then scans every stored file, one at a time. If it tried before the scanner was ready, it tries again within the hour. To start as soon as uploads work: `docker compose exec worker 0x0 prune --job scans`.
+- The `worker` then scans every stored file, one at a time. It keeps trying while the scanner starts; if the download takes longer than about 7 minutes, it starts within the hour, or at once with `docker compose exec worker 0x0 prune --job scans`.
 - How long it takes depends on your files and disks. Measured on one machine: 27 files per second for small files (300,000 take about 3 hours), and about 18 s for a 512 MiB file. `0x0 policy status` shows the progress; it exits `1` while files have waited for more than a day.
 - A stored file that is found infected is [blocked at once](#blocked-malware) and deleted after 30 days.
 
@@ -558,7 +570,6 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 ### v0.6 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
-- A false alarm on a refused new upload cannot be released, because the file is gone. See [blocked malware](#blocked-malware).
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.

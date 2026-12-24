@@ -111,6 +111,7 @@ limits=(
     ACCESS_UPLOAD_STARTS_PER_HOUR=61 ACCESS_UPLOAD_BYTES_PER_HOUR=3221225472
     ACCESS_UPLOADS_PER_CLIENT=5 ACCESS_UPLOADS_GLOBAL=65
     ACCESS_COSTLY_JOBS_PER_CLIENT=3 ACCESS_COSTLY_JOBS_GLOBAL=9
+    PUBLIC_MAX_BYTES=1048576
 )
 # Unset limits stay unset in the container, so the built-in defaults apply.
 for limit in "${limits[@]}"; do
@@ -172,6 +173,8 @@ dc up -d --wait --wait-timeout 300
 for limit in "${limits[@]}"; do
     [[ $(dc exec -T app printenv "${limit%%=*}") == "${limit#*=}" ]]
 done
+# The worker checks the upload size against the scan size too.
+[[ $(dc exec -T worker printenv PUBLIC_MAX_BYTES) == 1048576 ]]
 for service in migrate policy app scheduler worker; do
     cid=$(dc ps -aq "$service")
     [[ $(docker inspect -f '{{.Config.User}}' "$cid") == 10001:10001 ]]
@@ -198,6 +201,18 @@ cid=$(dc ps -q clamav)
 [[ $(docker inspect -f '{{.Config.User}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}}' "$cid") == 'clamav ["ALL"] ["no-new-privileges:true"]' ]]
 [[ $(docker inspect -f '{{json .HostConfig.PortBindings}}' "$cid") == '{}' ]]
 [[ $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$cid") == "${project}_clamav " ]]
+# FreshClam can exit for good, after a refusal by the mirror for instance. It is run again after
+# a pause, so that uploads do not stop two days later.
+clamav_runs() { # a process line that must appear within 60 s
+    for _ in $(seq 1 60); do
+        docker top "$cid" -eo pid,args | grep -qE "^ *[0-9]+ +$1" && return 0
+        sleep 1
+    done
+    return 1
+}
+clamav_runs 'freshclam '
+dc exec -T clamav sh -c 'kill $(pidof freshclam)'
+clamav_runs 'sleep 3600$'
 rc=0
 dc exec -T scheduler sh -c 'env | grep -qE "^(STORAGE|ACCESS|MAINTENANCE|SCAN)_"' || rc=$?
 [[ $rc -eq 1 ]]

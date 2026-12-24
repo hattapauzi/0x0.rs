@@ -2,7 +2,8 @@
 # Scan contract: the shipped Compose services, then two servers, one worker and a real clamd with
 # current signatures, on local and private S3 storage.
 # clamd needs about 1.1 GiB of memory.
-# The signatures stay in the Docker volume zero-scan-signatures; everything else is removed.
+# The signatures stay in the Docker volume zero-scan-signatures, or in the directory that
+# SCAN_SIGNATURES names (CI caches it); everything else is removed.
 set +x
 set -euo pipefail
 
@@ -19,7 +20,7 @@ done
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 image='clamav/clamav-debian:1.5.5@sha256:cae7b04f62d66416f2355847b4b300df1d6c18244a15cc6ec1733665eafac9a4'
-signatures=zero-scan-signatures
+signatures=${SCAN_SIGNATURES:-zero-scan-signatures}
 clamd="zero-scan-clamd-$$"
 
 tmp=$(mktemp -d)
@@ -83,12 +84,16 @@ echo "== signatures"
 # Downloaded once, and again only when they are older than a day. The server refuses
 # signatures older than 48 hours.
 docker run --rm --name "$clamd-fresh" --volume "$signatures:/var/lib/clamav" --entrypoint sh "$image" -ec '
+    # A restored cache belongs to the runner.
+    chown -R clamav:clamav /var/lib/clamav
     built() {
-        db=$(ls -t /var/lib/clamav/daily.c?d | head -n 1)
+        db=$(ls -t /var/lib/clamav/daily.c?d 2>/dev/null | head -n 1)
+        [ -n "$db" ] || { echo 0; return; }
         date -d "$(sigtool --info="$db" | sed -n "s/^Build time: //p")" +%s
     }
     if [ $(($(date +%s) - $(built))) -gt 86400 ]; then
-        freshclam --stdout
+        # A refused download is not the end while the signatures on hand are young enough.
+        freshclam --stdout || echo "freshclam failed"
     fi
     [ $(($(date +%s) - $(built))) -lt 172800 ]
 ' >"$tmp/freshclam.log" 2>&1 || {
