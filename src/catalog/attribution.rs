@@ -1,4 +1,9 @@
-use std::{fmt, net::IpAddr, str::FromStr};
+use std::{
+    fmt,
+    net::IpAddr,
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
 
 use ipnet::{IpNet, Ipv4Net};
 use sqlx::{
@@ -158,6 +163,35 @@ pub fn normalize_network_cidr(raw: &str) -> Result<IpNet, NetworkError> {
     Ok(net)
 }
 
+async fn is_client_banned<'e, E>(
+    executor: E,
+    canonical_ip: &str,
+    at: Option<DateTime<Utc>>,
+) -> Result<bool, Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let banned: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM fhost.network_bans
+             WHERE $1::inet <<= network
+               AND (expires_at IS NULL OR expires_at > COALESCE($2, clock_timestamp()))
+         )",
+    )
+    .bind(canonical_ip)
+    .bind(at)
+    .fetch_one(executor)
+    .await?;
+    Ok(banned)
+}
+
+fn checked_attribution_days(days: u32) -> Result<i32, Error> {
+    i32::try_from(days)
+        .ok()
+        .filter(|&d| (d as u32) <= MAX_CATALOG_ATTRIBUTION_DAYS)
+        .ok_or(Error::InvalidPolicy)
+}
+
 pub(super) async fn check_ban_tx(
     tx: &mut Transaction<'_, Postgres>,
     client: IpAddr,
@@ -170,18 +204,7 @@ pub(super) async fn check_ban_tx(
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?;
-    let banned: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM fhost.network_bans
-             WHERE $1::inet <<= network
-               AND (expires_at IS NULL OR expires_at > $2)
-         )",
-    )
-    .bind(&canonical)
-    .bind(now)
-    .fetch_one(&mut **tx)
-    .await?;
-    if banned {
+    if is_client_banned(&mut **tx, &canonical, Some(now)).await? {
         return Err(Error::Restricted);
     }
     Ok(())
@@ -197,10 +220,7 @@ pub(super) async fn record_creator_tx(
     if attribution_days == 0 {
         return Ok(());
     }
-    let days = i32::try_from(attribution_days)
-        .ok()
-        .filter(|&d| (d as u32) <= MAX_CATALOG_ATTRIBUTION_DAYS)
-        .ok_or(Error::InvalidPolicy)?;
+    let days = checked_attribution_days(attribution_days)?;
     let canonical = client.to_canonical().to_string();
     sqlx::query(
         "INSERT INTO fhost.link_attribution (link_id, client_ip, created_at, disclosure_until)
@@ -219,17 +239,7 @@ impl Catalog {
     /// Checks if `client` is currently banned without holding locks across upload body streaming.
     pub async fn check_network_ban(&self, client: IpAddr) -> Result<(), Error> {
         let canonical = client.to_canonical().to_string();
-        let banned: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM fhost.network_bans
-                 WHERE $1::inet <<= network
-                   AND (expires_at IS NULL OR expires_at > clock_timestamp())
-             )",
-        )
-        .bind(&canonical)
-        .fetch_one(&self.pool)
-        .await?;
-        if banned {
+        if is_client_banned(&self.pool, &canonical, None).await? {
             return Err(Error::Restricted);
         }
         Ok(())
@@ -238,13 +248,10 @@ impl Catalog {
     /// Deletes up to `batch` attribution rows past their stored disclosure deadline or older than
     /// `days` (or all rows when `days == 0`). Idempotent and never removes explicit network bans.
     pub async fn scrub_attribution(&self, days: u32, batch: u32) -> Result<u64, Error> {
-        if days > MAX_CATALOG_ATTRIBUTION_DAYS {
-            return Err(Error::InvalidPolicy);
-        }
+        let days_i32 = checked_attribution_days(days)?;
         if batch == 0 {
             return Ok(0);
         }
-        let days_i32 = days as i32;
         let batch_i64 = i64::from(batch);
 
         let mut tx = self.pool.begin().await?;
@@ -341,7 +348,11 @@ pub async fn create_network_ban(
             .map_err(|_| NetworkError::Unavailable)?
         }
         NetworkExpiry::At(ts) => {
-            if ts <= now {
+            let max_expires = SystemTime::from(now)
+                .checked_add(Duration::from_secs(MAX_BAN_DURATION_SECONDS))
+                .map(DateTime::<Utc>::from)
+                .ok_or(NetworkError::InvalidExpiry)?;
+            if ts <= now || ts > max_expires {
                 return Err(NetworkError::InvalidExpiry);
             }
             sqlx::query_scalar(
@@ -456,33 +467,29 @@ pub async fn list_network_bans(
         return Err(NetworkError::InvalidInput);
     }
 
+    let mut tx = pool.begin().await.map_err(|_| NetworkError::Unavailable)?;
+    let (actor_role, now) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
+    if !actor_role.allows(Permission::Moderate) {
+        return Err(NetworkError::Forbidden);
+    }
+
     let fetch_limit = i64::from(limit) + 1;
-    let rows = match after {
-        Some(cursor) => sqlx::query(
-            "SELECT id, network::text AS network, reason, created_by, created_at, expires_at
-             FROM fhost.network_bans
-             WHERE (expires_at IS NULL OR expires_at > clock_timestamp())
-               AND id > $1
-             ORDER BY id ASC
-             LIMIT $2",
-        )
-        .bind(cursor)
-        .bind(fetch_limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| NetworkError::Unavailable)?,
-        None => sqlx::query(
-            "SELECT id, network::text AS network, reason, created_by, created_at, expires_at
-             FROM fhost.network_bans
-             WHERE expires_at IS NULL OR expires_at > clock_timestamp()
-             ORDER BY id ASC
-             LIMIT $1",
-        )
-        .bind(fetch_limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|_| NetworkError::Unavailable)?,
-    };
+    let rows = sqlx::query(
+        "SELECT id, network::text AS network, reason, created_by, created_at, expires_at
+         FROM fhost.network_bans
+         WHERE (expires_at IS NULL OR expires_at > $1)
+           AND ($2::uuid IS NULL OR id > $2)
+         ORDER BY id ASC
+         LIMIT $3",
+    )
+    .bind(now)
+    .bind(after)
+    .bind(fetch_limit)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| NetworkError::Unavailable)?;
+
+    tx.commit().await.map_err(|_| NetworkError::Unavailable)?;
 
     let mut networks = Vec::with_capacity(rows.len().min(limit as usize));
     let mut has_more = false;
@@ -558,10 +565,8 @@ pub async fn list_network_links(
     let links = if attribution_days == 0 {
         Vec::new()
     } else {
-        let days = i32::try_from(attribution_days)
-            .ok()
-            .filter(|&d| (d as u32) <= MAX_CATALOG_ATTRIBUTION_DAYS)
-            .ok_or(NetworkError::InvalidInput)?;
+        let days =
+            checked_attribution_days(attribution_days).map_err(|_| NetworkError::InvalidInput)?;
         let rows = sqlx::query(
             "SELECT l.id, l.extension, l.canonical_name, l.state, l.restricted, l.expires_at, la.created_at
              FROM fhost.link_attribution la

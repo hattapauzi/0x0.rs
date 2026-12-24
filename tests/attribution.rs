@@ -23,10 +23,13 @@ use tokio::{
 };
 use uuid::Uuid;
 use zero_host::{
-    catalog::{CanonicalName, Catalog, Error, FileFacts, Limits, Staged, UploadContext},
+    catalog::{
+        CanonicalName, Catalog, Error, FileFacts, Limits, NetworkError, NetworkExpiry, Staged,
+        UploadContext, attribution,
+    },
     limits::rate_network,
     retention::Retention,
-    staff::{AuditAction, Role, Secret, Staff, TokenScope},
+    staff::{AccountUpdate, AuditAction, AuditReason, Role, Secret, Staff, TokenScope},
 };
 
 const FIXED: Retention = Retention::Fixed { days: 10 };
@@ -1472,4 +1475,138 @@ async fn network_links_bounded_and_boundary_isolated(pool: PgPool) {
     assert_eq!(audit_count, 1);
 
     let _ = catalog;
+}
+
+#[sqlx::test]
+async fn list_network_bans_revalidates_principal_and_bounds_expiry_at(pool: PgPool) {
+    let staff = Staff::new(pool.clone());
+    let admin_id = staff
+        .bootstrap("admin", Secret::new("admin-secret-123".into()))
+        .await
+        .unwrap();
+    let replica = spawn_replica(&pool, &[]).await;
+    let (cookie, csrf) = login(replica.admin_addr, "admin", "admin-secret-123").await;
+    let cookie_hdr = format!("__Host-0x0={cookie}");
+
+    let limiter = zero_host::limits::Limiter::new(pool.clone(), Default::default());
+    let mod_summary = staff
+        .create_account(
+            &staff
+                .login(
+                    &limiter,
+                    Ipv4Addr::LOCALHOST.into(),
+                    "admin",
+                    Secret::new("admin-secret-123".into()),
+                )
+                .await
+                .unwrap()
+                .principal,
+            "mod_list",
+            Role::Moderator,
+            Secret::new("mod-secret-12345".into()),
+        )
+        .await
+        .unwrap();
+    let mod_principal = staff
+        .login(
+            &limiter,
+            Ipv4Addr::LOCALHOST.into(),
+            "mod_list",
+            Secret::new("mod-secret-12345".into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+
+    // Valid principal can list directly via the library boundary.
+    assert!(
+        attribution::list_network_bans(&pool, &mod_principal, None, 100)
+            .await
+            .is_ok()
+    );
+
+    // Revoking the session via logout must immediately reject list_network_bans at the library boundary.
+    staff.logout(&mod_principal).await.unwrap();
+    assert_eq!(
+        attribution::list_network_bans(&pool, &mod_principal, None, 100)
+            .await
+            .unwrap_err(),
+        NetworkError::Unauthenticated
+    );
+
+    // Disabling an account must also immediately reject a previously held Principal.
+    let mod_principal2 = staff
+        .login(
+            &limiter,
+            Ipv4Addr::LOCALHOST.into(),
+            "mod_list",
+            Secret::new("mod-secret-12345".into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+    let admin_principal = staff
+        .login(
+            &limiter,
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            Secret::new("admin-secret-123".into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+    staff
+        .update_account(
+            &admin_principal,
+            mod_summary.id,
+            AccountUpdate {
+                role: None,
+                enabled: Some(false),
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attribution::list_network_bans(&pool, &mod_principal2, None, 100)
+            .await
+            .unwrap_err(),
+        NetworkError::Unauthenticated
+    );
+
+    // NetworkExpiry::At exceeding MAX_BAN_DURATION_SECONDS returns InvalidExpiry (422), never 503.
+    let far_future = DateTime::<Utc>::from(
+        std::time::SystemTime::now()
+            + Duration::from_secs(attribution::MAX_BAN_DURATION_SECONDS + 3600),
+    );
+    assert_eq!(
+        attribution::create_network_ban(
+            &pool,
+            &admin_principal,
+            "198.51.100.0/24",
+            AuditReason::Abuse,
+            NetworkExpiry::At(far_future),
+        )
+        .await
+        .unwrap_err(),
+        NetworkError::InvalidExpiry
+    );
+
+    let extreme_http = send_raw(
+        replica.admin_addr,
+        "POST",
+        "/api/v1/networks",
+        &[
+            ("Host", STAFF_HOST),
+            ("Origin", STAFF_ORIGIN),
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie_hdr),
+            ("X-CSRF-Token", &csrf),
+        ],
+        br#"{"network":"198.51.100.0/24","expires_at":"9999-12-31T23:59:59Z"}"#,
+    )
+    .await;
+    assert_eq!(extreme_http.status, 422);
+
+    let _ = admin_id;
 }
