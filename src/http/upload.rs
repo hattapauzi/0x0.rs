@@ -5,6 +5,7 @@ use axum::{
 };
 use zero_host::{
     catalog::{ByteClass, Error as CatalogError, InspectError},
+    limits::{Class, LimitError, Permit, RateKey},
     media,
     names::{NameError, canonicalize},
     storage::Scratch,
@@ -12,6 +13,7 @@ use zero_host::{
 
 use super::{
     PublicState,
+    client::ClientIp,
     errors::{PublicError, Surface},
     multipart,
 };
@@ -24,6 +26,8 @@ pub enum UploadError {
     TooLarge,
     UnsupportedMedia,
     Empty,
+    RateLimited(u32),
+    Saturated(u32),
     Unavailable,
 }
 
@@ -36,8 +40,26 @@ impl UploadError {
             Self::TooLarge => PublicError::PayloadTooLarge("payload too large"),
             Self::UnsupportedMedia => PublicError::UnsupportedMediaType("unsupported media type"),
             Self::Empty => PublicError::UnprocessableEntity("empty file"),
+            Self::RateLimited(retry_after) => {
+                PublicError::RateLimited("too many requests", retry_after)
+            }
+            Self::Saturated(retry_after) => {
+                PublicError::Unavailable("service unavailable", retry_after)
+            }
             Self::Unavailable => PublicError::Unavailable("service unavailable", 1),
         }
+    }
+}
+
+pub(super) fn map_limit_error(err: LimitError) -> UploadError {
+    match err {
+        LimitError::ClientRateLimited { retry_after_secs } => {
+            UploadError::RateLimited(retry_after_secs)
+        }
+        LimitError::GlobalSaturated { retry_after_secs } => {
+            UploadError::Saturated(retry_after_secs)
+        }
+        LimitError::Unavailable => UploadError::Unavailable,
     }
 }
 
@@ -52,8 +74,49 @@ pub async fn upload(State(state): State<PublicState>, request: Request) -> Respo
 }
 
 async fn handle_upload(state: PublicState, request: Request) -> Result<Response, UploadError> {
+    let ClientIp(ip) = request
+        .extensions()
+        .get::<ClientIp>()
+        .copied()
+        .ok_or(UploadError::Unavailable)?;
+
     let boundary = multipart::parse_boundary(request.headers())?;
-    let (staged, raw_filename) = multipart::receive(request.into_body(), &boundary, &state).await?;
+
+    // Enforce declared body size cap (413) before charging rate quota (429).
+    if let Some(len) = request.headers().get(header::CONTENT_LENGTH) {
+        let text = len.to_str().map_err(|_| UploadError::BadRequest)?;
+        let declared: u64 = text.trim().parse().map_err(|_| UploadError::BadRequest)?;
+        if declared
+            > state
+                .settings
+                .max_bytes
+                .saturating_add(multipart::MAX_FRAMING_BYTES)
+        {
+            return Err(UploadError::TooLarge);
+        }
+    }
+
+    let key = RateKey::client(ip);
+    let mut permit = state
+        .limiter
+        .reserve(key.clone(), Class::Upload)
+        .await
+        .map_err(map_limit_error)?;
+
+    let result = run_upload(&state, request, &boundary, &key, &mut permit).await;
+    let _ = permit.release().await;
+    result
+}
+
+async fn run_upload(
+    state: &PublicState,
+    request: Request,
+    boundary: &str,
+    key: &RateKey,
+    permit: &mut Permit,
+) -> Result<Response, UploadError> {
+    let (staged, raw_filename) =
+        multipart::receive(request.into_body(), boundary, state, Some(permit)).await?;
 
     let mut facts = state
         .catalog
@@ -78,27 +141,42 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
     if let ByteClass::Format(token) = &facts.class
         && media::is_media_format_token(token)
         && media::extension_matches_format(name.extension(), token)
-        && let Ok(stream) = state.catalog.staged_stream(&staged).await
-        && let Ok(mut scratch) = Scratch::materialize(
-            state.settings.scratch_dir(),
-            stream,
-            state.settings.max_bytes,
-        )
-        .await
     {
-        match media::validate_with(&mut scratch, &facts, &state.media_config).await {
-            Ok(media_facts) => {
-                facts.media = Some(media_facts);
-                state
-                    .catalog
-                    .save_staged_facts(&staged, &facts)
-                    .await
-                    .map_err(|_| UploadError::Unavailable)?;
+        let token = token.clone();
+        let work_permit = state
+            .limiter
+            .reserve(key.clone(), Class::ExpensiveWork)
+            .await
+            .map_err(map_limit_error)?;
+
+        let validation = async {
+            if let Ok(stream) = state.catalog.staged_stream(&staged).await
+                && let Ok(mut scratch) = Scratch::materialize(
+                    state.settings.scratch_dir(),
+                    stream,
+                    state.settings.max_bytes,
+                )
+                .await
+            {
+                match media::validate_with(&mut scratch, &facts, &state.media_config).await {
+                    Ok(media_facts) => {
+                        facts.media = Some(media_facts);
+                        state
+                            .catalog
+                            .save_staged_facts(&staged, &facts)
+                            .await
+                            .map_err(|_| UploadError::Unavailable)?;
+                    }
+                    Err(err) => {
+                        tracing::warn!(format = %token, reason = %err, "media validation failed; storing as attachment only");
+                    }
+                }
             }
-            Err(err) => {
-                tracing::warn!(format = %token, reason = %err, "media validation failed; storing as attachment only");
-            }
+            Ok::<(), UploadError>(())
         }
+        .await;
+        let _ = work_permit.release().await;
+        validation?;
     }
 
     let link = state

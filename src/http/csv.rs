@@ -7,6 +7,7 @@ use axum::{
 use zero_host::{
     catalog::Resolved,
     csv::{CsvCache, CsvError, CsvIndex, CsvQuery},
+    limits::{Class, LimitError, RateKey},
 };
 
 use super::{
@@ -15,6 +16,7 @@ use super::{
 };
 use crate::http::{
     PublicState,
+    client::ClientIp,
     errors::{PublicError, Surface},
     headers,
 };
@@ -145,39 +147,86 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
 
     let etag = headers::etag(&resolved.cache_version, Surface::Csv, &query.etag_variant());
 
-    // Step 4: Look up opaque generation/revision cache; on miss acquire one of
-    // the 2 per-worker indexer permits before reading object bytes.
+    // Step 4: Look up opaque generation/revision cache; only on cache miss reserve
+    // a shared ExpensiveWork permit and acquire a per-worker indexer permit.
     let index = match cache.get(&resolved.cache_version, resolved.facts.revision) {
         Some(index) => index,
         None => {
-            let Some(_permit) = cache.try_acquire_indexer() else {
-                return error_response(
-                    PublicError::Unavailable("csv indexer busy", BUSY_RETRY_AFTER_SECS),
-                    accept,
-                    Surface::Csv,
-                    is_head,
-                );
+            let Some(&ClientIp(ip)) = head.extensions.get::<ClientIp>() else {
+                return error_response(PublicError::Integrity, accept, Surface::Csv, is_head);
             };
-            let opened = match state.catalog.open_resolved(&resolved, None).await {
-                Ok(opened) => opened,
-                Err(err) => return map_catalog_error(err, accept, Surface::Csv, is_head),
-            };
-            let built = match CsvIndex::build(
-                opened.stream,
-                cache.scratch_root(),
-                state.settings.max_bytes,
-            )
-            .await
+            let work_permit = match state
+                .limiter
+                .reserve(RateKey::client(ip), Class::ExpensiveWork)
+                .await
             {
-                Ok(built) => std::sync::Arc::new(built),
-                Err(err) => return map_csv_error(err, accept, is_head),
+                Ok(permit) => permit,
+                Err(LimitError::ClientRateLimited { retry_after_secs }) => {
+                    return error_response(
+                        PublicError::RateLimited("too many requests", retry_after_secs),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
+                Err(LimitError::GlobalSaturated { retry_after_secs }) => {
+                    return error_response(
+                        PublicError::Unavailable("csv indexer busy", retry_after_secs),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
+                Err(LimitError::Unavailable) => {
+                    return error_response(
+                        PublicError::Unavailable(
+                            "service temporarily unavailable",
+                            BUSY_RETRY_AFTER_SECS,
+                        ),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
             };
-            cache.insert(
-                resolved.cache_version.clone(),
-                resolved.facts.revision,
-                std::sync::Arc::clone(&built),
-            );
-            built
+
+            let built_res = async {
+                let Some(_permit) = cache.try_acquire_indexer() else {
+                    return Err(error_response(
+                        PublicError::Unavailable("csv indexer busy", BUSY_RETRY_AFTER_SECS),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    ));
+                };
+                let opened = match state.catalog.open_resolved(&resolved, None).await {
+                    Ok(opened) => opened,
+                    Err(err) => return Err(map_catalog_error(err, accept, Surface::Csv, is_head)),
+                };
+                let built = match CsvIndex::build(
+                    opened.stream,
+                    cache.scratch_root(),
+                    state.settings.max_bytes,
+                )
+                .await
+                {
+                    Ok(built) => std::sync::Arc::new(built),
+                    Err(err) => return Err(map_csv_error(err, accept, is_head)),
+                };
+                cache.insert(
+                    resolved.cache_version.clone(),
+                    resolved.facts.revision,
+                    std::sync::Arc::clone(&built),
+                );
+                Ok(built)
+            }
+            .await;
+
+            let _ = work_permit.release().await;
+            match built_res {
+                Ok(built) => built,
+                Err(resp) => return resp,
+            }
         }
     };
 

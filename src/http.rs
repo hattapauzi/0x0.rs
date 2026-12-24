@@ -29,6 +29,7 @@ use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use zero_host::{
     catalog::Catalog,
     csv::CsvCache,
+    limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
 };
 
@@ -46,11 +47,14 @@ pub struct PublicState {
     pub access: Arc<AccessSettings>,
     pub media_config: Arc<SandboxConfig>,
     pub poster_cache: PosterCache,
+    pub limiter: Limiter,
 }
 
 #[cfg(test)]
 impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
+        let access = AccessSettings::default();
+        let limiter = Limiter::new(catalog.pool().clone(), access.limit_config());
         Self {
             catalog,
             media_config: Arc::new(SandboxConfig::with_socket_and_scratch(
@@ -59,8 +63,9 @@ impl PublicState {
                 settings.scratch_dir().to_path_buf(),
             )),
             settings,
-            access: Arc::default(),
+            access: Arc::new(access),
             poster_cache: PosterCache::default(),
+            limiter,
         }
     }
 }

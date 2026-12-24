@@ -16,13 +16,15 @@ const STAFF_ORIGIN_GUIDANCE: &str = "access: staff_origin must be a normalized H
 const PROXIES_GUIDANCE: &str = "access: trusted_proxies must list IP addresses or CIDR networks without host bits, separated by commas";
 
 /// Client-address trust, private staff origin and abuse-control limits.
-// Several settings are read by the staff API and abuse controls of later v0.4 tasks.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct AccessSettings {
     pub trusted_proxies: Vec<IpNet>,
+    // Read by the private staff API and attribution tasks (Tasks 3-5).
+    #[allow(dead_code)]
     pub staff_origin: Option<String>,
+    #[allow(dead_code)]
     pub development: bool,
+    #[allow(dead_code)]
     pub attribution_days: u32,
     pub login_attempts: u32,
     pub login_window_minutes: u32,
@@ -146,6 +148,22 @@ impl AccessSettings {
             ));
         }
         Ok(())
+    }
+
+    /// Builds shared rate-limiter configuration from validated `[access]` settings.
+    pub fn limit_config(&self) -> zero_host::limits::LimitConfig {
+        zero_host::limits::LimitConfig {
+            login_attempts: self.login_attempts,
+            login_window: std::time::Duration::from_secs(u64::from(self.login_window_minutes) * 60),
+            account_login_attempts: self.account_login_attempts,
+            upload_starts_per_hour: self.upload_starts_per_hour,
+            upload_bytes_per_hour: self.upload_bytes_per_hour,
+            uploads_per_client: self.uploads_per_client,
+            uploads_global: self.uploads_global,
+            costly_jobs_per_client: self.costly_jobs_per_client,
+            costly_jobs_global: self.costly_jobs_global,
+            ..zero_host::limits::LimitConfig::default()
+        }
     }
 }
 

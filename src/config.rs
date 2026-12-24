@@ -23,6 +23,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long, global = true)]
+    database_max_connections: Option<u32>,
+    #[arg(long, global = true)]
     public_bind: Option<String>,
     #[arg(long, global = true)]
     admin_bind: Option<String>,
@@ -123,6 +125,7 @@ pub struct Settings {
     pub public_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub database: PgConnectOptions,
+    pub database_max_connections: u32,
     pub public: PublicSettings,
     pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
@@ -171,6 +174,7 @@ struct MediaFileConfig {
 #[serde(deny_unknown_fields)]
 struct DatabaseConfig {
     url: Option<String>,
+    max_connections: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -232,6 +236,11 @@ impl Settings {
             lookup("DATABASE_URL_FILE"),
             file.database.url,
         )?;
+        let database_max_connections = load_max_connections(
+            cli.database_max_connections,
+            lookup("DATABASE_MAX_CONNECTIONS"),
+            file.database.max_connections,
+        )?;
         let public = public::load_public(cli, file.public, file.storage, &lookup)?;
         let access =
             access::load_access(cli, file.access, &lookup, &public.origin, public.max_bytes)?;
@@ -253,6 +262,7 @@ impl Settings {
             public_bind,
             admin_bind,
             database,
+            database_max_connections,
             public,
             access,
             media_sandbox_socket,
@@ -316,6 +326,28 @@ fn load_database(
         return Err(INVALID_URI);
     }
     uri.parse().map_err(|_| INVALID_URI)
+}
+
+fn load_max_connections(
+    cli: Option<u32>,
+    env: Option<String>,
+    file: Option<u32>,
+) -> Result<u32, ConfigError> {
+    const GUIDANCE: &str = "database: max_connections must be between 1 and 4096";
+    let value = match (cli, env) {
+        (Some(v), _) => v,
+        (None, Some(raw)) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ConfigError(GUIDANCE));
+            }
+            raw.parse().map_err(|_| ConfigError(GUIDANCE))?
+        }
+        (None, None) => file.unwrap_or(crate::db::DEFAULT_MAX_CONNECTIONS),
+    };
+    if !(1..=4096).contains(&value) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(value)
 }
 
 fn parse_bind(value: &str, guidance: &'static str) -> Result<SocketAddr, ConfigError> {
@@ -910,6 +942,52 @@ mod tests {
             assert!(
                 err.is_err(),
                 "should reject non-loopback HTTP {remote_http}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_max_connections_precedence_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let default = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(
+            default.database_max_connections,
+            crate::db::DEFAULT_MAX_CONNECTIONS
+        );
+        assert!(default.database_max_connections > 5);
+
+        fs::write(&path, "[database]\nmax_connections = 16\n").unwrap();
+        let from_toml = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(from_toml.database_max_connections, 16);
+
+        let from_env = load(&path, &["check"], |key| match key {
+            "DATABASE_MAX_CONNECTIONS" => Some("48".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(from_env.database_max_connections, 48);
+
+        let from_cli = load(
+            &path,
+            &["--database-max-connections", "64", "check"],
+            |key| match key {
+                "DATABASE_MAX_CONNECTIONS" => Some("invalid".into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.database_max_connections, 64);
+
+        for bad in ["0", "4097", "abc", ""] {
+            assert!(
+                load(&path, &["check"], |key| match key {
+                    "DATABASE_MAX_CONNECTIONS" => Some(bad.into()),
+                    _ => fixture_database(key),
+                })
+                .is_err(),
+                "expected error for {bad:?}"
             );
         }
     }

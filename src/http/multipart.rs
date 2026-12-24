@@ -19,6 +19,7 @@ use tokio::{
 };
 use zero_host::{
     catalog::{Catalog, Limits, Staged},
+    limits::Permit,
     storage::{ByteStream, StoreError},
 };
 
@@ -120,21 +121,34 @@ pub async fn receive(
     body: Body,
     boundary: &str,
     state: &PublicState,
+    permit: Option<&mut Permit>,
 ) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
-    receive_with_limits(
+    receive_with_limits_and_permit(
         body,
         boundary,
         &state.catalog,
         MultipartLimits::for_state(state),
+        permit,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn receive_with_limits(
     body: Body,
     boundary: &str,
     catalog: &Catalog,
     limits: MultipartLimits,
+) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
+    receive_with_limits_and_permit(body, boundary, catalog, limits, None).await
+}
+
+pub(crate) async fn receive_with_limits_and_permit(
+    body: Body,
+    boundary: &str,
+    catalog: &Catalog,
+    limits: MultipartLimits,
+    permit: Option<&mut Permit>,
 ) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
     if !is_valid_boundary(boundary.as_bytes()) {
         return Err(UploadError::BadRequest);
@@ -163,7 +177,9 @@ pub(crate) async fn receive_with_limits(
         Some(catalog.stage(input).await)
     };
 
-    let parse_fut = parse_single_file(body, boundary, limits, deadline, tx, start_tx, &eof_ok);
+    let parse_fut = parse_single_file(
+        body, boundary, limits, deadline, tx, start_tx, &eof_ok, permit,
+    );
 
     tokio::pin!(stage_fut);
     tokio::pin!(parse_fut);
@@ -214,6 +230,7 @@ fn map_stage_error(err: zero_host::catalog::Error) -> UploadError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn parse_single_file(
     body: Body,
     boundary: &str,
@@ -222,6 +239,7 @@ async fn parse_single_file(
     tx: mpsc::Sender<Bytes>,
     start_tx: oneshot::Sender<()>,
     eof_ok: &AtomicBool,
+    permit: Option<&mut Permit>,
 ) -> Result<Option<Vec<u8>>, UploadError> {
     let mut reader = Parser {
         body,
@@ -231,6 +249,7 @@ async fn parse_single_file(
         payload_bytes: 0,
         tx: Some(tx),
         start_tx: Some(start_tx),
+        permit,
     };
 
     let open = format!("--{boundary}").into_bytes();
@@ -260,7 +279,7 @@ async fn parse_single_file(
     Ok(raw_filename)
 }
 
-struct Parser {
+struct Parser<'a> {
     body: Body,
     limits: MultipartLimits,
     deadline: Instant,
@@ -268,9 +287,10 @@ struct Parser {
     payload_bytes: u64,
     tx: Option<mpsc::Sender<Bytes>>,
     start_tx: Option<oneshot::Sender<()>>,
+    permit: Option<&'a mut Permit>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn add_framing(&mut self, count: usize) -> Result<(), UploadError> {
         self.framing_bytes = self
             .framing_bytes
@@ -289,6 +309,13 @@ impl Parser {
             .checked_add(chunk.len() as u64)
             .filter(|&total| total <= self.limits.max_payload)
             .ok_or(UploadError::TooLarge)?;
+
+        if let Some(permit) = self.permit.as_deref_mut() {
+            permit
+                .charge(chunk.len() as u64)
+                .await
+                .map_err(super::upload::map_limit_error)?;
+        }
 
         if let Some(start_tx) = self.start_tx.take() {
             let _ = start_tx.send(());

@@ -16,6 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     catalog::{ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved},
+    limits::{Class, LimitError, Limiter, RateKey},
     storage::Scratch,
 };
 use sandbox::{SandboxConfig, VideoFormat};
@@ -50,6 +51,8 @@ pub enum MediaError {
     TooLarge,
     Timeout,
     Busy,
+    RateLimited(u32),
+    Saturated(u32),
     SandboxUnavailable,
     Restricted,
     NotFound,
@@ -65,6 +68,8 @@ impl fmt::Display for MediaError {
             Self::TooLarge => "media exceeds resource limits",
             Self::Timeout => "media job timed out",
             Self::Busy => "media worker busy",
+            Self::RateLimited(_) => "media rate limit exceeded",
+            Self::Saturated(_) => "media capacity saturated",
             Self::SandboxUnavailable => "media sandbox unavailable",
             Self::Restricted => "media restricted",
             Self::NotFound => "media not found",
@@ -393,6 +398,18 @@ pub async fn poster_with(
     cache: &PosterCache,
     scratch_root: &Path,
 ) -> Result<Bytes, MediaError> {
+    poster_with_limiter(file, catalog, config, cache, scratch_root, None).await
+}
+
+/// Extract or return a cached JPEG poster, gating only cache misses with `admission`.
+pub async fn poster_with_limiter(
+    file: &Resolved,
+    catalog: &Catalog,
+    config: &SandboxConfig,
+    cache: &PosterCache,
+    scratch_root: &Path,
+    admission: Option<(&Limiter, RateKey)>,
+) -> Result<Bytes, MediaError> {
     if !is_validated_video(file) {
         return Err(MediaError::Unsupported);
     }
@@ -403,6 +420,7 @@ pub async fn poster_with(
     let key: CacheKey = (file.cache_version.clone(), file.facts.revision);
 
     // Check cache FIRST, then re-verify authorization + backing object existence on EVERY hit.
+    // Cache hits never write rate rows.
     let cached = cache
         .inner
         .lock()
@@ -422,6 +440,42 @@ pub async fn poster_with(
         }
     }
 
+    let work_permit = if let Some((limiter, rate_key)) = admission {
+        Some(
+            limiter
+                .reserve(rate_key, Class::ExpensiveWork)
+                .await
+                .map_err(|err| match err {
+                    LimitError::ClientRateLimited { retry_after_secs } => {
+                        MediaError::RateLimited(retry_after_secs)
+                    }
+                    LimitError::GlobalSaturated { retry_after_secs } => {
+                        MediaError::Saturated(retry_after_secs)
+                    }
+                    LimitError::Unavailable => MediaError::Unavailable,
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let result =
+        extract_poster_uncached(file, catalog, config, cache, scratch_root, format, key).await;
+    if let Some(permit) = work_permit {
+        let _ = permit.release().await;
+    }
+    result
+}
+
+async fn extract_poster_uncached(
+    file: &Resolved,
+    catalog: &Catalog,
+    config: &SandboxConfig,
+    cache: &PosterCache,
+    scratch_root: &Path,
+    format: VideoFormat,
+    key: CacheKey,
+) -> Result<Bytes, MediaError> {
     // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
     let _permit = Arc::clone(&cache.slots)
         .try_acquire_owned()
@@ -448,4 +502,112 @@ pub async fn poster_with(
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, jpeg.clone());
     Ok(jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use futures_util::{StreamExt, stream};
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::{
+        catalog::{ByteKind, CanonicalName, Limits},
+        limits::LimitConfig,
+        retention::Retention,
+        storage::Store,
+    };
+
+    #[sqlx::test]
+    async fn poster_cache_hit_skips_limiter_and_miss_gates_on_expensive_work(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::local(&data).unwrap();
+        let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+        let staged = catalog
+            .stage(stream::iter([Ok(Bytes::from_static(b"video-bytes"))]).boxed())
+            .await
+            .unwrap();
+        let link = catalog
+            .publish(
+                staged,
+                CanonicalName::new("clip.mp4", ".mp4"),
+                ByteKind::Binary,
+                Retention::Fixed { days: 10 },
+            )
+            .await
+            .unwrap();
+
+        // Mark generation_facts as a validated mp4 video so is_validated_video passes.
+        sqlx::query(
+            "INSERT INTO fhost.generation_facts
+             (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms)
+             SELECT generation, 1, 'binary', 'mp4', 'video', 640, 360, 1000
+             FROM fhost.payloads WHERE digest = (SELECT digest FROM fhost.links WHERE id = $1)",
+        )
+        .bind(&link.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resolved = catalog.resolve(&format!("{}.mp4", link.id)).await.unwrap();
+        let cfg = SandboxConfig::with_socket_and_scratch(
+            Some(dir.path().join("missing-sandbox.sock")),
+            1024,
+            dir.path().join("scratch"),
+        );
+        let cache = PosterCache::default();
+        let limiter = Limiter::new(
+            pool.clone(),
+            LimitConfig {
+                costly_jobs_per_client: 1,
+                costly_jobs_global: 2,
+                ..LimitConfig::default()
+            },
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
+
+        // Populate cache directly, then occupy the client's sole ExpensiveWork slot.
+        let key: CacheKey = (resolved.cache_version.clone(), resolved.facts.revision);
+        let sentinel = Bytes::from_static(b"\xff\xd8\xff\xd9");
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .insert(key.clone(), sentinel.clone());
+        let held = limiter
+            .reserve(RateKey::client(ip), Class::ExpensiveWork)
+            .await
+            .unwrap();
+
+        // Cache hit must succeed WITHOUT writing rate rows or checking ExpensiveWork admission.
+        let hit = poster_with_limiter(
+            &resolved,
+            &catalog,
+            &cfg,
+            &cache,
+            dir.path(),
+            Some((&limiter, RateKey::client(ip))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit, sentinel);
+
+        // Cache miss while slot is held must fail with RateLimited (429), not hit sandbox.
+        cache.inner.lock().unwrap().remove(&key);
+        let miss = poster_with_limiter(
+            &resolved,
+            &catalog,
+            &cfg,
+            &cache,
+            dir.path(),
+            Some((&limiter, RateKey::client(ip))),
+        )
+        .await;
+        assert!(matches!(miss, Err(MediaError::RateLimited(_))), "{miss:?}");
+
+        held.release().await.unwrap();
+    }
 }

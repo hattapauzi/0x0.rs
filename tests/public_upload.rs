@@ -58,11 +58,12 @@ async fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
-async fn spawn_server(
+async fn spawn_server_with_env(
     pool: &PgPool,
     origin: &str,
     max_bytes: u64,
     retention: &str,
+    extra_env: &[(&str, &str)],
 ) -> (Server, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("data");
@@ -101,6 +102,7 @@ async fn spawn_server(
     ])
     .env_clear()
     .env("DATABASE_URL", db_url)
+    .envs(extra_env.iter().copied())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
 
@@ -114,6 +116,15 @@ async fn spawn_server(
         },
         root,
     )
+}
+
+async fn spawn_server(
+    pool: &PgPool,
+    origin: &str,
+    max_bytes: u64,
+    retention: &str,
+) -> (Server, std::path::PathBuf) {
+    spawn_server_with_env(pool, origin, max_bytes, retention, &[]).await
 }
 
 async fn wait_ready(admin_addr: SocketAddr) {
@@ -555,4 +566,97 @@ async fn bounded_form(pool: PgPool) {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     assert_eq!(parse_http_response(&raw).status, 404);
+}
+
+#[sqlx::test]
+async fn unknown_length(pool: PgPool) {
+    let origin = "https://files.example.test";
+    let (server, _root) = spawn_server_with_env(
+        &pool,
+        origin,
+        64,
+        "dynamic",
+        &[("ACCESS_UPLOAD_BYTES_PER_HOUR", "64")],
+    )
+    .await;
+    let ct = format!("multipart/form-data; boundary={BOUNDARY}");
+
+    // 1. Upload 40 bytes cleanly (24 bytes of hourly quota remain).
+    let first_body = multipart_file("first.txt", &[b'a'; 40]);
+    let first_req = build_chunked_post("files.example.test", &ct, &[&first_body]);
+    let first_resp = send_raw_request(server.public_addr, &first_req).await;
+    assert_eq!(first_resp.status, 200);
+    let url = std::str::from_utf8(&first_resp.body).unwrap().trim();
+    let path = url.strip_prefix(origin).expect("url starts with origin");
+
+    // 2. Normal cached/ordinary GET writes no rate row (note bytes_before == bytes_after).
+    let before_windows: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(starts + bytes), 0)::bigint FROM fhost.rate_windows",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let get_req =
+        format!("GET {path} HTTP/1.1\r\nHost: files.example.test\r\nConnection: close\r\n\r\n");
+    let get_resp = send_raw_request(server.public_addr, get_req.as_bytes()).await;
+    assert_eq!(get_resp.status, 200);
+    let after_windows: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(starts + bytes), 0)::bigint FROM fhost.rate_windows",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        before_windows, after_windows,
+        "normal GET must write no rate row"
+    );
+
+    // 3. Unknown-length chunked upload of 40 bytes exceeds the 64-byte quota -> 429 + Retry-After,
+    //    and MUST NOT publish a second link.
+    let second_body = multipart_file("second.txt", &[b'b'; 40]);
+    let chunks: Vec<&[u8]> = second_body.chunks(8).collect();
+    let second_req = build_chunked_post("files.example.test", &ct, &chunks);
+    let second_resp = send_raw_request(server.public_addr, &second_req).await;
+    assert_eq!(
+        second_resp.status,
+        429,
+        "expected 429, got {} body={}",
+        second_resp.status,
+        String::from_utf8_lossy(&second_resp.body)
+    );
+    let retry_after: u32 = second_resp
+        .header("retry-after")
+        .expect("429 must include Retry-After")
+        .parse()
+        .expect("numeric Retry-After");
+    assert!(retry_after >= 1);
+    assert_eq!(second_resp.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        link_count(&pool).await,
+        1,
+        "rejected upload must not publish"
+    );
+
+    // 4. Oversized file still returns 413 (not 429), even when remaining quota is tiny.
+    let huge_body = multipart_file("huge.txt", &[b'c'; 65]);
+    let huge_req = build_fixed_post("files.example.test", &ct, &huge_body);
+    let huge_resp = send_raw_request(server.public_addr, &huge_req).await;
+    assert_eq!(
+        huge_resp.status, 413,
+        "oversized payload must preserve 413 precedence"
+    );
+    assert_eq!(link_count(&pool).await, 1);
+
+    // Declared huge Content-Length also returns 413 even after quota is exhausted.
+    let mut big_cl_req = format!(
+        "POST / HTTP/1.1\r\nHost: files.example.test\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        64 + 1024 * 1024 + 1
+    )
+    .into_bytes();
+    big_cl_req.extend_from_slice(b"ignored");
+    let big_cl_resp = send_raw_request(server.public_addr, &big_cl_req).await;
+    assert_eq!(
+        big_cl_resp.status, 413,
+        "oversized declared Content-Length must return 413"
+    );
 }

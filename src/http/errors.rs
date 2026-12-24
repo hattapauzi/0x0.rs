@@ -22,6 +22,7 @@ pub enum PublicError {
     UriTooLong,
     UnsupportedMediaType(&'static str),
     UnprocessableEntity(&'static str),
+    RateLimited(&'static str, u32),
     Unavailable(&'static str, u32),
     NotFound,
     Restricted,
@@ -66,6 +67,7 @@ impl PublicError {
                 "Unprocessable Entity",
                 msg,
             ),
+            Self::RateLimited(msg, _) => (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests", msg),
             Self::Unavailable(msg, _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable", msg)
             }
@@ -101,7 +103,7 @@ impl PublicError {
             .header("x-robots-tag", "noindex");
 
         match self {
-            Self::Unavailable(_, retry_after) => {
+            Self::RateLimited(_, retry_after) | Self::Unavailable(_, retry_after) => {
                 builder = builder.header(header::RETRY_AFTER, retry_after.to_string());
             }
             Self::RangeNotSatisfiable { size } => {

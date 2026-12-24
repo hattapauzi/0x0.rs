@@ -8,11 +8,13 @@ use axum::{
 use futures_util::TryStreamExt;
 use zero_host::{
     catalog::Resolved,
+    limits::RateKey,
     media::{self, MediaError},
 };
 
 use super::{
     PublicState,
+    client::ClientIp,
     errors::{PublicError, Surface},
     files,
     headers::{self, RangeError},
@@ -114,6 +116,7 @@ pub async fn serve_raw(
 }
 
 pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> Response {
+    let client_ip = head.extensions.get::<ClientIp>().copied();
     let method = head.method;
     let req_headers = head.headers;
     let accept = req_headers.get(header::ACCEPT);
@@ -152,18 +155,29 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
         return files::map_catalog_error(err, accept, Surface::Poster, is_head);
     }
 
-    let jpeg = match media::poster_with(
+    let Some(ClientIp(ip)) = client_ip else {
+        return files::error_response(PublicError::Integrity, accept, Surface::Poster, is_head);
+    };
+
+    let jpeg = match media::poster_with_limiter(
         &resolved,
         &state.catalog,
         &state.media_config,
         &state.poster_cache,
         state.settings.scratch_dir(),
+        Some((&state.limiter, RateKey::client(ip))),
     )
     .await
     {
         Ok(bytes) => bytes,
         Err(err) => {
             let public_err = match err {
+                MediaError::RateLimited(retry_after) => {
+                    PublicError::RateLimited("too many requests", retry_after)
+                }
+                MediaError::Saturated(retry_after) => {
+                    PublicError::Unavailable("poster service temporarily unavailable", retry_after)
+                }
                 MediaError::Busy | MediaError::SandboxUnavailable | MediaError::Unavailable => {
                     PublicError::Unavailable(
                         "poster service temporarily unavailable",

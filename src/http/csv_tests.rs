@@ -439,7 +439,10 @@ async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPo
         ))
         .body(Body::empty())
         .unwrap();
-    let (busy_parts, _) = busy_req.into_parts();
+    let (mut busy_parts, _) = busy_req.into_parts();
+    busy_parts
+        .extensions
+        .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
     let busy_resp = csv::serve(
         &state,
         &busy_cache,
@@ -459,7 +462,10 @@ async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPo
         .uri(&tile_uri)
         .body(Body::empty())
         .unwrap();
-    let (rev_busy_parts, _) = rev_busy_req.into_parts();
+    let (mut rev_busy_parts, _) = rev_busy_req.into_parts();
+    rev_busy_parts
+        .extensions
+        .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
     let rev_busy_resp = csv::serve(
         &state,
         &busy_cache,

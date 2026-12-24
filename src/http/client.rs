@@ -16,7 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::IpNet;
 
 /// Maximum number of `X-Forwarded-For` entries accepted across all fields.
 pub const MAX_HOPS: usize = 16;
@@ -38,8 +38,6 @@ impl IntoResponse for ClientError {
 }
 
 /// Resolved client address, inserted into request extensions by [`layer`].
-// Read by abuse controls and moderation added in later v0.4 tasks.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
 
@@ -103,13 +101,9 @@ pub fn resolve(
 }
 
 /// Throttling bucket for an address: a single IPv4 host or an IPv6 /64.
-// Read by upload and login throttling added in later v0.4 tasks.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn rate_network(ip: IpAddr) -> IpNet {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => IpNet::from(IpAddr::V4(ip)),
-        IpAddr::V6(ip) => IpNet::V6(Ipv6Net::new_assert(ip, 64).trunc()),
-    }
+    zero_host::limits::rate_network(ip)
 }
 
 /// Middleware that requires the socket identity and records the resolved client address.

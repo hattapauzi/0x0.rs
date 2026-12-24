@@ -70,6 +70,10 @@ impl Catalog {
         self.scratch_dir = Some(root);
         self
     }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
 }
 
 pub struct Staged {

@@ -9,7 +9,10 @@ use config::{Cli, Command, Settings};
 use http::PublicState;
 use sqlx::postgres::PgConnectOptions;
 
-use zero_host::media::{self, sandbox::SandboxConfig};
+use zero_host::{
+    limits::Limiter,
+    media::{self, sandbox::SandboxConfig},
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -126,7 +129,7 @@ async fn run_migrate(options: PgConnectOptions) -> Result<(), &'static str> {
 }
 
 async fn run_serve(settings: Settings) -> Result<(), &'static str> {
-    let pool = db::connect(settings.database)
+    let pool = db::connect_with_max(settings.database, settings.database_max_connections)
         .await
         .map_err(|_| "database: failed to connect to PostgreSQL")?;
     let catalog = settings
@@ -138,12 +141,14 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         settings.public.max_bytes,
         settings.public.scratch_dir().to_path_buf(),
     ));
+    let limiter = Limiter::new(pool.clone(), settings.access.limit_config());
     let state = PublicState {
         catalog,
         settings: Arc::new(settings.public),
         access: Arc::new(settings.access),
         media_config,
         poster_cache: media::PosterCache::default(),
+        limiter,
     };
     http::serve(settings.public_bind, settings.admin_bind, pool, state)
         .await

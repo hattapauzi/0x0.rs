@@ -8,9 +8,18 @@ use sqlx::{
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
+
 pub async fn connect(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
+    connect_with_max(options, DEFAULT_MAX_CONNECTIONS).await
+}
+
+pub async fn connect_with_max(
+    options: PgConnectOptions,
+    max_connections: u32,
+) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(max_connections.max(1))
         .acquire_timeout(Duration::from_secs(2))
         .connect_with(options)
         .await
