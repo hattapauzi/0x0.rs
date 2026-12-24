@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::{
     Catalog, Error, Staged,
+    attribution::{self, UploadContext},
     facts::{FileFacts, encode_facts, verify_generation_facts},
 };
 use crate::{
@@ -88,7 +89,7 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
     ) -> Result<Link, Error> {
-        self.publish_with_facts(staged, name, kind, policy, None)
+        self.publish_with_facts(staged, name, kind, policy, None, None)
             .await
     }
 
@@ -105,6 +106,34 @@ impl Catalog {
         facts: FileFacts,
         policy: Retention,
     ) -> Result<Link, Error> {
+        self.publish_inspected_inner(staged, name, facts, policy, None)
+            .await
+    }
+
+    /// Publish a public HTTP upload with server-derived client attribution and network ban checks.
+    pub async fn publish_upload(
+        &self,
+        staged: Staged,
+        name: CanonicalName,
+        facts: FileFacts,
+        policy: Retention,
+        context: UploadContext,
+    ) -> Result<Link, Error> {
+        if context.attribution_days > attribution::MAX_CATALOG_ATTRIBUTION_DAYS {
+            return Err(Error::InvalidPolicy);
+        }
+        self.publish_inspected_inner(staged, name, facts, policy, Some(context))
+            .await
+    }
+
+    async fn publish_inspected_inner(
+        &self,
+        staged: Staged,
+        name: CanonicalName,
+        facts: FileFacts,
+        policy: Retention,
+        context: Option<UploadContext>,
+    ) -> Result<Link, Error> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
             return Err(Error::Stale);
         }
@@ -112,7 +141,7 @@ impl Catalog {
             return Err(Error::Input);
         }
         encode_facts(&facts)?;
-        self.publish_with_facts(staged, name, facts.kind, policy, Some(&facts))
+        self.publish_with_facts(staged, name, facts.kind, policy, Some(&facts), context)
             .await
     }
 
@@ -123,13 +152,14 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
         expected_facts: Option<&FileFacts>,
+        context: Option<UploadContext>,
     ) -> Result<Link, Error> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
             return Err(Error::Stale);
         }
         for _ in 0..ATTEMPTS {
             match self
-                .publish_attempt(&staged, &name, kind, policy, expected_facts)
+                .publish_attempt(&staged, &name, kind, policy, expected_facts, context)
                 .await
             {
                 Err(Error::Conflict) => continue,
@@ -146,6 +176,7 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
         expected_facts: Option<&FileFacts>,
+        context: Option<UploadContext>,
     ) -> Result<Link, Error> {
         let digest = staged.digest.as_slice();
         let size = staged.size as i64;
@@ -165,6 +196,9 @@ impl Catalog {
         };
 
         let mut tx = self.pool.begin().await?;
+        if let Some(ctx) = context {
+            attribution::check_ban_tx(&mut tx, ctx.client).await?;
+        }
         lock_digest(&mut tx, staged.digest).await?;
         let restricted: bool = sqlx::query_scalar(
             "WITH name_scope AS (
@@ -292,6 +326,10 @@ impl Catalog {
             .bind(timestamp(deadline)?)
             .execute(&mut *tx)
             .await?;
+            if let Some(ctx) = context {
+                attribution::record_creator_tx(&mut tx, &id, ctx.client, ctx.attribution_days, now)
+                    .await?;
+            }
             (id, deadline)
         };
         tx.commit().await?;

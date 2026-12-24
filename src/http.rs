@@ -246,12 +246,17 @@ pub async fn serve(
     let staff_state = match state.access.staff_origin.as_deref() {
         Some(origin) => {
             let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
-            let built =
-                staff::StaffState::new(staff_service, state.limiter.clone(), trusted, origin)
-                    .map_err(|_| {
-                        tracing::error!("invalid staff_origin");
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
-                    })?;
+            let built = staff::StaffState::new(
+                staff_service,
+                state.limiter.clone(),
+                trusted,
+                origin,
+                state.access.attribution_days,
+            )
+            .map_err(|_| {
+                tracing::error!("invalid staff_origin");
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
+            })?;
             Some(built)
         }
         None => None,
@@ -635,6 +640,7 @@ mod tests {
             limiter,
             access.trusted_proxies.as_slice().into(),
             access.staff_origin.as_deref().unwrap(),
+            access.attribution_days,
         )
         .unwrap();
 

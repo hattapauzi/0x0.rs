@@ -21,8 +21,6 @@ pub struct AccessSettings {
     pub trusted_proxies: Vec<IpNet>,
     pub staff_origin: Option<String>,
     pub development: bool,
-    // Read by the attribution task (Task 5).
-    #[allow(dead_code)]
     pub attribution_days: u32,
     pub login_attempts: u32,
     pub login_window_minutes: u32,

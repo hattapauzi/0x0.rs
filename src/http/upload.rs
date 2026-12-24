@@ -1,10 +1,12 @@
+use std::net::IpAddr;
+
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use zero_host::{
-    catalog::{ByteClass, Error as CatalogError, InspectError},
+    catalog::{ByteClass, Error as CatalogError, InspectError, UploadContext},
     limits::{Class, LimitError, Permit, RateKey},
     media,
     names::{NameError, canonicalize},
@@ -80,6 +82,16 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
         .copied()
         .ok_or(UploadError::Unavailable)?;
 
+    // Reject banned clients before reading body bytes or consuming upload rate slots.
+    state
+        .catalog
+        .check_network_ban(ip)
+        .await
+        .map_err(|err| match err {
+            CatalogError::Restricted => UploadError::Restricted,
+            _ => UploadError::Unavailable,
+        })?;
+
     let boundary = multipart::parse_boundary(request.headers())?;
 
     // Enforce declared body size cap (413) before charging rate quota (429).
@@ -103,7 +115,7 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
         .await
         .map_err(map_limit_error)?;
 
-    let result = run_upload(&state, request, &boundary, &key, &mut permit).await;
+    let result = run_upload(&state, request, &boundary, ip, &key, &mut permit).await;
     let _ = permit.release().await;
     result
 }
@@ -112,6 +124,7 @@ async fn run_upload(
     state: &PublicState,
     request: Request,
     boundary: &str,
+    ip: IpAddr,
     key: &RateKey,
     permit: &mut Permit,
 ) -> Result<Response, UploadError> {
@@ -179,9 +192,10 @@ async fn run_upload(
         validation?;
     }
 
+    let context = UploadContext::new(ip, state.access.attribution_days);
     let link = state
         .catalog
-        .publish_inspected(staged, name, facts, state.settings.retention)
+        .publish_upload(staged, name, facts, state.settings.retention, context)
         .await
         .map_err(|err| match err {
             CatalogError::Empty => UploadError::Empty,

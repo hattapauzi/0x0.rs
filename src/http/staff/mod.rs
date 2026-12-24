@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod auth;
+pub mod networks;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -19,6 +20,7 @@ use ipnet::IpNet;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 use zero_host::{
+    catalog::NetworkError,
     limits::Limiter,
     staff::{Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError},
 };
@@ -48,6 +50,7 @@ pub struct StaffState {
     pub staff: Staff,
     pub limiter: Limiter,
     pub trusted_proxies: Arc<[IpNet]>,
+    pub attribution_days: u32,
     origin: Arc<OriginAuthority>,
 }
 
@@ -65,12 +68,14 @@ impl StaffState {
         limiter: Limiter,
         trusted_proxies: Arc<[IpNet]>,
         staff_origin: &str,
+        attribution_days: u32,
     ) -> Result<Self, &'static str> {
         let origin = OriginAuthority::parse(staff_origin)?;
         Ok(Self {
             staff,
             limiter,
             trusted_proxies,
+            attribution_days,
             origin: Arc::new(origin),
         })
     }
@@ -173,6 +178,12 @@ pub fn router(state: StaffState) -> Router {
         )
         .route("/tokens", get(auth::list_tokens).post(auth::issue_token))
         .route("/tokens/{id}", delete(auth::revoke_token))
+        .route(
+            "/networks",
+            get(networks::list_networks).post(networks::create_network),
+        )
+        .route("/networks/{id}", delete(networks::delete_network))
+        .route("/networks/{id}/links", get(networks::list_network_links))
         .fallback(staff_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -498,6 +509,21 @@ impl From<StaffError> for StaffHttpError {
             StaffError::RateLimited(retry_after) => Self::RateLimited(retry_after),
             StaffError::Saturated(retry_after) => Self::Unavailable(retry_after),
             StaffError::Busy | StaffError::Unavailable => Self::Unavailable(1),
+        }
+    }
+}
+
+impl From<NetworkError> for StaffHttpError {
+    fn from(err: NetworkError) -> Self {
+        match err {
+            NetworkError::InvalidNetwork => Self::UnprocessableEntity("invalid network or CIDR"),
+            NetworkError::InvalidReason => Self::UnprocessableEntity("invalid reason"),
+            NetworkError::InvalidExpiry => Self::UnprocessableEntity("invalid expiry"),
+            NetworkError::InvalidInput => Self::BadRequest,
+            NetworkError::Unauthenticated => Self::Unauthenticated,
+            NetworkError::Forbidden => Self::Forbidden,
+            NetworkError::NotFound => Self::NotFound,
+            NetworkError::Unavailable => Self::Unavailable(1),
         }
     }
 }

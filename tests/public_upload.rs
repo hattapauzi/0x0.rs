@@ -660,3 +660,113 @@ async fn unknown_length(pool: PgPool) {
         "oversized declared Content-Length must return 413"
     );
 }
+
+#[sqlx::test]
+async fn wire_attribution_and_network_ban(pool: PgPool) {
+    let origin = "https://files.example.test";
+    let (server, _root) = spawn_server_with_env(
+        &pool,
+        origin,
+        1024,
+        "dynamic",
+        &[("ACCESS_TRUSTED_PROXIES", "127.0.0.1/32")],
+    )
+    .await;
+    let ct = format!("multipart/form-data; boundary={BOUNDARY}");
+
+    // Trusted proxy XFF resolves client IP and records original creator attribution.
+    let body = multipart_file("attr.txt", b"attributed-wire-payload");
+    let mut req = format!(
+        "POST / HTTP/1.1\r\nHost: files.example.test\r\nX-Forwarded-For: 198.51.100.33\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let resp = send_raw_request(server.public_addr, &req).await;
+    assert_eq!(resp.status, 200);
+    let url = std::str::from_utf8(&resp.body).unwrap().trim();
+    let path = url.strip_prefix(origin).unwrap().trim_start_matches('/');
+    let link_id = path.strip_suffix(".txt").unwrap();
+
+    let attr_ip: String =
+        sqlx::query_scalar("SELECT host(client_ip) FROM fhost.link_attribution WHERE link_id = $1")
+            .bind(link_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attr_ip, "198.51.100.33");
+
+    // Disabled attribution (ACCESS_ATTRIBUTION_DAYS=0) writes no attribution row.
+    let (zero_server, _zroot) = spawn_server_with_env(
+        &pool,
+        origin,
+        1024,
+        "dynamic",
+        &[
+            ("ACCESS_TRUSTED_PROXIES", "127.0.0.1/32"),
+            ("ACCESS_ATTRIBUTION_DAYS", "0"),
+        ],
+    )
+    .await;
+    let zbody = multipart_file("noattr.txt", b"zero-attr-wire-payload");
+    let mut zreq = format!(
+        "POST / HTTP/1.1\r\nHost: files.example.test\r\nX-Forwarded-For: 198.51.100.33\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        zbody.len()
+    )
+    .into_bytes();
+    zreq.extend_from_slice(&zbody);
+    let zresp = send_raw_request(zero_server.public_addr, &zreq).await;
+    assert_eq!(zresp.status, 200);
+    let zurl = std::str::from_utf8(&zresp.body).unwrap().trim();
+    let zlink_id = zurl
+        .strip_prefix(origin)
+        .unwrap()
+        .trim_start_matches('/')
+        .strip_suffix(".txt")
+        .unwrap();
+    let zcount: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fhost.link_attribution WHERE link_id = $1")
+            .bind(zlink_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(zcount, 0);
+
+    // Banning the client's CIDR rejects subsequent uploads with 451 before staging bytes.
+    let staff = zero_host::staff::Staff::new(pool.clone());
+    let admin_id = staff
+        .bootstrap(
+            "admin",
+            zero_host::staff::Secret::new("admin-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.network_bans (id, network, reason, created_by)
+         VALUES ($1, '198.51.100.0/24'::cidr, 'abuse', $2)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let gens_before: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.generations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let blocked_body = multipart_file("blocked.txt", b"new-unseen-payload");
+    let mut breq = format!(
+        "POST / HTTP/1.1\r\nHost: files.example.test\r\nX-Forwarded-For: 198.51.100.44\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        blocked_body.len()
+    )
+    .into_bytes();
+    breq.extend_from_slice(&blocked_body);
+    let bresp = send_raw_request(server.public_addr, &breq).await;
+    assert_eq!(bresp.status, 451);
+    let gens_after: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.generations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(gens_before, gens_after);
+}

@@ -104,6 +104,28 @@ impl AuditReason {
     }
 }
 
+impl TryFrom<&str> for AuditReason {
+    type Error = StaffError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "bootstrap" => Ok(Self::Bootstrap),
+            "administration" => Ok(Self::Administration),
+            "policy_violation" => Ok(Self::PolicyViolation),
+            "abuse" => Ok(Self::Abuse),
+            "spam" => Ok(Self::Spam),
+            "malware" => Ok(Self::Malware),
+            "nsfw" => Ok(Self::Nsfw),
+            "copyright" => Ok(Self::Copyright),
+            "investigation" => Ok(Self::Investigation),
+            "false_positive" => Ok(Self::FalsePositive),
+            "operator_request" => Ok(Self::OperatorRequest),
+            "retention_cutoff" => Ok(Self::RetentionCutoff),
+            _ => Err(StaffError::InvalidInput),
+        }
+    }
+}
+
 /// Structured, immutable audit event written with PostgreSQL server time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditEvent {
