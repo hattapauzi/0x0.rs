@@ -402,6 +402,18 @@ pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
     Ok(deleted)
 }
 
+/// Deleting attribution rows, directly or by deleting their links, is serialized by this
+/// advisory lock: the statements involved lock the same rows in different orders. Take it
+/// before any other lock except the job row.
+pub(super) async fn lock_attribution_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('fhost.link_attribution', 0))")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// [`scrub`] inside the caller's transaction. Waits for rows another writer holds, so
 /// fewer than `batch` means nothing eligible was left.
 pub async fn scrub_tx(
@@ -413,11 +425,12 @@ pub async fn scrub_tx(
     if batch == 0 {
         return Ok(0);
     }
+    lock_attribution_tx(tx).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?;
 
-    // One statement per cutoff, so each is an index scan. Every scrub locks in this order.
+    // One statement per cutoff, so each is an index scan.
     let mut deleted = sqlx::query(
         "WITH doomed AS MATERIALIZED (
              SELECT link_id FROM fhost.link_attribution
