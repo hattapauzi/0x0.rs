@@ -1,0 +1,135 @@
+//! The scan policy, shared by every server through PostgreSQL.
+
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+
+use super::{Catalog, Error};
+
+/// Held shared by whatever publishes and exclusively by [`apply`]. `fhost.require_scan`
+/// (migration 0017) takes the same number for servers that do not.
+const SCAN_POLICY_LOCK: i64 = 7_418_293_105_912_350;
+
+/// The newest row of `fhost.scan_policies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Policy {
+    pub revision: i32,
+    pub virus: bool,
+    pub rescan_days: i32,
+}
+
+/// Present files with a live link, each counted once. Blocked content counts only as
+/// infected, so the numbers need not add up to every file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Coverage {
+    #[sqlx(flatten)]
+    pub policy: Policy,
+    pub clean: i64,
+    pub never_scanned: i64,
+    /// Scanned clean, but too long ago or under an earlier revision.
+    pub overdue: i64,
+    pub too_large: i64,
+    pub failing: i64,
+    pub infected: i64,
+    /// Some file has been overdue for more than a day.
+    pub late: bool,
+}
+
+async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT revision, virus, rescan_days FROM fhost.scan_policies
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+impl Catalog {
+    pub async fn policy(&self) -> Result<Option<Policy>, Error> {
+        newest(&self.pool).await
+    }
+}
+
+/// The policy, which cannot change until this transaction ends. Take it before any digest.
+pub(super) async fn lock_policy_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<Policy>, Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(SCAN_POLICY_LOCK)
+        .execute(&mut **tx)
+        .await?;
+    newest(&mut **tx).await
+}
+
+/// Makes this the policy of every server, or returns `None` because it already is.
+/// Waits for links being published under the one before.
+pub async fn apply(pool: &PgPool, virus: bool, rescan_days: i32) -> Result<Option<Policy>, Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SCAN_POLICY_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let current = newest(&mut *tx).await?;
+    if current.is_some_and(|policy| (policy.virus, policy.rescan_days) == (virus, rescan_days)) {
+        return Ok(None);
+    }
+    let policy = sqlx::query_as(
+        "INSERT INTO fhost.scan_policies (virus, rescan_days) VALUES ($1, $2)
+         RETURNING revision, virus, rescan_days",
+    )
+    .bind(virus)
+    .bind(rescan_days)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(policy))
+}
+
+/// One statement, so one snapshot and one reading of the clock. `None`: never configured.
+pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
+    Ok(sqlx::query_as(
+        "WITH clock AS (SELECT clock_timestamp() AS at),
+         policy AS (
+             SELECT revision, virus, rescan_days, activated_at FROM fhost.scan_policies
+             ORDER BY revision DESC LIMIT 1),
+         files AS (
+             SELECT CASE
+                     WHEN s.infected_at IS NOT NULL
+                         AND (s.clean_at IS NULL OR s.infected_at > s.clean_at) THEN 'infected'
+                     WHEN p.blocked THEN 'blocked'
+                     WHEN s.failure = 'limit' THEN 'too_large'
+                     WHEN s.failure IS NOT NULL THEN 'failing'
+                     WHEN s.clean_at IS NULL THEN 'never_scanned'
+                     ELSE 'clean'
+                 END AS state,
+                 -- When a clean result stops counting; never while scanning is off.
+                 CASE
+                     WHEN NOT policy.virus THEN NULL
+                     WHEN s.clean_revision < policy.revision THEN policy.activated_at
+                     ELSE s.clean_at + make_interval(days => policy.rescan_days)
+                 END AS due
+             FROM policy
+             CROSS JOIN fhost.payloads p
+             JOIN fhost.generations g
+                 ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
+             LEFT JOIN fhost.scans s ON s.digest = p.digest
+             WHERE EXISTS (
+                 SELECT 1 FROM fhost.links l
+                 WHERE l.digest = p.digest AND l.state = 'active'
+                     AND (l.expires_at IS NULL OR l.expires_at > (SELECT at FROM clock)))),
+         judged AS (
+             SELECT CASE WHEN state = 'clean' AND due <= at THEN 'overdue' ELSE state END AS state,
+                 due <= at - interval '24 hours' AS late
+             FROM files CROSS JOIN clock),
+         counts AS (
+             SELECT count(*) FILTER (WHERE state = 'clean') AS clean,
+                 count(*) FILTER (WHERE state = 'never_scanned') AS never_scanned,
+                 count(*) FILTER (WHERE state = 'overdue') AS overdue,
+                 count(*) FILTER (WHERE state = 'too_large') AS too_large,
+                 count(*) FILTER (WHERE state = 'failing') AS failing,
+                 count(*) FILTER (WHERE state = 'infected') AS infected,
+                 coalesce(bool_or(state = 'overdue' AND late), false) AS late
+             FROM judged)
+         SELECT revision, virus, rescan_days, counts.* FROM policy CROSS JOIN counts",
+    )
+    .fetch_optional(pool)
+    .await?)
+}

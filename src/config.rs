@@ -112,6 +112,11 @@ pub enum Command {
         #[command(subcommand)]
         command: MaintenanceCommand,
     },
+    /// The malware scanning rule of every server; needs only the database.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Queue maintenance jobs on schedule; needs only the database.
     Scheduler {
         /// Queue what is due now and exit.
@@ -191,6 +196,14 @@ pub enum MaintenanceCommand {
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         batch: u32,
     },
+}
+
+#[derive(Subcommand)]
+pub enum PolicyCommand {
+    /// Store the rule that SCAN_VIRUS and SCAN_RESCAN_DAYS describe.
+    Apply,
+    /// Show the rule and what it covers; exit 1 if files fail or lag, or no rule exists.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -472,6 +485,8 @@ struct MediaFileConfig {
 struct ScanFileConfig {
     clamd_socket: Option<String>,
     max_bytes: Option<u64>,
+    virus: Option<String>,
+    rescan_days: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -534,6 +549,26 @@ impl Settings {
     ) -> Result<u32, ConfigError> {
         let file = Self::read_file_config(cli)?;
         access::load_attribution_days(cli, &file.access, &lookup)
+    }
+
+    /// What `policy apply` stores: whether virus scans are required, and how often again.
+    pub fn load_scan_policy(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(bool, i32), ConfigError> {
+        const VIRUS: &str = "scan: set SCAN_VIRUS or [scan].virus to required or off";
+        const DAYS: &str = "scan: SCAN_RESCAN_DAYS or [scan].rescan_days must be between 1 and 30";
+        let file = Self::read_file_config(cli)?.scan;
+        let virus = match lookup("SCAN_VIRUS").or(file.virus).as_deref() {
+            Some("required") => true,
+            Some("off") => false,
+            _ => return Err(ConfigError(VIRUS)),
+        };
+        let days = access::number(None, lookup("SCAN_RESCAN_DAYS"), file.rescan_days, 7, DAYS)?;
+        if !(1..=30).contains(&days) {
+            return Err(ConfigError(DAYS));
+        }
+        Ok((virus, days as i32))
     }
 
     pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {

@@ -8,6 +8,7 @@ pub mod moderation;
 mod publish;
 pub mod purge;
 mod read;
+pub mod scan;
 
 pub use attribution::{
     Attribution, MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink,
@@ -21,6 +22,7 @@ pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub(crate) use purge::{Pace, Stop};
 pub use read::{Opened, Resolved};
+pub use scan::Policy;
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 

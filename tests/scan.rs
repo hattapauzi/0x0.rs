@@ -1,4 +1,13 @@
+mod support;
+
 use std::{future::Future, os::fd::AsRawFd, path::PathBuf, time::Duration};
+
+use sqlx::{
+    Connection, PgConnection, PgPool,
+    types::chrono::{DateTime, Utc},
+};
+use support::{WAIT, replica::database_url, session, wait_for_blocker};
+use uuid::Uuid;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
@@ -8,8 +17,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     task::JoinHandle,
+    time::{sleep, timeout},
 };
 use zero_host::{
+    catalog::{ByteKind, CanonicalName, Error, Limits},
+    retention::Retention,
     scan::{ScanError, Scanner, Verdict},
     storage::{ByteStream, StoreError},
 };
@@ -482,4 +494,563 @@ async fn real_clamd_limits() {
     );
     let bomb = std::fs::read(env_path("CLAMD_TEST_FIXTURES").join("bomb.zip")).unwrap();
     assert_eq!(scan(&real(), &bomb).await, Err(ScanError::Limit));
+}
+
+// The policy, the scan table and the trigger that holds older servers to them.
+
+/// `0x0` with nothing but the database and `settings`, its exit code and output.
+async fn zero(
+    pool: &PgPool,
+    args: &[&str],
+    settings: &[(&str, &str)],
+) -> (Option<i32>, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args(args)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DATABASE_URL", database_url(pool).await)
+        .envs(settings.iter().copied())
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(WAIT, output).await.unwrap().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+/// `policy apply`, which must succeed; what it printed.
+async fn apply(pool: &PgPool, settings: &[(&str, &str)]) -> String {
+    let (code, stdout, stderr) = zero(pool, &["policy", "apply"], settings).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    stdout
+}
+
+async fn status(pool: &PgPool) -> (Option<i32>, String) {
+    let (code, stdout, _) = zero(pool, &["policy", "status"], &[]).await;
+    (code, stdout)
+}
+
+const REQUIRED: [(&str, &str); 1] = [("SCAN_VIRUS", "required")];
+const OFF: [(&str, &str); 1] = [("SCAN_VIRUS", "off")];
+
+async fn revisions(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM fhost.scan_policies")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Waits until `count` sessions of this database are queued behind a lock.
+async fn blocked(pool: &PgPool, count: i64) {
+    timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            < count
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// The statements of the v0.5 publish path (`publish_attempt`), which knows no policy.
+
+async fn v05_lock_digest(connection: &mut PgConnection, name: &str) {
+    sqlx::query(
+        "INSERT INTO fhost.payloads (digest, subject_id) VALUES ($1, $2)
+         ON CONFLICT (digest) DO NOTHING",
+    )
+    .bind(sha(name.as_bytes()).as_slice())
+    .bind(Uuid::new_v4())
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
+        .bind(sha(name.as_bytes()).as_slice())
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+}
+
+async fn v05_insert(connection: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> {
+    v05_lock_digest(connection, name).await;
+    sqlx::query(
+        "INSERT INTO fhost.links (id, subject_id, digest, extension, canonical_name, state, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6)",
+    )
+    .bind(name)
+    .bind(Uuid::new_v4())
+    .bind(sha(name.as_bytes()).as_slice())
+    .bind(".txt")
+    .bind(name)
+    .bind(Some(Utc::now() + Duration::from_secs(86_400)))
+    .execute(connection)
+    .await
+    .map(drop)
+}
+
+async fn v05_publish(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await.unwrap();
+    v05_insert(&mut tx, name).await?;
+    tx.commit().await
+}
+
+async fn v05_extend(
+    pool: &PgPool,
+    id: &str,
+    expires: Option<DateTime<Utc>>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE fhost.links SET expires_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(expires)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The trigger's own SQLSTATE, which the upload gate tells apart from an outage.
+fn refused(result: Result<(), sqlx::Error>) -> bool {
+    match result {
+        Ok(()) => false,
+        Err(error) => {
+            let code = error.as_database_error().and_then(|e| e.code());
+            assert_eq!(code.as_deref(), Some("ZS001"), "{error}");
+            true
+        }
+    }
+}
+
+async fn links(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The scan row of the content `name`, whose columns other than `digest` are `values`.
+async fn scanned(pool: &PgPool, name: &str, columns: &str, values: &str) {
+    sqlx::query("INSERT INTO fhost.payloads (digest) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(sha(name.as_bytes()).as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO fhost.scans (digest, {columns}) VALUES ($1, {values})"
+    ))
+    .bind(sha(name.as_bytes()).as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+const CLEAN: &str = "clean_at, clean_revision, engine, signatures";
+
+/// A clean result `age` old under the newest policy.
+async fn scanned_clean(pool: &PgPool, name: &str, age: &str) {
+    let values = format!(
+        "clock_timestamp() - interval '{age}',
+         (SELECT max(revision) FROM fhost.scan_policies), '1.5.5', 28218"
+    );
+    scanned(pool, name, CLEAN, &values).await;
+}
+
+/// A stored file with one active link, as published.
+async fn file(pool: &PgPool, name: &str) {
+    sqlx::query(
+        "WITH stored AS (
+             INSERT INTO fhost.generations
+                 (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+             SELECT id, 'private/' || id::text, 'ordinary', 'present', gen_random_uuid(),
+                 clock_timestamp(), $1, 1
+             FROM (SELECT gen_random_uuid() AS id) new
+             RETURNING generation, digest)
+         INSERT INTO fhost.payloads (digest, size, kind, generation)
+         SELECT digest, 1, 'text', generation FROM stored",
+    )
+    .bind(sha(name.as_bytes()).as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+    v05_publish(pool, name).await.unwrap();
+}
+
+#[sqlx::test]
+async fn apply_is_idempotent(pool: PgPool) {
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    assert!(catalog.policy().await.unwrap().is_none());
+
+    let first = apply(&pool, &REQUIRED).await;
+    assert_eq!(first, "revision 1: virus required, rescan every 7 days\n");
+    assert_eq!(apply(&pool, &REQUIRED).await, "unchanged\n");
+    assert_eq!(
+        apply(&pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "7")]).await,
+        "unchanged\n"
+    );
+    let policy = catalog.policy().await.unwrap().unwrap();
+    assert_eq!(
+        (policy.revision, policy.virus, policy.rescan_days),
+        (1, true, 7)
+    );
+
+    assert_eq!(
+        apply(&pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "30")]).await,
+        "revision 2: virus required, rescan every 30 days\n"
+    );
+    assert_eq!(
+        apply(&pool, &OFF).await,
+        "revision 3: virus off, rescan every 7 days\n"
+    );
+    assert_eq!(revisions(&pool).await, 3);
+}
+
+#[sqlx::test]
+async fn two_applies_make_one_revision(pool: PgPool) {
+    let mut holder = session(&pool).await;
+    let mut tx = holder.begin().await.unwrap();
+    // Holds back the first writer of a revision, with the policy lock in its hand.
+    sqlx::query("LOCK TABLE fhost.scan_policies IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let release = async {
+        blocked(&pool, 2).await;
+        tx.commit().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(apply(&pool, &REQUIRED), apply(&pool, &REQUIRED), release);
+    let mut printed = [a, b];
+    printed.sort();
+    assert_eq!(
+        printed,
+        [
+            "revision 1: virus required, rescan every 7 days\n",
+            "unchanged\n"
+        ]
+    );
+    assert_eq!(revisions(&pool).await, 1);
+}
+
+#[sqlx::test]
+async fn apply_waits_for_a_link_being_published(pool: PgPool) {
+    let mut server = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut server)
+        .await
+        .unwrap();
+    let mut tx = server.begin().await.unwrap();
+    v05_insert(&mut tx, "early").await.unwrap();
+    let commit = async {
+        wait_for_blocker(&pool, pid).await;
+        assert_eq!(revisions(&pool).await, 0);
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(apply(&pool, &REQUIRED), commit);
+    assert_eq!((revisions(&pool).await, links(&pool).await), (1, 1));
+}
+
+#[sqlx::test]
+async fn a_link_waits_for_a_policy_being_applied(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let mut holder = session(&pool).await;
+    let mut tx = holder.begin().await.unwrap();
+    sqlx::query("LOCK TABLE fhost.scan_policies IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let publish = async {
+        blocked(&pool, 1).await;
+        v05_publish(&pool, "late").await
+    };
+    let release = async {
+        blocked(&pool, 2).await;
+        tx.commit().await.unwrap();
+    };
+    let (_, published, ()) = tokio::join!(apply(&pool, &REQUIRED), publish, release);
+    assert!(refused(published));
+    assert_eq!(links(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn old_server_cannot_publish_unscanned(pool: PgPool) {
+    apply(&pool, &REQUIRED).await;
+    assert!(refused(v05_publish(&pool, "unscanned").await));
+
+    scanned(
+        &pool,
+        "leased",
+        "lease_token, lease_until",
+        "gen_random_uuid(), clock_timestamp()",
+    )
+    .await;
+    assert!(refused(v05_publish(&pool, "leased").await));
+    scanned(
+        &pool,
+        "infected",
+        "infected_at, detection",
+        "clock_timestamp(), 'Eicar'",
+    )
+    .await;
+    assert!(refused(v05_publish(&pool, "infected").await));
+    let both = format!("{CLEAN}, infected_at");
+    scanned(
+        &pool,
+        "turned",
+        &both,
+        "clock_timestamp() - interval '1 day', 1, '1', 1, clock_timestamp()",
+    )
+    .await;
+    assert!(refused(v05_publish(&pool, "turned").await));
+    assert_eq!(links(&pool).await, 0);
+
+    scanned(
+        &pool,
+        "cleared",
+        &both,
+        "clock_timestamp(), 1, '1', 1, clock_timestamp() - interval '1 day'",
+    )
+    .await;
+    v05_publish(&pool, "cleared").await.unwrap();
+    scanned_clean(&pool, "clean", "0 seconds").await;
+    v05_publish(&pool, "clean").await.unwrap();
+    assert_eq!(links(&pool).await, 2);
+}
+
+#[sqlx::test]
+async fn old_server_cannot_extend_unscanned(pool: PgPool) {
+    v05_publish(&pool, "old").await.unwrap();
+    v05_publish(&pool, "kept").await.unwrap();
+    apply(&pool, &REQUIRED).await;
+    let later = Some(Utc::now() + Duration::from_secs(2 * 86_400));
+    assert!(refused(v05_extend(&pool, "old", later).await));
+    assert!(refused(v05_extend(&pool, "old", None).await));
+
+    // Everything that takes access away, or gives back what was there, needs no scan.
+    let sooner = Some(Utc::now() + Duration::from_secs(60));
+    v05_extend(&pool, "old", sooner).await.unwrap();
+    for update in [
+        "UPDATE fhost.links SET restricted = true",
+        "UPDATE fhost.links SET restricted = false",
+        "UPDATE fhost.links SET expires_at = expires_at",
+        "UPDATE fhost.links SET state = 'expired' WHERE id = 'old'",
+        // Not active, so a later deadline gives nothing.
+        "UPDATE fhost.links SET expires_at = NULL WHERE id = 'old'",
+        "UPDATE fhost.links SET state = 'expired', purged = true",
+        "DELETE FROM fhost.links",
+    ] {
+        sqlx::query(update)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("{update}: {error}"));
+    }
+
+    scanned_clean(&pool, "new", "0 seconds").await;
+    v05_publish(&pool, "new").await.unwrap();
+    v05_extend(&pool, "new", later).await.unwrap();
+    v05_extend(&pool, "new", None).await.unwrap();
+    // NULL is the latest, so a date after it is no extension.
+    v05_extend(&pool, "new", later).await.unwrap();
+}
+
+#[sqlx::test]
+async fn off_or_absent_policy_allows_publishing(pool: PgPool) {
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    let publish = async |name: &'static str| {
+        let bytes = source(&[name.as_bytes()]);
+        let staged = catalog.stage(bytes).await.unwrap();
+        catalog
+            .publish(
+                staged,
+                CanonicalName::new(name, ".txt"),
+                ByteKind::Text,
+                Retention::Fixed { days: 7 },
+            )
+            .await
+    };
+    publish("absent").await.unwrap();
+    apply(&pool, &OFF).await;
+    publish("off").await.unwrap();
+    v05_publish(&pool, "old").await.unwrap();
+    apply(&pool, &REQUIRED).await;
+    // Until the upload gate scans, a required policy lets nothing new out.
+    assert_eq!(publish("on").await.unwrap_err(), Error::Unavailable);
+    assert_eq!(links(&pool).await, 3);
+    apply(&pool, &OFF).await;
+    publish("on").await.unwrap();
+}
+
+#[sqlx::test]
+async fn scan_rows_refuse_nonsense(pool: PgPool) {
+    for (columns, values) in [
+        ("lease_token", "gen_random_uuid()"),
+        ("lease_until", "clock_timestamp()"),
+        ("lease_token, lease_until", "gen_random_uuid(), 'infinity'"),
+        ("next_at", "'infinity'"),
+        ("infected_at", "'-infinity'"),
+        ("failures", "-1"),
+        ("failure", "'other'"),
+        ("detection", "'Eicar'"),
+        ("infected_at, detection", "clock_timestamp(), 'two words'"),
+        (
+            "infected_at, detection",
+            "clock_timestamp(), repeat('a', 129)",
+        ),
+        ("clean_at", "clock_timestamp()"),
+        ("engine, signatures", "'1.5.5', 1"),
+        (CLEAN, "'infinity', 1, '1.5.5', 1"),
+        (CLEAN, "clock_timestamp(), 1, 'a b', 1"),
+        (CLEAN, "clock_timestamp(), 1, '1.5.5', -1"),
+    ] {
+        let result = sqlx::query(&format!(
+            "WITH content AS (
+                 INSERT INTO fhost.payloads (digest) VALUES (sha256('x')) RETURNING digest)
+             INSERT INTO fhost.scans (digest, {columns}) SELECT digest, {values} FROM content"
+        ))
+        .execute(&pool)
+        .await;
+        let error = result.expect_err(values);
+        let code = error.as_database_error().unwrap().code().unwrap();
+        assert_eq!(code, "23514", "{columns} = {values}");
+    }
+}
+
+#[sqlx::test]
+async fn status_counts(pool: PgPool) {
+    let never_applied = (Some(1), "scanning was never configured\n".to_owned());
+    assert_eq!(status(&pool).await, never_applied);
+    for name in [
+        "clean", "never", "leased", "overdue", "older", "limit", "outage", "storage", "infected",
+        "banned", "both", "cleared", "gone", "lapsed", "absent",
+    ] {
+        file(&pool, name).await;
+    }
+    apply(&pool, &OFF).await;
+    apply(&pool, &REQUIRED).await;
+    let head = "revision 2: virus required, rescan every 7 days\n";
+    let counts = |line: &str| format!("{head}{line}\n");
+    assert_eq!(
+        status(&pool).await,
+        (
+            Some(0),
+            counts("clean=0 never_scanned=15 overdue=0 too_large=0 failing=0 infected=0")
+        )
+    );
+
+    scanned_clean(&pool, "clean", "6 days").await;
+    scanned_clean(&pool, "cleared", "1 hour").await;
+    scanned_clean(&pool, "overdue", "7 days 1 hour").await;
+    // Clean under the revision before: due since the new one was applied.
+    scanned(&pool, "older", CLEAN, "clock_timestamp(), 1, '1.5.5', 1").await;
+    scanned(
+        &pool,
+        "leased",
+        "lease_token, lease_until",
+        "gen_random_uuid(), clock_timestamp()",
+    )
+    .await;
+    scanned(&pool, "limit", "failure", "'limit'").await;
+    scanned(&pool, "infected", "infected_at", "clock_timestamp()").await;
+    scanned(&pool, "both", "infected_at", "clock_timestamp()").await;
+    scanned_clean(&pool, "banned", "8 days").await;
+    for sql in [
+        "UPDATE fhost.scans SET infected_at = clock_timestamp() - interval '1 day'
+         WHERE digest = sha256('cleared')",
+        "UPDATE fhost.payloads SET blocked = true WHERE digest IN (sha256('banned'), sha256('both'))",
+        // Not counted: no live link, or no stored bytes.
+        "UPDATE fhost.links SET state = 'expired' WHERE id = 'gone'",
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second'
+         WHERE id = 'lapsed'",
+        "UPDATE fhost.generations SET state = 'deleting' WHERE digest = sha256('absent')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    // Overdue by less than a day does not fail the command.
+    // Never scanned: `never`, `leased`, `outage` and `storage`.
+    assert_eq!(
+        status(&pool).await,
+        (
+            Some(0),
+            counts("clean=2 never_scanned=4 overdue=2 too_large=1 failing=0 infected=2")
+        )
+    );
+    sqlx::query(
+        "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '8 days 1 minute'
+         WHERE digest = sha256('overdue')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status(&pool).await.0, Some(1), "overdue by more than a day");
+    // Nothing is due while scanning is off.
+    apply(&pool, &OFF).await;
+    assert_eq!(
+        status(&pool).await,
+        (
+            Some(0),
+            "revision 3: virus off, rescan every 7 days\n\
+             clean=4 never_scanned=4 overdue=0 too_large=1 failing=0 infected=2\n"
+                .to_owned()
+        )
+    );
+    scanned(&pool, "outage", "failure", "'scanner'").await;
+    scanned(&pool, "storage", "failure", "'storage'").await;
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(1), "failing");
+    assert!(stdout.ends_with("never_scanned=2 overdue=0 too_large=1 failing=2 infected=2\n"));
+
+    // A closed stdout is not a panic.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = std::process::Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args(["policy", "status"])
+        .env_clear()
+        .env("DATABASE_URL", database_url(&pool).await)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&closed.stderr), "");
+}
+
+#[sqlx::test]
+async fn settings_are_named_in_errors(pool: PgPool) {
+    let cases: [(&[(&str, &str)], &str); 7] = [
+        (&[], "SCAN_VIRUS"),
+        (&[("SCAN_VIRUS", "")], "SCAN_VIRUS"),
+        (&[("SCAN_VIRUS", "on")], "SCAN_VIRUS"),
+        (
+            &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "0")],
+            "SCAN_RESCAN_DAYS",
+        ),
+        (
+            &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "31")],
+            "SCAN_RESCAN_DAYS",
+        ),
+        (&[REQUIRED[0], ("SCAN_RESCAN_DAYS", "")], "SCAN_RESCAN_DAYS"),
+        (
+            &[OFF[0], ("SCAN_RESCAN_DAYS", "weekly")],
+            "SCAN_RESCAN_DAYS",
+        ),
+    ];
+    for (settings, name) in cases {
+        let (code, stdout, stderr) = zero(&pool, &["policy", "apply"], settings).await;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{settings:?}");
+        assert!(stderr.contains(name), "{settings:?}: {stderr}");
+    }
+    assert_eq!(revisions(&pool).await, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[scan]\nvirus = \"required\"\nrescan_days = 1\n").unwrap();
+    let args = ["--config", config.to_str().unwrap(), "policy", "apply"];
+    let (_, stdout, _) = zero(&pool, &args, &[]).await;
+    assert_eq!(stdout, "revision 1: virus required, rescan every 1 days\n");
 }

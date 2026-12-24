@@ -11,6 +11,7 @@ use super::{
     attribution::{self, UploadContext},
     cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
     facts::{FileFacts, encode_facts, verify_generation_facts},
+    scan,
 };
 use crate::{
     names::is_prohibited_extension,
@@ -206,6 +207,8 @@ impl Catalog {
         if let Some(ctx) = context {
             attribution::check_ban_tx(&mut tx, ctx.client).await?;
         }
+        // Before the digest, so the trigger on links does not take it out of order.
+        scan::lock_policy_tx(&mut tx).await?;
         lock_digest(&mut tx, staged.digest).await?;
         let restricted: bool = sqlx::query_scalar(
             "WITH name_scope AS (

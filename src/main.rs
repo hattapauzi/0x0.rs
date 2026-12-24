@@ -12,7 +12,8 @@ use std::{
 
 use clap::Parser;
 use config::{
-    Cli, Command, DatabaseSettings, MaintenanceCommand, Settings, StaffCommand, StaffRemote,
+    Cli, Command, DatabaseSettings, MaintenanceCommand, PolicyCommand, Settings, StaffCommand,
+    StaffRemote,
 };
 use http::PublicState;
 use sqlx::PgPool;
@@ -21,7 +22,7 @@ use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::Subscriber
 use zeroize::Zeroize;
 
 use zero_host::{
-    catalog::attribution,
+    catalog::{Policy, attribution, scan},
     csv::CsvCache,
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
@@ -119,6 +120,12 @@ async fn async_main(cli: Cli) -> ExitCode {
             command: MaintenanceCommand::Status,
         } => return run_status(&cli, lookup).await,
         Command::Prune { job } => return run_prune(&cli, *job, lookup).await,
+        Command::Policy {
+            command: PolicyCommand::Apply,
+        } => return run_policy_apply(&cli, lookup).await,
+        Command::Policy {
+            command: PolicyCommand::Status,
+        } => return run_policy_status(&cli, lookup).await,
         Command::Scheduler { once } => return run_scheduler(&cli, *once, lookup).await,
         Command::Check | Command::Serve | Command::Worker { .. } => {}
         Command::MediaSandbox { .. }
@@ -155,6 +162,7 @@ async fn async_main(cli: Cli) -> ExitCode {
         Command::Migrate
         | Command::Staff { .. }
         | Command::Maintenance { .. }
+        | Command::Policy { .. }
         | Command::Scheduler { .. }
         | Command::Prune { .. }
         | Command::MediaSandbox { .. }
@@ -303,6 +311,71 @@ async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitC
     // Not println!: a closed stdout must not turn into a panic.
     let _ = io::Write::write_all(&mut io::stdout(), lines.as_bytes());
     code
+}
+
+fn describe(policy: Policy) -> String {
+    format!(
+        "revision {}: virus {}, rescan every {} days\n",
+        policy.revision,
+        if policy.virus { "required" } else { "off" },
+        policy.rescan_days,
+    )
+}
+
+async fn run_policy_apply(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let (virus, rescan_days) = match Settings::load_scan_policy(cli, &lookup) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let applied = scan::apply(&pool, virus, rescan_days).await;
+    pool.close().await;
+    let Ok(applied) = applied else {
+        eprintln!("policy: apply failed");
+        return ExitCode::from(1);
+    };
+    let line = applied.map_or_else(|| "unchanged\n".into(), describe);
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), line.as_bytes());
+    ExitCode::SUCCESS
+}
+
+async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let coverage = scan::coverage(&pool).await;
+    pool.close().await;
+    let Ok(coverage) = coverage else {
+        eprintln!("policy: status failed");
+        return ExitCode::from(1);
+    };
+    let (text, healthy) = match coverage {
+        None => ("scanning was never configured\n".into(), false),
+        Some(found) => (
+            format!(
+                "{}clean={} never_scanned={} overdue={} too_large={} failing={} infected={}\n",
+                describe(found.policy),
+                found.clean,
+                found.never_scanned,
+                found.overdue,
+                found.too_large,
+                found.failing,
+                found.infected,
+            ),
+            found.failing == 0 && !found.late,
+        ),
+    };
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), text.as_bytes());
+    ExitCode::from(u8::from(!healthy))
 }
 
 async fn run_prune(
