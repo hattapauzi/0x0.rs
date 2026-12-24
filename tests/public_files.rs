@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -58,14 +60,6 @@ impl Drop for ServerGuard {
     }
 }
 
-async fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 fn db_url_for_pool(base_url: &str, db_name: &str) -> String {
     let (prefix, query) = match base_url.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -85,8 +79,7 @@ async fn spawn_server(
     extra_args: &[(&str, &str)],
     extra_env: &[(&str, &str)],
 ) -> ServerGuard {
-    let public_addr = free_addr().await;
-    let admin_addr = free_addr().await;
+    let (public_addr, admin_addr) = support::replica::server_addrs();
     let db_name: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(pool)
         .await
