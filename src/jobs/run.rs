@@ -51,6 +51,12 @@ impl Maintenance {
         let failure = match kind {
             // No handler yet.
             JobKind::Reclaim | JobKind::Purges => Failure::Internal,
+            // A setting no scrub accepts is not the database's fault.
+            JobKind::Attribution
+                if self.attribution_days > attribution::MAX_CATALOG_ATTRIBUTION_DAYS =>
+            {
+                Failure::Internal
+            }
             JobKind::Attribution | JobKind::Bans | JobKind::Housekeeping => {
                 let started = Instant::now();
                 loop {
@@ -115,14 +121,19 @@ async fn ended_bans(tx: &mut Transaction<'_, Postgres>) -> Result<u64, sqlx::Err
     Ok(deleted.rows_affected())
 }
 
-/// Every delete skips locked rows, so nothing here waits for a staff action.
+/// A session or confirmation in use right now is skipped and waits for the next daily
+/// run. Deleting a session's confirmations can still wait for a preview that is
+/// pruning the same rows.
 async fn housekeeping(tx: &mut Transaction<'_, Postgres>) -> Result<bool, sqlx::Error> {
     let now = clock(tx).await?;
     let mut left = u64::from(BATCH);
     left -= sqlx::query(
-        "DELETE FROM fhost.action_confirmations WHERE id IN (
+        // Materialized: a rescanned subquery would skip past its limit.
+        "WITH doomed AS MATERIALIZED (
              SELECT id FROM fhost.action_confirmations WHERE expires_at <= $1
-             LIMIT $2 FOR UPDATE SKIP LOCKED)",
+             LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM fhost.action_confirmations c USING doomed WHERE c.id = doomed.id",
     )
     .bind(now)
     .bind(left as i64)
@@ -132,14 +143,16 @@ async fn housekeeping(tx: &mut Transaction<'_, Postgres>) -> Result<bool, sqlx::
     left -= sessions::delete_expired_tx(tx, now, left as i64).await?;
     // The newest finished job of each kind stays, however old.
     left -= sqlx::query(
-        "DELETE FROM fhost.jobs WHERE id IN (
+        "WITH doomed AS MATERIALIZED (
              SELECT id FROM fhost.jobs j
              WHERE state IN ('succeeded', 'failed')
                AND finished_at <= $1 - interval '30 days'
                AND EXISTS (SELECT 1 FROM fhost.jobs n
                            WHERE n.kind = j.kind AND n.state IN ('succeeded', 'failed')
                              AND (n.finished_at, n.id) > (j.finished_at, j.id))
-             LIMIT $2 FOR UPDATE SKIP LOCKED)",
+             LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM fhost.jobs j USING doomed WHERE j.id = doomed.id",
     )
     .bind(now)
     .bind(left as i64)

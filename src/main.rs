@@ -192,7 +192,7 @@ async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String
             break;
         };
         total += deleted;
-        // A short batch can also mean rows locked by another writer; the next run gets those.
+        // The scrub waits for rows another writer holds, so a short batch means none are left.
         if deleted < u64::from(batch) {
             outcome = Ok(());
             break;

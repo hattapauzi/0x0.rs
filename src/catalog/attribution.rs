@@ -402,7 +402,8 @@ pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
     Ok(deleted)
 }
 
-/// [`scrub`] inside the caller's transaction.
+/// [`scrub`] inside the caller's transaction. Waits for rows another writer holds, so
+/// fewer than `batch` means nothing eligible was left.
 pub async fn scrub_tx(
     tx: &mut Transaction<'_, Postgres>,
     days: u32,
@@ -412,32 +413,50 @@ pub async fn scrub_tx(
     if batch == 0 {
         return Ok(0);
     }
-    let batch_i64 = i64::from(batch);
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?;
 
-    let res = sqlx::query(
-        "WITH now_ts AS MATERIALIZED (
-             SELECT clock_timestamp() AS ts
-         ),
-         doomed AS (
-             SELECT la.link_id
-             FROM fhost.link_attribution la, now_ts
-             WHERE $1 = 0
-                OR la.disclosure_until <= now_ts.ts
-                OR la.created_at <= now_ts.ts - make_interval(days => $1)
-             ORDER BY la.disclosure_until ASC, la.created_at ASC, la.link_id ASC
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED
+    // One statement per cutoff, so each is an index scan. Every scrub locks in this order.
+    let mut deleted = sqlx::query(
+        "WITH doomed AS MATERIALIZED (
+             SELECT link_id FROM fhost.link_attribution
+             WHERE disclosure_until <= CASE WHEN $2 = 0 THEN 'infinity' ELSE $1 END
+             ORDER BY disclosure_until, created_at, link_id
+             LIMIT $3
+             FOR UPDATE
          )
          DELETE FROM fhost.link_attribution la
          USING doomed
          WHERE la.link_id = doomed.link_id",
     )
+    .bind(now)
     .bind(days_i32)
-    .bind(batch_i64)
+    .bind(i64::from(batch))
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if days > 0 {
+        deleted += sqlx::query(
+            "WITH doomed AS MATERIALIZED (
+                 SELECT link_id FROM fhost.link_attribution
+                 WHERE created_at <= $1 - make_interval(days => $2)
+                 ORDER BY created_at, link_id
+                 LIMIT $3
+                 FOR UPDATE
+             )
+             DELETE FROM fhost.link_attribution la
+             USING doomed
+             WHERE la.link_id = doomed.link_id",
+        )
+        .bind(now)
+        .bind(days_i32)
+        .bind(i64::from(batch) - deleted as i64)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
 
-    let deleted = res.rows_affected();
     if deleted > 0 {
         audit::append(
             tx,

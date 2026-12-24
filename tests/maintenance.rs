@@ -138,6 +138,35 @@ async fn attribution_boundary(pool: PgPool) {
     assert_eq!(attributions(&pool).await, ["inside"]);
 }
 
+/// A row another scrub holds, and then gives back, is waited for and removed.
+#[sqlx::test]
+async fn a_locked_row_is_not_reported_as_scrubbed(pool: PgPool) {
+    let mut other = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    // Every row goes at 0 days; at 7 only the age of these two makes them eligible.
+    for days in [0, 7] {
+        let (_root, m) = maintenance(&pool, days);
+        attributed(&pool, &format!("held{days}"), "8 days").await;
+        attributed(&pool, &format!("free{days}"), "8 days").await;
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("SELECT link_id FROM fhost.link_attribution WHERE link_id = $1 FOR UPDATE")
+            .bind(format!("held{days}"))
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let release = async {
+            wait_for_blocker(&pool, pid).await;
+            lock.rollback().await.unwrap();
+        };
+        let (ran, ()) = tokio::join!(run(&m, JobKind::Attribution), release);
+        assert_eq!(ran, Ran::Done(JobKind::Attribution), "{days}");
+        assert!(attributions(&pool).await.is_empty(), "{days}");
+    }
+}
+
 #[sqlx::test]
 async fn ended_bans_are_removed(pool: PgPool) {
     let (_root, m) = maintenance(&pool, 7);
@@ -206,7 +235,13 @@ async fn a_stale_batch_rolls_back(pool: PgPool) {
     attributed(&pool, "kept", "1 day").await;
     let by = account(&pool).await;
     ban(&pool, by, "192.0.2.0/24", Some("-1 second")).await;
-    for kind in [JobKind::Attribution, JobKind::Bans, JobKind::Reclaim] {
+    let expired = expired_session(&pool, by, "25 hours").await;
+    for kind in [
+        JobKind::Attribution,
+        JobKind::Bans,
+        JobKind::Housekeeping,
+        JobKind::Reclaim,
+    ] {
         enqueue(&pool, kind).await.unwrap();
         let stale = claim(&pool).await.unwrap().unwrap();
         exec(
@@ -226,6 +261,21 @@ async fn a_stale_batch_rolls_back(pool: PgPool) {
     }
     assert_eq!(attributions(&pool).await, ["kept"]);
     assert_eq!(bans(&pool).await, ["192.0.2.0/24"]);
+    assert_eq!(ids(&pool, "fhost.staff_sessions").await, sorted(&[expired]));
+    assert_eq!(ids(&pool, "fhost.action_confirmations").await.len(), 1);
+}
+
+#[sqlx::test]
+async fn invalid_days_are_an_internal_failure(pool: PgPool) {
+    let (_root, m) = maintenance(&pool, u32::MAX);
+    assert_eq!(
+        run(&m, JobKind::Attribution).await,
+        Ran::Failed(JobKind::Attribution)
+    );
+    assert_eq!(
+        job(&pool).await,
+        ("pending".into(), Some("internal".into()))
+    );
 }
 
 #[sqlx::test]
