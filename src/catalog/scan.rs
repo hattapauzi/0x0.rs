@@ -16,7 +16,7 @@ pub struct Policy {
     pub rescan_days: i32,
 }
 
-/// Present files with a live link, each counted once. Blocked content counts only as
+/// Every stored file, linked or not, each counted once. Blocked content counts only as
 /// infected, so the numbers need not add up to every file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct Coverage {
@@ -29,7 +29,7 @@ pub struct Coverage {
     pub too_large: i64,
     pub failing: i64,
     pub infected: i64,
-    /// Some file has been overdue for more than a day.
+    /// Some file has been overdue, or waiting for its first scan, for more than a day.
     pub late: bool,
 }
 
@@ -100,21 +100,21 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
                      WHEN s.clean_at IS NULL THEN 'never_scanned'
                      ELSE 'clean'
                  END AS state,
-                 -- When a clean result stops counting; never while scanning is off.
+                 -- Since when a scan is owed; never while scanning is off. A file never
+                 -- scanned predates the policy, which lets no new one out unscanned.
                  CASE
                      WHEN NOT policy.virus THEN NULL
-                     WHEN s.clean_revision < policy.revision THEN policy.activated_at
+                     WHEN s.clean_at IS NULL THEN policy.activated_at
+                     WHEN s.clean_revision < policy.revision THEN
+                         least(policy.activated_at,
+                             s.clean_at + make_interval(days => policy.rescan_days))
                      ELSE s.clean_at + make_interval(days => policy.rescan_days)
                  END AS due
              FROM policy
              CROSS JOIN fhost.payloads p
              JOIN fhost.generations g
                  ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
-             LEFT JOIN fhost.scans s ON s.digest = p.digest
-             WHERE EXISTS (
-                 SELECT 1 FROM fhost.links l
-                 WHERE l.digest = p.digest AND l.state = 'active'
-                     AND (l.expires_at IS NULL OR l.expires_at > (SELECT at FROM clock)))),
+             LEFT JOIN fhost.scans s ON s.digest = p.digest),
          judged AS (
              SELECT CASE WHEN state = 'clean' AND due <= at THEN 'overdue' ELSE state END AS state,
                  due <= at - interval '24 hours' AS late
@@ -126,7 +126,7 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
                  count(*) FILTER (WHERE state = 'too_large') AS too_large,
                  count(*) FILTER (WHERE state = 'failing') AS failing,
                  count(*) FILTER (WHERE state = 'infected') AS infected,
-                 coalesce(bool_or(state = 'overdue' AND late), false) AS late
+                 coalesce(bool_or(late AND state IN ('overdue', 'never_scanned')), false) AS late
              FROM judged)
          SELECT revision, virus, rescan_days, counts.* FROM policy CROSS JOIN counts",
     )

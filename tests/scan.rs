@@ -844,16 +844,28 @@ async fn old_server_cannot_extend_unscanned(pool: PgPool) {
         // Not active, so a later deadline gives nothing.
         "UPDATE fhost.links SET expires_at = NULL WHERE id = 'old'",
         "UPDATE fhost.links SET state = 'expired', purged = true",
-        "DELETE FROM fhost.links",
     ] {
         sqlx::query(update)
             .execute(&pool)
             .await
             .unwrap_or_else(|error| panic!("{update}: {error}"));
     }
+    // Coming back to life is a new link.
+    let revive = sqlx::query("UPDATE fhost.links SET state = 'active' WHERE id = 'old'")
+        .execute(&pool)
+        .await;
+    assert!(refused(revive.map(drop)));
+    sqlx::query("DELETE FROM fhost.links")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     scanned_clean(&pool, "new", "0 seconds").await;
     v05_publish(&pool, "new").await.unwrap();
+    let repoint = sqlx::query("UPDATE fhost.links SET digest = sha256('old') WHERE id = 'new'")
+        .execute(&pool)
+        .await;
+    assert!(refused(repoint.map(drop)), "other bytes");
     v05_extend(&pool, "new", later).await.unwrap();
     v05_extend(&pool, "new", None).await.unwrap();
     // NULL is the latest, so a date after it is no extension.
@@ -964,7 +976,7 @@ async fn status_counts(pool: PgPool) {
         "UPDATE fhost.scans SET infected_at = clock_timestamp() - interval '1 day'
          WHERE digest = sha256('cleared')",
         "UPDATE fhost.payloads SET blocked = true WHERE digest IN (sha256('banned'), sha256('both'))",
-        // Not counted: no live link, or no stored bytes.
+        // Counted with or without a live link, but not without stored bytes.
         "UPDATE fhost.links SET state = 'expired' WHERE id = 'gone'",
         "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second'
          WHERE id = 'lapsed'",
@@ -973,12 +985,12 @@ async fn status_counts(pool: PgPool) {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
     // Overdue by less than a day does not fail the command.
-    // Never scanned: `never`, `leased`, `outage` and `storage`.
+    // Never scanned: `never`, `leased`, `outage`, `storage`, `gone` and `lapsed`.
     assert_eq!(
         status(&pool).await,
         (
             Some(0),
-            counts("clean=2 never_scanned=4 overdue=2 too_large=1 failing=0 infected=2")
+            counts("clean=2 never_scanned=6 overdue=2 too_large=1 failing=0 infected=2")
         )
     );
     sqlx::query(
@@ -996,7 +1008,7 @@ async fn status_counts(pool: PgPool) {
         (
             Some(0),
             "revision 3: virus off, rescan every 7 days\n\
-             clean=4 never_scanned=4 overdue=0 too_large=1 failing=0 infected=2\n"
+             clean=4 never_scanned=6 overdue=0 too_large=1 failing=0 infected=2\n"
                 .to_owned()
         )
     );
@@ -1004,7 +1016,7 @@ async fn status_counts(pool: PgPool) {
     scanned(&pool, "storage", "failure", "'storage'").await;
     let (code, stdout) = status(&pool).await;
     assert_eq!(code, Some(1), "failing");
-    assert!(stdout.ends_with("never_scanned=2 overdue=0 too_large=1 failing=2 infected=2\n"));
+    assert!(stdout.ends_with("never_scanned=4 overdue=0 too_large=1 failing=2 infected=2\n"));
 
     // A closed stdout is not a panic.
     let (reader, writer) = std::io::pipe().unwrap();
@@ -1053,4 +1065,84 @@ async fn settings_are_named_in_errors(pool: PgPool) {
     let args = ["--config", config.to_str().unwrap(), "policy", "apply"];
     let (_, stdout, _) = zero(&pool, &args, &[]).await;
     assert_eq!(stdout, "revision 1: virus required, rescan every 1 days\n");
+}
+
+/// Moves the newest policy's activation `age` into the past.
+async fn activated(pool: &PgPool, age: &str) {
+    sqlx::query(
+        "UPDATE fhost.scan_policies SET activated_at = clock_timestamp() - $1::interval
+         WHERE revision = (SELECT max(revision) FROM fhost.scan_policies)",
+    )
+    .bind(age)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn status_fails_on_a_stuck_backfill(pool: PgPool) {
+    file(&pool, "waiting").await;
+    apply(&pool, &REQUIRED).await;
+    activated(&pool, "23 hours 59 minutes").await;
+    assert_eq!(status(&pool).await.0, Some(0));
+    activated(&pool, "24 hours 1 minute").await;
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("never_scanned=1 "), "{stdout}");
+    // Nothing is waiting while scanning is off.
+    apply(&pool, &OFF).await;
+    activated(&pool, "3 days").await;
+    assert_eq!(status(&pool).await.0, Some(0));
+}
+
+#[sqlx::test]
+async fn a_new_revision_does_not_reset_the_overdue_clock(pool: PgPool) {
+    file(&pool, "old").await;
+    apply(&pool, &REQUIRED).await;
+    scanned_clean(&pool, "old", "10 days").await;
+    apply(&pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "8")]).await;
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("overdue=1 "), "{stdout}");
+}
+
+#[sqlx::test]
+async fn publish_locks_the_policy_before_the_digest(pool: PgPool) {
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    let staged = catalog.stage(source(&[b"ordered"])).await.unwrap();
+    let digest = sha(b"ordered");
+    sqlx::query("INSERT INTO fhost.payloads (digest) VALUES ($1)")
+        .bind(digest.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    // `policy apply` holds the policy lock while this session holds it back.
+    let mut holder = session(&pool).await;
+    let mut tx = holder.begin().await.unwrap();
+    sqlx::query("LOCK TABLE fhost.scan_policies IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let publish = async {
+        blocked(&pool, 1).await;
+        catalog
+            .publish(
+                staged,
+                CanonicalName::new("ordered", ".txt"),
+                ByteKind::Text,
+                Retention::Fixed { days: 7 },
+            )
+            .await
+    };
+    let check = async {
+        blocked(&pool, 2).await;
+        sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE NOWAIT")
+            .bind(digest.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("the publisher holds the digest while it waits for the policy");
+        tx.commit().await.unwrap();
+    };
+    let (_, published, ()) = tokio::join!(apply(&pool, &OFF), publish, check);
+    published.unwrap();
 }

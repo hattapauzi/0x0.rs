@@ -202,7 +202,8 @@ pub enum MaintenanceCommand {
 pub enum PolicyCommand {
     /// Store the rule that SCAN_VIRUS and SCAN_RESCAN_DAYS describe.
     Apply,
-    /// Show the rule and what it covers; exit 1 if files fail or lag, or no rule exists.
+    /// Show the rule and what it covers of every stored file; exit 1 if scans fail or lag
+    /// by more than a day, or no rule exists.
     Status,
 }
 

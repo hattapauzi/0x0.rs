@@ -26,9 +26,11 @@ CREATE TABLE fhost.scans (
     CHECK (detection IS NULL OR infected_at IS NOT NULL)
 );
 
--- Holds every server to the policy, including one that predates it: a new link, or a
--- longer life for one, needs a clean result for its bytes. Freshness, engine and
+-- Holds every server to the policy, including one that predates it: a new or revived
+-- link, other bytes for one, or a longer life for one, needs a clean result for its bytes. Freshness, engine and
 -- revision are the upload gate's to judge. SQLSTATE ZS001 tells the refusal apart.
+-- The policy read after the lock sees what `apply` committed because each statement takes
+-- its own snapshot under READ COMMITTED, PostgreSQL's default.
 CREATE FUNCTION fhost.require_scan() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     -- SCAN_POLICY_LOCK, as in src/catalog/scan.rs. `policy apply` takes it exclusively,
@@ -51,7 +53,8 @@ CREATE TRIGGER links_publish_scanned BEFORE INSERT ON fhost.links
     EXECUTE FUNCTION fhost.require_scan();
 
 -- NULL never expires. Taking access away needs no scan.
-CREATE TRIGGER links_extend_scanned BEFORE UPDATE ON fhost.links
+CREATE TRIGGER links_update_scanned BEFORE UPDATE ON fhost.links
     FOR EACH ROW WHEN (NEW.state = 'active'
-        AND coalesce(NEW.expires_at, 'infinity') > coalesce(OLD.expires_at, 'infinity'))
+        AND (OLD.state <> 'active' OR NEW.digest <> OLD.digest
+            OR coalesce(NEW.expires_at, 'infinity') > coalesce(OLD.expires_at, 'infinity')))
     EXECUTE FUNCTION fhost.require_scan();
