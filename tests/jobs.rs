@@ -5,7 +5,7 @@ use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use support::{WAIT, session, wait_for_blocker};
 use tokio::time::timeout;
 use uuid::Uuid;
-use zero_host::jobs::{Enqueued, Failure, JobError, JobKind, Lease, claim, enqueue};
+use zero_host::jobs::{Enqueued, Failure, JobError, JobKind, Lease, claim, enqueue, schedule_due};
 
 async fn second_pool(pool: &PgPool) -> PgPool {
     PgPoolOptions::new()
@@ -333,4 +333,222 @@ async fn release_and_again_do_not_use_up_attempts(pool: PgPool) {
     let (state, attempts, failure, ahead) = job(&pool).await;
     assert_eq!((state.as_str(), attempts, failure), ("pending", 0, None));
     assert!(ahead <= 0.0);
+}
+
+const KINDS: [JobKind; 5] = [
+    JobKind::Reclaim,
+    JobKind::Attribution,
+    JobKind::Bans,
+    JobKind::Purges,
+    JobKind::Housekeeping,
+];
+
+async fn scheduled(pool: &PgPool) -> u32 {
+    timeout(WAIT, schedule_due(pool)).await.unwrap().unwrap()
+}
+
+/// `last_interval` of every kind, to show which intervals were marked covered.
+async fn intervals(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT kind, to_char(last_interval AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+         FROM fhost.job_schedules ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn interval(pool: &PgPool, kind: JobKind) -> String {
+    let all = intervals(pool).await;
+    let found = all.into_iter().find(|(name, _)| name == kind.as_str());
+    found.and_then(|(_, at)| at).expect("a covered interval")
+}
+
+async fn set_clock(pool: &PgPool, at: &str) {
+    sqlx::query("UPDATE public.test_clock SET at = $1::timestamptz")
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// A pool whose unqualified `clock_timestamp()` reads a settable table, in a
+/// session time zone with an odd offset from UTC.
+async fn clocked(pool: &PgPool, at: &str) -> PgPool {
+    for sql in [
+        "CREATE TABLE public.test_clock (at timestamptz NOT NULL)",
+        "INSERT INTO public.test_clock VALUES (now())",
+        "CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+         AS 'SELECT at FROM public.test_clock'",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    set_clock(pool, at).await;
+    let options = pool.connect_options().as_ref().clone().options([
+        ("search_path", "public,pg_catalog"),
+        ("TimeZone", "Asia/Kathmandu"),
+    ]);
+    PgPoolOptions::new().connect_with(options).await.unwrap()
+}
+
+#[sqlx::test]
+async fn first_run_enqueues_every_kind(pool: PgPool) {
+    assert_eq!(scheduled(&pool).await, 5);
+    for kind in KINDS {
+        assert!(matches!(
+            enqueue(&pool, kind).await,
+            Ok(Enqueued::Existing(_))
+        ));
+    }
+    assert_eq!(scheduled(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn downtime_catches_up_once(pool: PgPool) {
+    scheduled(&pool).await;
+    while let Some(lease) = claim(&pool).await.unwrap() {
+        lease.complete().await.unwrap();
+    }
+    sqlx::query("UPDATE fhost.job_schedules SET last_interval = last_interval - interval '3 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(scheduled(&pool).await, 5);
+    assert_eq!(scheduled(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn two_schedulers_do_not_duplicate(pool_a: PgPool) {
+    let pool_b = second_pool(&pool_a).await;
+    let results = timeout(
+        WAIT,
+        join_all((0..8).map(|i| schedule_due(if i % 2 == 0 { &pool_a } else { &pool_b }))),
+    )
+    .await
+    .unwrap();
+    let created: u32 = results.into_iter().map(Result::unwrap).sum();
+    assert_eq!(created, 5);
+    assert_eq!(rows(&pool_a).await.len(), 5);
+}
+
+#[sqlx::test]
+async fn a_running_job_does_not_swallow_an_interval(pool: PgPool) {
+    enqueue(&pool, JobKind::Reclaim).await.unwrap();
+    let lease = claimed(&pool).await;
+    enqueue(&pool, JobKind::Bans).await.unwrap();
+    // Three are created; pending bans counts as covered, running reclaim does not.
+    assert_eq!(scheduled(&pool).await, 3);
+    for (kind, at) in intervals(&pool).await {
+        assert_eq!(at.is_none(), kind == "reclaim", "{kind}");
+    }
+    lease.complete().await.unwrap();
+    assert_eq!(scheduled(&pool).await, 1);
+    interval(&pool, JobKind::Reclaim).await;
+}
+
+/// A job appears between the scheduler's read and its insert.
+#[sqlx::test]
+async fn a_job_queued_during_scheduling_is_judged_again(pool: PgPool) {
+    let mut blocker = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    for (state, covered) in [("pending", true), ("running", false)] {
+        let mut lock = blocker.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.jobs (id, kind, state, lease_token, lease_until)
+             VALUES ($1, 'reclaim', $2,
+                     CASE WHEN $2 = 'running' THEN $1 END,
+                     CASE WHEN $2 = 'running' THEN clock_timestamp() END)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(state)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+        let commit = async {
+            wait_for_blocker(&pool, pid).await;
+            lock.commit().await.unwrap();
+        };
+        let (created, ()) = timeout(WAIT, async { tokio::join!(scheduled(&pool), commit) })
+            .await
+            .unwrap();
+        assert_eq!(created, 4, "{state}");
+        let marked = intervals(&pool)
+            .await
+            .iter()
+            .any(|(kind, at)| kind == "reclaim" && at.is_some());
+        assert_eq!(marked, covered, "{state}");
+        sqlx::query("TRUNCATE fhost.jobs, fhost.job_schedules")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[sqlx::test]
+async fn intervals_are_floored_to_the_cadence_in_utc(pool: PgPool) {
+    let clock = clocked(&pool, "2026-03-04 10:44:59.9+00").await;
+    assert_eq!(scheduled(&clock).await, 5);
+    for (kind, expected) in KINDS.into_iter().zip([
+        "2026-03-04 10:00:00",
+        "2026-03-04 10:00:00",
+        "2026-03-04 10:00:00",
+        "2026-03-04 10:30:00",
+        "2026-03-04 00:00:00",
+    ]) {
+        assert_eq!(interval(&pool, kind).await, expected, "{}", kind.as_str());
+    }
+}
+
+#[sqlx::test]
+async fn a_clock_step_back_creates_nothing(pool: PgPool) {
+    let clock = clocked(&pool, "2026-03-04 10:05+00").await;
+    assert_eq!(scheduled(&clock).await, 5);
+    sqlx::query("DELETE FROM fhost.jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = intervals(&pool).await;
+    set_clock(&pool, "2026-03-01 10:05+00").await;
+    assert_eq!(scheduled(&clock).await, 0);
+    assert_eq!(intervals(&pool).await, before);
+}
+
+#[sqlx::test]
+async fn the_interval_is_judged_after_the_schedule_lock(pool: PgPool) {
+    let clock = clocked(&pool, "2026-03-04 10:05+00").await;
+    scheduled(&clock).await;
+    sqlx::query("DELETE FROM fhost.jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut blocker = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    // Kinds are scheduled in order, so this stops the call at its first one.
+    let mut lock = blocker.begin().await.unwrap();
+    sqlx::query("SELECT kind FROM fhost.job_schedules WHERE kind = 'reclaim' FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // Already due before the wait, and a later interval by the end of it.
+    set_clock(&pool, "2026-03-04 11:05+00").await;
+    let advance = async {
+        wait_for_blocker(&pool, pid).await;
+        set_clock(&pool, "2026-03-04 12:05+00").await;
+        lock.rollback().await.unwrap();
+    };
+    let (created, ()) = timeout(WAIT, async { tokio::join!(scheduled(&clock), advance) })
+        .await
+        .unwrap();
+    // Housekeeping's day has not changed.
+    assert_eq!(created, 4);
+    assert_eq!(
+        interval(&pool, JobKind::Reclaim).await,
+        "2026-03-04 12:00:00"
+    );
 }

@@ -1,6 +1,6 @@
 //! The job queue and its fenced leases. What each kind does lives elsewhere.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -20,6 +20,23 @@ pub enum JobKind {
 }
 
 impl JobKind {
+    const ALL: [Self; 5] = [
+        Self::Reclaim,
+        Self::Attribution,
+        Self::Bans,
+        Self::Purges,
+        Self::Housekeeping,
+    ];
+
+    /// How often the scheduler queues this kind.
+    pub fn cadence(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Reclaim | Self::Attribution | Self::Bans => 60 * 60,
+            Self::Purges => 15 * 60,
+            Self::Housekeeping => 24 * 60 * 60,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reclaim => "reclaim",
@@ -31,15 +48,9 @@ impl JobKind {
     }
 
     fn parse(kind: &str) -> Option<Self> {
-        [
-            Self::Reclaim,
-            Self::Attribution,
-            Self::Bans,
-            Self::Purges,
-            Self::Housekeeping,
-        ]
-        .into_iter()
-        .find(|candidate| candidate.as_str() == kind)
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == kind)
     }
 }
 
@@ -105,18 +116,89 @@ pub async fn enqueue(pool: &PgPool, kind: JobKind) -> Result<Enqueued, JobError>
         if let Some(id) = existing {
             return Ok(Enqueued::Existing(id));
         }
-        let created: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO fhost.jobs (id, kind) VALUES ($1, $2)
-             ON CONFLICT (kind) WHERE state IN ('pending', 'running') DO NOTHING
-             RETURNING id",
-        )
-        .bind(Uuid::new_v4())
-        .bind(kind.as_str())
-        .fetch_optional(pool)
-        .await?;
-        if let Some(id) = created {
+        if let Some(id) = insert(pool, kind).await? {
             return Ok(Enqueued::Created(id));
         }
+    }
+    Err(JobError::Unavailable)
+}
+
+/// `None` if a job of that kind is already pending or running.
+async fn insert(executor: impl PgExecutor<'_>, kind: JobKind) -> Result<Option<Uuid>, JobError> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO fhost.jobs (id, kind) VALUES ($1, $2)
+         ON CONFLICT (kind) WHERE state IN ('pending', 'running') DO NOTHING
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(kind.as_str())
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Queues every kind whose current interval no job covers yet, and returns how
+/// many jobs it created. Missed intervals are not replayed.
+pub async fn schedule_due(pool: &PgPool) -> Result<u32, JobError> {
+    let mut created = 0;
+    for kind in JobKind::ALL {
+        created += u32::from(schedule(pool, kind).await?);
+    }
+    Ok(created)
+}
+
+/// One transaction: the schedule row lock serializes schedulers.
+async fn schedule(pool: &PgPool, kind: JobKind) -> Result<bool, JobError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO fhost.job_schedules (kind) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(kind.as_str())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT kind FROM fhost.job_schedules WHERE kind = $1 FOR UPDATE")
+        .bind(kind.as_str())
+        .execute(&mut *tx)
+        .await?;
+    // A statement of its own, so the clock is read after any wait for that lock.
+    // A clock that stepped back gives an earlier interval, which is never due.
+    let due: Option<String> = sqlx::query_scalar(
+        "SELECT now.interval::text
+         FROM fhost.job_schedules s,
+              (SELECT to_timestamp(floor(extract(epoch FROM clock_timestamp()) / $2) * $2)
+                   AS interval) now
+         WHERE s.kind = $1 AND (s.last_interval IS NULL OR s.last_interval < now.interval)",
+    )
+    .bind(kind.as_str())
+    .bind(kind.cadence().as_secs() as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(interval) = due else {
+        return Ok(false);
+    };
+    // As in `enqueue`, another round is only needed if a job appeared after the read.
+    for _ in 0..4 {
+        // Not locked: a running batch holds its job row.
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM fhost.jobs WHERE kind = $1 AND state IN ('pending', 'running')",
+        )
+        .bind(kind.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let created = match active.as_deref() {
+            // It may have started before this interval: leave the interval due.
+            Some("running") => return Ok(false),
+            // It has not started, so it will cover this interval.
+            Some(_) => false,
+            None if insert(&mut *tx, kind).await?.is_some() => true,
+            None => continue,
+        };
+        sqlx::query(
+            "UPDATE fhost.job_schedules SET last_interval = $2::timestamptz WHERE kind = $1",
+        )
+        .bind(kind.as_str())
+        .bind(&interval)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(created);
     }
     Err(JobError::Unavailable)
 }
