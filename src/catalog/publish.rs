@@ -70,10 +70,15 @@ pub(super) async fn lock_digest(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
 ) -> Result<(), Error> {
-    sqlx::query("INSERT INTO fhost.payloads (digest) VALUES ($1) ON CONFLICT (digest) DO NOTHING")
-        .bind(digest.as_slice())
-        .execute(&mut **tx)
-        .await?;
+    let subject_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO fhost.payloads (digest, subject_id) VALUES ($1, $2)
+         ON CONFLICT (digest) DO NOTHING",
+    )
+    .bind(digest.as_slice())
+    .bind(subject_id)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
         .bind(digest.as_slice())
         .fetch_one(&mut **tx)
@@ -204,20 +209,39 @@ impl Catalog {
             "WITH name_scope AS (
                  SELECT restricted FROM fhost.links WHERE digest = $1 AND extension = $2
                  AND canonical_name = $3 AND (state = 'active' OR restricted) FOR UPDATE
-             ) SELECT COALESCE(bool_or(restricted), false) FROM name_scope",
+             )
+             SELECT COALESCE((SELECT bool_or(restricted) FROM name_scope), false)
+                 OR EXISTS (
+                     SELECT 1 FROM fhost.restrictions r
+                     WHERE r.digest = $1
+                       AND r.extension = $2
+                       AND r.canonical_name = $3
+                       AND r.scope = 'link'
+                       AND r.lifted_at IS NULL
+                 )",
         )
         .bind(digest)
         .bind(&name.extension)
         .bind(&name.basename)
         .fetch_one(&mut *tx)
         .await?;
-        let (blocked, saved_size, authoritative): (bool, Option<i64>, Option<Uuid>) =
+        let (blocked_flag, saved_size, authoritative): (bool, Option<i64>, Option<Uuid>) =
             sqlx::query_as(
                 "SELECT blocked, size, generation FROM fhost.payloads WHERE digest = $1",
             )
             .bind(digest)
             .fetch_one(&mut *tx)
             .await?;
+        let blocked_row: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM fhost.restrictions r
+                 WHERE r.digest = $1 AND r.scope = 'digest' AND r.lifted_at IS NULL
+             )",
+        )
+        .bind(digest)
+        .fetch_one(&mut *tx)
+        .await?;
+        let blocked = blocked_flag || blocked_row;
         let current = if let Some(generation) = authoritative {
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT generation FROM fhost.generations
@@ -315,11 +339,13 @@ impl Catalog {
             (id, expires_ms)
         } else {
             let id = random_id()?;
+            let subject_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO fhost.links (id, digest, extension, canonical_name, state, expires_at)
-                 VALUES ($1, $2, $3, $4, 'active', $5)",
+                "INSERT INTO fhost.links (id, subject_id, digest, extension, canonical_name, state, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6)",
             )
             .bind(&id)
+            .bind(subject_id)
             .bind(digest)
             .bind(&name.extension)
             .bind(&name.basename)

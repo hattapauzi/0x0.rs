@@ -227,7 +227,16 @@ impl Catalog {
         // One database snapshot authorizes the path and pins its generation.
         // The read does not persist expiry or hold locks across storage I/O.
         let row = sqlx::query(
-            "SELECT l.restricted OR p.blocked AS restricted,
+            "SELECT (
+                        l.restricted
+                        OR p.blocked
+                        OR EXISTS (
+                            SELECT 1 FROM fhost.restrictions r
+                            WHERE r.lifted_at IS NULL
+                              AND ((r.scope = 'link' AND r.link_id = l.id)
+                                OR (r.scope = 'digest' AND r.digest = p.digest))
+                        )
+                    ) AS restricted,
                     l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > clock_timestamp()) AS active,
                     l.expires_at,
                     l.canonical_name,
