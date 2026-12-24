@@ -59,6 +59,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     media_sandbox_socket: Option<String>,
     #[arg(long, global = true)]
+    scan_clamd_socket: Option<String>,
+    #[arg(long, global = true)]
     access_trusted_proxies: Option<String>,
     #[arg(long, global = true)]
     access_staff_origin: Option<String>,
@@ -410,6 +412,11 @@ pub struct Settings {
     pub public: PublicSettings,
     pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
+    // Read by the upload gate and rescans in later v0.6 tasks.
+    #[allow(dead_code)]
+    pub scan_clamd_socket: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub scan_max_bytes: u64,
     pub expired_link_days: u32,
 }
 
@@ -444,6 +451,7 @@ struct FileConfig {
     storage: public::StorageFileConfig,
     media: MediaFileConfig,
     access: access::AccessFileConfig,
+    scan: ScanFileConfig,
     maintenance: MaintenanceFileConfig,
 }
 
@@ -457,6 +465,13 @@ struct MaintenanceFileConfig {
 #[serde(deny_unknown_fields)]
 struct MediaFileConfig {
     sandbox_socket: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanFileConfig {
+    clamd_socket: Option<String>,
+    max_bytes: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -479,7 +494,7 @@ impl Settings {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], [storage], [media], [access], and [maintenance] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], [media], [access], [scan], and [maintenance] fields",
                 )
             }),
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
@@ -579,6 +594,26 @@ impl Settings {
                 Ok(PathBuf::from(raw))
             })
             .transpose()?;
+        let scan_clamd_socket = cli
+            .scan_clamd_socket
+            .clone()
+            .or_else(|| lookup("SCAN_CLAMD_SOCKET"))
+            .or(file.scan.clamd_socket)
+            .map(|raw| {
+                if raw.is_empty() || raw.chars().any(char::is_control) {
+                    return Err(ConfigError(
+                        "scan: clamd_socket must be a non-empty valid path",
+                    ));
+                }
+                Ok(PathBuf::from(raw))
+            })
+            .transpose()?;
+        let scan_max_bytes = load_scan_max_bytes(lookup("SCAN_MAX_BYTES"), file.scan.max_bytes)?;
+        if scan_clamd_socket.is_some() && public.max_bytes > scan_max_bytes {
+            return Err(ConfigError(
+                "scan: public max_bytes must not exceed scan max_bytes",
+            ));
+        }
         Ok(Self {
             public_bind,
             admin_bind,
@@ -587,6 +622,8 @@ impl Settings {
             public,
             access,
             media_sandbox_socket,
+            scan_clamd_socket,
+            scan_max_bytes,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
@@ -609,6 +646,18 @@ fn load_expired_link_days(
         return Err(ConfigError(GUIDANCE));
     }
     Ok(days)
+}
+
+fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, ConfigError> {
+    const GUIDANCE: &str = "scan: max_bytes must be a positive integer";
+    let value = match env {
+        Some(raw) => public::parse_u64(&raw, GUIDANCE)?,
+        None => file.unwrap_or(public::DEFAULT_MAX_BYTES),
+    };
+    if value == 0 {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(value)
 }
 
 pub(super) fn read_secret_file(
@@ -1064,6 +1113,56 @@ mod tests {
                 assert_eq!(scratch, Path::new("/tmp/cli-scratch"));
             }
         }
+    }
+
+    #[test]
+    fn scan_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let defaults = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(defaults.scan_clamd_socket, None);
+        assert_eq!(defaults.scan_max_bytes, 536_870_912);
+
+        fs::write(
+            &path,
+            "[scan]\nclamd_socket = \"/toml.sock\"\nmax_bytes = 536870913\n",
+        )
+        .unwrap();
+        let toml = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(toml.scan_clamd_socket, Some("/toml.sock".into()));
+        assert_eq!(toml.scan_max_bytes, 536_870_913);
+        let env = |key: &str| match key {
+            "SCAN_CLAMD_SOCKET" => Some("/env.sock".into()),
+            "SCAN_MAX_BYTES" => Some("1000".into()),
+            "PUBLIC_MAX_BYTES" => Some("1000".into()),
+            _ => fixture_database(key),
+        };
+        let from_env = load(&path, &["check"], env).unwrap();
+        assert_eq!(from_env.scan_clamd_socket, Some("/env.sock".into()));
+        assert_eq!(from_env.scan_max_bytes, 1000);
+        let cli = load(&path, &["--scan-clamd-socket", "/cli.sock", "check"], env).unwrap();
+        assert_eq!(cli.scan_clamd_socket, Some("/cli.sock".into()));
+
+        fs::write(&path, "").unwrap();
+        let load_with = |vars: &[(&str, &str)]| {
+            load(&path, &["check"], |key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+                    .or_else(|| fixture_database(key))
+            })
+        };
+        let socket = ("SCAN_CLAMD_SOCKET", "/clamd.sock");
+        let above = ("PUBLIC_MAX_BYTES", "536870913");
+        assert!(load_with(&[socket, above]).is_err());
+        // Without a scanner, its cap limits nothing.
+        assert!(load_with(&[above]).is_ok());
+        assert!(load_with(&[socket, ("SCAN_MAX_BYTES", "1")]).is_err());
+        for bad in ["0", "", "-1", "512M"] {
+            assert!(load_with(&[("SCAN_MAX_BYTES", bad)]).is_err());
+        }
+        assert!(load_with(&[("SCAN_CLAMD_SOCKET", "")]).is_err());
     }
 
     #[test]
