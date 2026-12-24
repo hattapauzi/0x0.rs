@@ -226,7 +226,7 @@ async fn outage_is_not_absence(pool: PgPool) {
     let parked = root.path().join("parked");
     std::fs::rename(&file, &parked).unwrap();
     for link in [&first, &second] {
-        assert_open_error(&local, &path(link), None, Error::Integrity).await;
+        assert_open_error(&local, &path(link), None, Error::Absent).await;
     }
     std::fs::rename(&parked, file).unwrap();
     assert!(local.open(&path(&first), None).await.is_ok());
@@ -600,12 +600,12 @@ async fn missing_before_conditional(pool: PgPool) {
         Some(Error::Integrity)
     );
 
-    // Missing bytes rejected with Integrity before any 304.
+    // Missing bytes rejected with Absent before any 304.
     let parked = root.path().join("parked");
     std::fs::rename(&file_path, &parked).unwrap();
     assert_eq!(
         local.verify_resolved(&resolved).await.err(),
-        Some(Error::Integrity)
+        Some(Error::Absent)
     );
     // resolve itself does not consume the file body.
     assert!(local.resolve(&path(&link)).await.is_ok());

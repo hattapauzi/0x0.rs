@@ -95,10 +95,21 @@ fn opaque_cache_version(
         .collect()
 }
 
-fn map_range_error(error: StoreError) -> Error {
-    // The interval already fits catalog metadata. A backend range rejection is
-    // an object inconsistency, not a client range error.
+fn map_staged_error(error: StoreError) -> Error {
+    // Missing staged bytes are a staged upload integrity failure, never a public 404.
     match error {
+        StoreError::InvalidRange | StoreError::Absent | StoreError::Integrity => Error::Integrity,
+        _ => Error::Unavailable,
+    }
+}
+
+fn map_authorized_store_error(error: StoreError) -> Error {
+    if error == StoreError::Absent {
+        tracing::warn!("authorized generation missing in backing store");
+    }
+    match error {
+        // The interval already fits catalog metadata. A backend range rejection is
+        // an object inconsistency, not a client range error.
         StoreError::InvalidRange => Error::Integrity,
         other => other.into(),
     }
@@ -114,7 +125,11 @@ impl Catalog {
     /// Re-authorize a resolved handle and verify backing object existence and size via HEAD.
     pub async fn verify_resolved(&self, file: &Resolved) -> Result<(), Error> {
         let current = self.check_current(file).await?;
-        let actual_size = self.store.head_size(current.generation).await?;
+        let actual_size = self
+            .store
+            .head_size(current.generation)
+            .await
+            .map_err(map_authorized_store_error)?;
         if actual_size != current.size {
             return Err(Error::Integrity);
         }
@@ -161,14 +176,18 @@ impl Catalog {
         if alive != Some(true) {
             return Err(Error::Stale);
         }
-        let actual_size = self.store.head_size(staged.generation).await?;
+        let actual_size = self
+            .store
+            .head_size(staged.generation)
+            .await
+            .map_err(map_staged_error)?;
         if actual_size != staged.size {
             return Err(Error::Integrity);
         }
         self.store
             .range(staged.generation, 0..staged.size)
             .await
-            .map_err(map_range_error)
+            .map_err(map_staged_error)
     }
 
     async fn check_current(&self, file: &Resolved) -> Result<Resolved, Error> {
@@ -196,7 +215,7 @@ impl Catalog {
             .store
             .range(current.generation, span)
             .await
-            .map_err(map_range_error)?;
+            .map_err(map_authorized_store_error)?;
         Ok(Opened {
             link: current.link,
             size: current.size,

@@ -224,7 +224,12 @@ impl Catalog {
         if current != observed {
             return Err(Error::Conflict);
         }
-        storage_check?;
+        storage_check.map_err(|err| match err {
+            StoreError::Integrity | StoreError::Absent | StoreError::InvalidRange => {
+                Error::Integrity
+            }
+            _ => Error::Unavailable,
+        })?;
         let deadline = policy
             .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
             .map_err(|_| Error::InvalidPolicy)?;

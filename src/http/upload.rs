@@ -64,11 +64,20 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
             InspectError::Unavailable | InspectError::Integrity => UploadError::Unavailable,
         })?;
 
+    // Canonicalize and reject prohibited extensions or invalid names BEFORE any
+    // media decode or sandbox validation work.
+    let name = canonicalize(raw_filename.as_deref(), &facts).map_err(|err| match err {
+        NameError::Invalid => UploadError::BadRequest,
+        NameError::Prohibited => UploadError::UnsupportedMedia,
+    })?;
+
     // Validate media-signature uploads once before publication; never probe on page view.
+    // Skip wasted decode/sandbox work when the canonical extension cannot serve inline media.
     // Failed validation leaves `facts.media = None` so the upload remains a safe attachment
     // and `/raw/` denies it.
     if let ByteClass::Format(token) = &facts.class
         && media::is_media_format_token(token)
+        && media::extension_matches_format(name.extension(), token)
         && let Ok(stream) = state.catalog.staged_stream(&staged).await
         && let Ok(mut scratch) = Scratch::materialize(
             state.settings.scratch_dir(),
@@ -92,11 +101,6 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
         }
     }
 
-    let name = canonicalize(raw_filename.as_deref(), &facts).map_err(|err| match err {
-        NameError::Invalid => UploadError::BadRequest,
-        NameError::Prohibited => UploadError::UnsupportedMedia,
-    })?;
-
     let link = state
         .catalog
         .publish_inspected(staged, name, facts, state.settings.retention)
@@ -109,6 +113,7 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
             CatalogError::Restricted => UploadError::Restricted,
             CatalogError::Unavailable
             | CatalogError::Stale
+            | CatalogError::Absent
             | CatalogError::Integrity
             | CatalogError::NotFound
             | CatalogError::Unsatisfiable { .. }

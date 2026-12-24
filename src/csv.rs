@@ -213,9 +213,8 @@ impl CsvIndex {
 
             let chunk = match next {
                 None => break,
-                Some(Err(StoreError::Integrity | StoreError::Absent)) => {
-                    return Err(CsvError::Integrity);
-                }
+                Some(Err(StoreError::Absent)) => return Err(CsvError::NotFound),
+                Some(Err(StoreError::Integrity)) => return Err(CsvError::Integrity),
                 Some(Err(_)) => return Err(CsvError::Unavailable),
                 Some(Ok(chunk)) => chunk,
             };
@@ -495,6 +494,12 @@ impl CsvIndex {
         json.push_str(",\"total_cols\":")?;
         json.push_u64(self.max_cols)?;
         json.push_byte(b'}')?;
+        // Re-authorize and confirm the same generation immediately after building JSON
+        // so mid-stream restriction, expiry, or replacement never leaks derived cells.
+        catalog
+            .verify_resolved(file)
+            .await
+            .map_err(map_catalog_error)?;
         Ok(json.into_bytes())
     }
 
@@ -559,6 +564,12 @@ impl CsvIndex {
         json.push_str(",\"total_cols\":")?;
         json.push_u64(self.max_cols)?;
         json.push_byte(b'}')?;
+        // Re-authorize and confirm the same generation immediately after building JSON
+        // so mid-stream restriction, expiry, or replacement never leaks derived cell values.
+        catalog
+            .verify_resolved(file)
+            .await
+            .map_err(map_catalog_error)?;
         Ok(json.into_bytes())
     }
 
@@ -600,9 +611,8 @@ async fn extract_single_cell(
 
         let chunk = match next {
             None => break,
-            Some(Err(StoreError::Integrity | StoreError::Absent)) => {
-                return Err(CsvError::Integrity);
-            }
+            Some(Err(StoreError::Absent)) => return Err(CsvError::NotFound),
+            Some(Err(StoreError::Integrity)) => return Err(CsvError::Integrity),
             Some(Err(_)) => return Err(CsvError::Unavailable),
             Some(Ok(chunk)) => chunk,
         };
@@ -711,9 +721,8 @@ where
 
         let chunk = match next {
             None => break,
-            Some(Err(StoreError::Integrity | StoreError::Absent)) => {
-                return Err(CsvError::Integrity);
-            }
+            Some(Err(StoreError::Absent)) => return Err(CsvError::NotFound),
+            Some(Err(StoreError::Integrity)) => return Err(CsvError::Integrity),
             Some(Err(_)) => return Err(CsvError::Unavailable),
             Some(Ok(chunk)) => chunk,
         };
@@ -874,13 +883,17 @@ fn remaining_duration(deadline: Instant) -> Result<Duration, CsvError> {
 fn map_catalog_error(err: CatalogError) -> CsvError {
     match err {
         CatalogError::Restricted => CsvError::Restricted,
-        CatalogError::NotFound => CsvError::NotFound,
+        CatalogError::NotFound | CatalogError::Absent => CsvError::NotFound,
         CatalogError::Unavailable
         | CatalogError::Conflict
         | CatalogError::Stale
         | CatalogError::Timeout => CsvError::Unavailable,
-        CatalogError::Integrity | CatalogError::Unsatisfiable { .. } => CsvError::Integrity,
-        _ => CsvError::Integrity,
+        CatalogError::Integrity
+        | CatalogError::Unsatisfiable { .. }
+        | CatalogError::Empty
+        | CatalogError::TooLarge
+        | CatalogError::Input
+        | CatalogError::InvalidPolicy => CsvError::Integrity,
     }
 }
 

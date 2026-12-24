@@ -222,7 +222,9 @@ impl PublicSettings {
             bytes: self.max_bytes,
             ..Limits::default()
         };
-        Catalog::new(pool, store, limits).map_err(|_| ConfigError("catalog: invalid limits"))
+        Catalog::new(pool, store, limits)
+            .map(|catalog| catalog.with_scratch(self.scratch_dir().to_path_buf()))
+            .map_err(|_| ConfigError("catalog: invalid limits"))
     }
 }
 

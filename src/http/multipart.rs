@@ -205,6 +205,7 @@ fn map_stage_error(err: zero_host::catalog::Error) -> UploadError {
         Error::Restricted => UploadError::Restricted,
         Error::Unavailable
         | Error::Stale
+        | Error::Absent
         | Error::Integrity
         | Error::NotFound
         | Error::Unsatisfiable { .. }

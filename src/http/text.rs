@@ -90,23 +90,38 @@ pub async fn render(file: &Resolved, catalog: &Catalog) -> Result<SafeText, Prev
 
     let input = read_bounded(&mut opened.stream, file.size, MAX_INPUT_BYTES, deadline).await?;
 
-    match kind {
-        TextKind::Plain => render_plain_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
-        TextKind::Markdown => render_markdown_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
-        TextKind::Diagram => render_diagram_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await,
-    }
+    let safe = match kind {
+        TextKind::Plain => render_plain_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await?,
+        TextKind::Markdown => {
+            render_markdown_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await?
+        }
+        TextKind::Diagram => render_diagram_with_limits(&input, MAX_OUTPUT_BYTES, deadline).await?,
+    };
+
+    // Re-authorize and confirm the same generation immediately after rendering
+    // so mid-stream restriction, expiry, or replacement never leaks derived HTML.
+    catalog
+        .verify_resolved(file)
+        .await
+        .map_err(map_catalog_error)?;
+
+    Ok(safe)
 }
 
 fn map_catalog_error(err: CatalogError) -> PreviewError {
     match err {
         CatalogError::Restricted => PreviewError::Restricted,
-        CatalogError::NotFound => PreviewError::NotFound,
+        CatalogError::NotFound | CatalogError::Absent => PreviewError::NotFound,
         CatalogError::Unavailable
         | CatalogError::Conflict
         | CatalogError::Stale
         | CatalogError::Timeout => PreviewError::Unavailable,
-        CatalogError::Integrity | CatalogError::Unsatisfiable { .. } => PreviewError::Integrity,
-        _ => PreviewError::Integrity,
+        CatalogError::Integrity
+        | CatalogError::Unsatisfiable { .. }
+        | CatalogError::Empty
+        | CatalogError::TooLarge
+        | CatalogError::Input
+        | CatalogError::InvalidPolicy => PreviewError::Integrity,
     }
 }
 
@@ -133,9 +148,8 @@ async fn read_bounded(
 
         match next {
             None => break,
-            Some(Err(StoreError::Integrity | StoreError::Absent)) => {
-                return Err(PreviewError::Integrity);
-            }
+            Some(Err(StoreError::Absent)) => return Err(PreviewError::NotFound),
+            Some(Err(StoreError::Integrity)) => return Err(PreviewError::Integrity),
             Some(Err(_)) => return Err(PreviewError::Unavailable),
             Some(Ok(chunk)) => {
                 let next_len = bytes

@@ -10,7 +10,7 @@ pub use inspect::InspectError;
 pub use publish::{ByteKind, CanonicalName, Link};
 pub use read::{Opened, Resolved};
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -42,6 +42,7 @@ pub struct Catalog {
     store: Store,
     limits: Limits,
     stage_lease_ms: i64,
+    scratch_dir: Option<PathBuf>,
 }
 
 impl Catalog {
@@ -61,7 +62,13 @@ impl Catalog {
             store,
             limits,
             stage_lease_ms,
+            scratch_dir: None,
         })
+    }
+
+    pub fn with_scratch(mut self, root: PathBuf) -> Self {
+        self.scratch_dir = Some(root);
+        self
     }
 }
 
@@ -91,6 +98,7 @@ pub enum Error {
     Input,
     Unavailable,
     Stale,
+    Absent,
     Integrity,
     NotFound,
     Restricted,
@@ -108,6 +116,7 @@ impl fmt::Display for Error {
             Self::Input => "input failed",
             Self::Unavailable => "catalog or storage unavailable",
             Self::Stale => "stage lease lost",
+            Self::Absent => "object absent",
             Self::Integrity => "object integrity verification failed",
             Self::NotFound => "link not found",
             Self::Restricted => "access restricted",
@@ -123,7 +132,8 @@ impl std::error::Error for Error {}
 impl From<StoreError> for Error {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::Integrity | StoreError::Absent => Self::Integrity,
+            StoreError::Absent => Self::Absent,
+            StoreError::Integrity => Self::Integrity,
             _ => Self::Unavailable,
         }
     }

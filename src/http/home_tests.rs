@@ -426,3 +426,68 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+#[sqlx::test]
+async fn root_method_not_allowed_headers_and_negotiation(pool: PgPool) {
+    let (state, _dir) = test_state(
+        &pool,
+        "https://files.example.test",
+        true,
+        1024,
+        Retention::Permanent,
+    );
+
+    for method in [Method::DELETE, Method::PUT, Method::PATCH] {
+        let resp = public(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(
+            resp.headers()[header::ALLOW],
+            "GET, HEAD, POST, OPTIONS",
+            "{method}"
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(resp.headers()["x-robots-tag"], "noindex");
+        assert_eq!(resp.headers()[header::VARY], "Accept");
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+    }
+
+    let html_405 = public(state)
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        html_405.headers()[header::ALLOW],
+        "GET, HEAD, POST, OPTIONS"
+    );
+    assert_eq!(html_405.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        html_405.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        html_405.headers()[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    );
+}

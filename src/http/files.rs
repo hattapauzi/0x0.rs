@@ -93,9 +93,15 @@ pub async fn serve_file(
     if surface == Surface::Canonical {
         match preview::choose(&resolved) {
             preview::Representation::Raster | preview::Representation::Video => {
+                if let Err(err) = state.catalog.verify_resolved(&resolved).await {
+                    return map_catalog_error(err, accept, surface, is_head);
+                }
                 return preview::media_page(&resolved, &state.settings.origin, is_head);
             }
             preview::Representation::Csv => {
+                if let Err(err) = state.catalog.verify_resolved(&resolved).await {
+                    return map_catalog_error(err, accept, surface, is_head);
+                }
                 return csv::page(&resolved, is_head);
             }
             preview::Representation::Text
@@ -282,7 +288,7 @@ pub(crate) fn map_catalog_error(
     is_head: bool,
 ) -> Response {
     let public_error = match error {
-        CatalogError::NotFound => PublicError::NotFound,
+        CatalogError::NotFound | CatalogError::Absent => PublicError::NotFound,
         CatalogError::Restricted => PublicError::Restricted,
         CatalogError::Unsatisfiable { size } => PublicError::RangeNotSatisfiable { size },
         CatalogError::Unavailable
@@ -291,8 +297,11 @@ pub(crate) fn map_catalog_error(
         | CatalogError::Timeout => {
             PublicError::Unavailable("service temporarily unavailable", RETRY_AFTER_SECS)
         }
-        CatalogError::Integrity => PublicError::Integrity,
-        _ => PublicError::Integrity,
+        CatalogError::Integrity
+        | CatalogError::Empty
+        | CatalogError::TooLarge
+        | CatalogError::Input
+        | CatalogError::InvalidPolicy => PublicError::Integrity,
     };
     error_response(public_error, accept, surface, is_head)
 }

@@ -716,3 +716,336 @@ async fn csv_http_cache_replacement_on_generation_change_and_mock_s3(pool: PgPoo
         "expected seek to target tile after rebuild, got {r3_ranges:?}"
     );
 }
+
+#[sqlx::test]
+async fn csv_html_shell_verifies_backing_object(pool: PgPool) {
+    let (dir, catalog, settings) = setup(&pool).await;
+    let app = public(PublicState::for_test(catalog.clone(), settings));
+
+    let link = publish_with_facts(
+        &catalog,
+        b"a,b\n1,2\n".to_vec(),
+        "shell.csv",
+        ".csv",
+        verified_text_facts(),
+    )
+    .await;
+    let key: String =
+        sqlx::query_scalar("SELECT storage_key FROM fhost.generations WHERE state = 'present'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let obj_path = dir.path().join("data").join(&key);
+
+    // Healthy backing object returns 200 HTML shell.
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/{}{}", link.id, link.extension))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(
+        ok.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+
+    // Size mismatch returns 500 Internal Server Error.
+    std::fs::write(&obj_path, b"x").unwrap();
+    let mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/{}{}", link.id, link.extension))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Confirmed absent backing object returns 404 Not Found.
+    std::fs::remove_file(&obj_path).unwrap();
+    let absent = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/{}{}", link.id, link.extension))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    assert_eq!(absent.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[sqlx::test]
+async fn csv_read_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    for (query, mutation, expected_status) in [
+        (
+            "rb=0&cb=0",
+            "restrict",
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+        ),
+        ("rb=0&cb=0", "expire", StatusCode::NOT_FOUND),
+        ("rb=0&cb=0", "replace", StatusCode::NOT_FOUND),
+        (
+            "r=0&c=0",
+            "restrict",
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+        ),
+        ("r=0&c=0", "expire", StatusCode::NOT_FOUND),
+        ("r=0&c=0", "replace", StatusCode::NOT_FOUND),
+    ] {
+        let payload = b"colA,colB\nsecretval,2\n";
+        let mid_stream = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let pause_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mid_srv = Arc::clone(&mid_stream);
+        let res_srv = Arc::clone(&resume);
+        let pause_srv = Arc::clone(&pause_enabled);
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", s3_listener.local_addr().unwrap());
+        let s3_server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |req: Request<Body>| {
+                let mid = Arc::clone(&mid_srv);
+                let res = Arc::clone(&res_srv);
+                let pause = Arc::clone(&pause_srv);
+                async move {
+                    if req.method() == Method::HEAD {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, payload.len().to_string())
+                            .header(header::ETAG, "\"mock-etag\"")
+                            .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    let range_hdr = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("bytes=0-");
+                    let (start, end) = if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                        let (a, b) = spec.split_once('-').unwrap();
+                        let s: usize = a.parse().unwrap();
+                        let e: usize = if b.is_empty() {
+                            payload.len() - 1
+                        } else {
+                            b.parse::<usize>().unwrap().min(payload.len() - 1)
+                        };
+                        (s, e)
+                    } else {
+                        (0, payload.len() - 1)
+                    };
+                    let slice = payload[start..=end].to_vec();
+                    let content_range = format!("bytes {start}-{end}/{}", payload.len());
+                    if !pause.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .header(header::CONTENT_RANGE, content_range)
+                            .header(header::ETAG, "\"mock-etag\"")
+                            .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                    let split = slice.len() / 2;
+                    let first = Bytes::copy_from_slice(&slice[..split]);
+                    let second = Bytes::copy_from_slice(&slice[split..]);
+                    let body = stream::unfold(
+                        (0u8, Some(first), Some(second)),
+                        move |(step, mut f, mut s)| {
+                            let mid = Arc::clone(&mid);
+                            let res = Arc::clone(&res);
+                            async move {
+                                match step {
+                                    0 => Some((
+                                        Ok::<Bytes, std::io::Error>(f.take().unwrap()),
+                                        (1, None, s),
+                                    )),
+                                    1 => {
+                                        mid.notify_one();
+                                        res.notified().await;
+                                        Some((
+                                            Ok::<Bytes, std::io::Error>(s.take().unwrap()),
+                                            (2, None, None),
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(header::CONTENT_RANGE, content_range)
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }));
+            axum::serve(s3_listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::s3(
+            AmazonS3Builder::new()
+                .with_endpoint(&endpoint)
+                .with_bucket_name("test-bucket")
+                .with_disable_bulk_delete(true)
+                .with_region("us-east-1")
+                .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(5)))
+                .with_allow_http(true)
+                .with_skip_signature(true)
+                .with_retry(RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                }),
+        )
+        .unwrap();
+        let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+        let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
+        let app = public(PublicState::for_test(catalog, settings));
+
+        let generation = uuid::Uuid::new_v4();
+        let mut id = uuid::Uuid::new_v4().simple().to_string();
+        id.push_str(&uuid::Uuid::new_v4().simple().to_string());
+        let mut digest32 = [0u8; 32];
+        digest32[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        digest32[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        sqlx::query("INSERT INTO fhost.payloads (digest, size, kind) VALUES ($1, $2, 'text')")
+            .bind(digest32.as_slice())
+            .bind(payload.len() as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.generations (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+             VALUES ($1, 'private/' || $1::text, 'ordinary', 'present', $4, clock_timestamp() + interval '1 hour', $2, $3)",
+        )
+        .bind(generation)
+        .bind(digest32.as_slice())
+        .bind(payload.len() as i64)
+        .bind(uuid::Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE fhost.payloads SET generation = $1 WHERE digest = $2")
+            .bind(generation)
+            .bind(digest32.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.generation_facts (generation, revision, byte_kind, byte_class)
+             VALUES ($1, 1, 'text', 'text')",
+        )
+        .bind(generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.links (id, extension, digest, canonical_name, state)
+             VALUES ($1, '.csv', $2, 'data.csv', 'active')",
+        )
+        .bind(&id)
+        .bind(digest32.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let uri = format!("/csv/{id}.csv?{query}");
+        // Warm cache first without pausing so the second request hits `read_tile`/`read_cell` directly.
+        let warm = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+
+        // Now arm mid-stream pause during `read_tile` / `read_cell`.
+        pause_enabled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let uri_req = uri.clone();
+        let req_task = tokio::spawn(async move {
+            app.oneshot(Request::builder().uri(uri_req).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), mid_stream.notified())
+            .await
+            .expect("csv stream never paused mid-body");
+
+        match mutation {
+            "restrict" => {
+                sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+                    .bind(&id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "expire" => {
+                sqlx::query(
+                    "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+                )
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "replace" => {
+                let new_gen = uuid::Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO fhost.generations (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+                     VALUES ($1, 'private/' || $1::text, 'ordinary', 'present', $4, clock_timestamp() + interval '1 hour', $2, $3)",
+                )
+                .bind(new_gen)
+                .bind(digest32.as_slice())
+                .bind(payload.len() as i64)
+                .bind(uuid::Uuid::new_v4())
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query("UPDATE fhost.payloads SET generation = $1 WHERE digest = $2")
+                    .bind(new_gen)
+                    .bind(digest32.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        resume.notify_one();
+        let resp = req_task.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "query={query} mutation={mutation}"
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            !body_str.contains("secretval") && !body_str.contains("colA"),
+            "leaked CSV data for query={query} mutation={mutation}: {body_str}"
+        );
+        s3_server.abort();
+    }
+}

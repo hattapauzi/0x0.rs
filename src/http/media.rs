@@ -146,6 +146,12 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
         return files::error_response(PublicError::NotFound, accept, Surface::Poster, is_head);
     }
 
+    // Re-verify backing object existence/size before acquiring a poster slot or
+    // hitting MediaError conversion (so confirmed absent objects return 404).
+    if let Err(err) = state.catalog.verify_resolved(&resolved).await {
+        return files::map_catalog_error(err, accept, Surface::Poster, is_head);
+    }
+
     let jpeg = match media::poster_with(
         &resolved,
         &state.catalog,

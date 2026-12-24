@@ -55,7 +55,7 @@ impl std::error::Error for InspectError {}
 impl From<Error> for InspectError {
     fn from(error: Error) -> Self {
         match error {
-            Error::Integrity => Self::Integrity,
+            Error::Integrity | Error::Absent => Self::Integrity,
             _ => Self::Unavailable,
         }
     }
@@ -739,9 +739,10 @@ impl Catalog {
         let (kind, class) = if need_zip_scratch {
             drop(stream);
             let scratch_stream = self.staged_stream(staged).await?;
+            let fallback = std::env::temp_dir();
+            let scratch_root = self.scratch_dir.as_deref().unwrap_or(&fallback);
             let mut scratch =
-                Scratch::materialize(&std::env::temp_dir(), scratch_stream, self.limits.bytes)
-                    .await?;
+                Scratch::materialize(scratch_root, scratch_stream, self.limits.bytes).await?;
             let actual_len = scratch
                 .file_mut()
                 .metadata()

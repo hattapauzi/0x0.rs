@@ -641,16 +641,14 @@ async fn conditional_ranges(pool: PgPool) {
     assert_eq!(after_gen_ir.status, 200);
     assert_eq!(after_gen_ir.body, b"0123456789");
 
-    // Missing object before 304 / HEAD MUST fail (never return 304 or HEAD 200!).
+    // Missing object before 304 / HEAD MUST return 404 (never 304 or HEAD 200!).
     fs::remove_file(root.join(format!("private/{new_gen}"))).unwrap();
     let missing_inm = raw_request(server.addr, "GET", &dl, &[("If-None-Match", &new_etag)]).await;
-    assert_ne!(missing_inm.status, 304);
-    assert_ne!(missing_inm.status, 404);
+    assert_eq!(missing_inm.status, 404);
     assert_error_headers(&missing_inm);
 
     let missing_head = raw_request(server.addr, "HEAD", &dl, &[]).await;
-    assert_ne!(missing_head.status, 200);
-    assert_ne!(missing_head.status, 404);
+    assert_eq!(missing_head.status, 404);
     assert_error_headers(&missing_head);
 
     // Denial after cached success -> 451 even with matching If-None-Match!

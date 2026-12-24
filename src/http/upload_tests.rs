@@ -708,3 +708,94 @@ async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+#[sqlx::test]
+async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
+    let (mut state, _dir) = test_state(&pool, 4096, Retention::default());
+    std::fs::create_dir_all(state.settings.scratch_dir()).unwrap();
+    // Point media sandbox at a nonexistent socket so any accidental video probe fails loudly.
+    state.media_config = Arc::new(zero_host::media::sandbox::SandboxConfig::with_socket(
+        Some(std::path::PathBuf::from("/nonexistent-0x0-media.sock")),
+        state.settings.max_bytes,
+    ));
+
+    // Real valid 1x1 PNG bytes generated via `image`.
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(1, 1)
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .unwrap();
+    let png_bytes = png_buf.into_inner();
+    let png_bytes: &[u8] = &png_bytes;
+    // Minimal MP4 ftyp header (recognized by inspection as ByteClass::Format("mp4")).
+    let mp4_bytes: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41";
+
+    for (filename, payload) in [
+        ("payload.exe", png_bytes),
+        ("payload.jar", png_bytes),
+        ("payload.class", mp4_bytes),
+        ("payload.exe", mp4_bytes),
+    ] {
+        let resp = public(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={B}"),
+                    )
+                    .body(Body::from(form(filename, payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{filename}"
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    // No links or validated media facts should have been published for rejected extensions.
+    let link_count: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(link_count, 0);
+    let media_facts_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.generation_facts WHERE media_kind IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(media_facts_count, 0);
+
+    // Mismatched extension: valid PNG bytes named payload.txt must upload as attachment
+    // WITHOUT decoding/persisting MediaFacts.
+    let resp = public(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("payload.txt", png_bytes)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let media_facts_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.generation_facts WHERE media_kind IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        media_facts_count, 0,
+        "mismatched extension (.txt for PNG bytes) must skip media validation"
+    );
+}

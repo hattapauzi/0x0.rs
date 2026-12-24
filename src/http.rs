@@ -65,7 +65,8 @@ pub fn public(state: PublicState) -> Router {
             "/",
             get(home::index)
                 .options(home::options)
-                .merge(post(upload::upload).layer(DefaultBodyLimit::disable())),
+                .merge(post(upload::upload).layer(DefaultBodyLimit::disable()))
+                .fallback(home_method_not_allowed),
         )
         .route("/assets/public.css", get(home::css))
         .route("/assets/upload.js", get(home::js))
@@ -87,17 +88,33 @@ async fn grid_js() -> Response {
     home::static_asset("text/javascript; charset=utf-8", files::csv::GRID_JS)
 }
 
-fn surface_for_path(raw_path: &str) -> errors::Surface {
-    if raw_path.starts_with("/download/") {
-        errors::Surface::Download
-    } else if raw_path.starts_with("/raw/") {
-        errors::Surface::Raw
-    } else if raw_path.starts_with("/thumb/") {
-        errors::Surface::Poster
-    } else if raw_path.starts_with("/csv/") {
-        errors::Surface::Csv
+async fn home_method_not_allowed(req: Request) -> Response {
+    let is_head = req.method() == Method::HEAD;
+    let accept = req.headers().get(header::ACCEPT);
+    files::error_response(
+        errors::PublicError::MethodNotAllowed("GET, HEAD, POST, OPTIONS"),
+        accept,
+        errors::Surface::Canonical,
+        is_head,
+    )
+}
+
+fn classify_public_path(raw_path: &str) -> Option<(errors::Surface, &str)> {
+    if let Some(rest) = raw_path.strip_prefix("/download/") {
+        Some((errors::Surface::Download, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/raw/") {
+        Some((errors::Surface::Raw, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/thumb/") {
+        Some((errors::Surface::Poster, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/csv/") {
+        Some((errors::Surface::Csv, rest))
+    } else if let Some(rest) = raw_path.strip_prefix('/')
+        && !rest.is_empty()
+        && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
+    {
+        Some((errors::Surface::Canonical, rest))
     } else {
-        errors::Surface::Canonical
+        None
     }
 }
 
@@ -111,7 +128,9 @@ async fn enforce_uri_length(req: Request, next: Next) -> Response {
     if raw_uri_len(req.uri()) > files::MAX_URI_BYTES {
         let is_head = req.method() == Method::HEAD;
         let accept = req.headers().get(header::ACCEPT).cloned();
-        let surface = surface_for_path(req.uri().path());
+        let surface = classify_public_path(req.uri().path())
+            .map(|(surface, _)| surface)
+            .unwrap_or(errors::Surface::Canonical);
         return files::error_response(
             errors::PublicError::UriTooLong,
             accept.as_ref(),
@@ -129,32 +148,17 @@ async fn public_dispatch(
 ) -> Response {
     // Drop the request body immediately before awaiting catalog/storage I/O.
     let (head, _body) = req.into_parts();
-    let (surface, rest) = {
-        let raw_path = head.uri.path();
-        if let Some(rest) = raw_path.strip_prefix("/download/") {
-            (errors::Surface::Download, rest.to_owned())
-        } else if let Some(rest) = raw_path.strip_prefix("/raw/") {
-            (errors::Surface::Raw, rest.to_owned())
-        } else if let Some(rest) = raw_path.strip_prefix("/thumb/") {
-            (errors::Surface::Poster, rest.to_owned())
-        } else if let Some(rest) = raw_path.strip_prefix("/csv/") {
-            (errors::Surface::Csv, rest.to_owned())
-        } else if let Some(rest) = raw_path.strip_prefix('/')
-            && !rest.is_empty()
-            && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
-        {
-            (errors::Surface::Canonical, rest.to_owned())
-        } else {
-            let is_head = head.method == Method::HEAD;
-            let accept = head.headers.get(header::ACCEPT);
-            return files::error_response(
-                errors::PublicError::NotFound,
-                accept,
-                errors::Surface::Canonical,
-                is_head,
-            );
-        }
+    let Some((surface, rest)) = classify_public_path(head.uri.path()) else {
+        let is_head = head.method == Method::HEAD;
+        let accept = head.headers.get(header::ACCEPT);
+        return files::error_response(
+            errors::PublicError::NotFound,
+            accept,
+            errors::Surface::Canonical,
+            is_head,
+        );
     };
+    let rest = rest.to_owned();
     if surface == errors::Surface::Csv {
         return files::csv::serve(&state, &csv_cache, &rest, head).await;
     }

@@ -694,3 +694,29 @@ async fn prohibited_does_not_persist_facts_and_non_pe_large_mz_passes(pool: PgPo
         Some(InspectError::Unavailable)
     );
 }
+
+#[sqlx::test]
+async fn zip_inspection_uses_configured_scratch_dir(pool: PgPool) {
+    let (_root, base_catalog) = catalog(&pool, Limits::default());
+    let payload = vec![b'z'; 70_000];
+    let zip = make_zip(&[(b"hello.txt", b"", &payload)]);
+    assert!(zip.len() > 64 * 1024);
+
+    let staged = stage_bytes(&base_catalog, &zip).await;
+
+    // With a nonexistent configured scratch directory, inspection must fail closed
+    // with Unavailable instead of falling back to the system temp dir.
+    let bad_scratch = std::path::PathBuf::from("/nonexistent-0x0-scratch");
+    let bad_catalog = base_catalog.clone().with_scratch(bad_scratch);
+    assert_eq!(
+        bad_catalog.inspect(&staged).await.err(),
+        Some(InspectError::Unavailable)
+    );
+
+    // With a valid configured scratch directory, inspection succeeds.
+    let real_scratch = tempfile::tempdir().unwrap();
+    let good_catalog = base_catalog.with_scratch(real_scratch.path().to_path_buf());
+    let facts = good_catalog.inspect(&staged).await.unwrap();
+    assert_eq!(facts.class, ByteClass::Format("zip".into()));
+    assert_eq!(facts.kind, ByteKind::Binary);
+}
