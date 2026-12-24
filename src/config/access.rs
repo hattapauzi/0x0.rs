@@ -19,11 +19,9 @@ const PROXIES_GUIDANCE: &str = "access: trusted_proxies must list IP addresses o
 #[derive(Clone, Debug)]
 pub struct AccessSettings {
     pub trusted_proxies: Vec<IpNet>,
-    // Read by the private staff API and attribution tasks (Tasks 3-5).
-    #[allow(dead_code)]
     pub staff_origin: Option<String>,
-    #[allow(dead_code)]
     pub development: bool,
+    // Read by the attribution task (Task 5).
     #[allow(dead_code)]
     pub attribution_days: u32,
     pub login_attempts: u32,

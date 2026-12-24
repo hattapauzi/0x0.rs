@@ -9,6 +9,7 @@ mod home;
 mod home_tests;
 mod media;
 mod multipart;
+mod staff;
 mod upload;
 #[cfg(test)]
 mod upload_tests;
@@ -31,6 +32,7 @@ use zero_host::{
     csv::CsvCache,
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
+    staff::Staff,
 };
 
 use crate::{
@@ -138,6 +140,9 @@ fn classify_public_path(raw_path: &str) -> Option<(errors::Surface, &str)> {
     } else if let Some(rest) = raw_path.strip_prefix('/')
         && !rest.is_empty()
         && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
+        && rest != "api"
+        && !rest.starts_with("api/")
+        && !rest.starts_with("admin/")
     {
         Some((errors::Surface::Canonical, rest))
     } else {
@@ -192,11 +197,23 @@ async fn public_dispatch(
     files::serve_file(&state, &rest, surface, head).await
 }
 
+#[cfg(test)]
 pub fn internal(pool: PgPool) -> Router {
-    Router::new()
+    internal_with_staff(pool, None)
+}
+
+pub fn internal_with_staff(pool: PgPool, staff_state: Option<staff::StaffState>) -> Router {
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(pool)
+        .with_state(pool);
+    if let Some(staff_state) = staff_state {
+        let trusted = staff_state.trusted_proxies.clone();
+        let api = staff::router(staff_state)
+            .layer(axum::middleware::from_fn_with_state(trusted, client::layer));
+        router = router.nest("/api/v1", api);
+    }
+    router
 }
 
 pub async fn serve(
@@ -204,6 +221,7 @@ pub async fn serve(
     admin_bind: SocketAddr,
     pool: PgPool,
     state: PublicState,
+    staff_service: Staff,
 ) -> io::Result<()> {
     if state.settings.validate().is_err() {
         tracing::error!("invalid public settings");
@@ -224,6 +242,20 @@ pub async fn serve(
             "invalid access settings",
         ));
     }
+
+    let staff_state = match state.access.staff_origin.as_deref() {
+        Some(origin) => {
+            let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
+            let built =
+                staff::StaffState::new(staff_service, state.limiter.clone(), trusted, origin)
+                    .map_err(|_| {
+                        tracing::error!("invalid staff_origin");
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
+                    })?;
+            Some(built)
+        }
+        None => None,
+    };
 
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
@@ -276,7 +308,8 @@ pub async fn serve(
     servers.spawn(async move {
         axum::serve(
             admin_listener,
-            internal(admin_pool).into_make_service_with_connect_info::<SocketAddr>(),
+            internal_with_staff(admin_pool, staff_state)
+                .into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(wait_for_stop(admin_stop))
         .await
@@ -586,6 +619,82 @@ mod tests {
         assert_eq!(status(internal(pool), "/readyz").await, StatusCode::OK);
     }
 
+    #[sqlx::test]
+    async fn internal_staff_subrouter_uses_client_layer_independently_of_probes(pool: PgPool) {
+        use axum::extract::connect_info::MockConnectInfo;
+
+        let staff_service = Staff::new(pool.clone());
+        let access = AccessSettings {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            staff_origin: Some("https://staff.example.test".into()),
+            ..AccessSettings::default()
+        };
+        let limiter = Limiter::new(pool.clone(), access.limit_config());
+        let staff_state = staff::StaffState::new(
+            staff_service,
+            limiter,
+            access.trusted_proxies.as_slice().into(),
+            access.staff_origin.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        let app = internal_with_staff(pool, Some(staff_state));
+
+        // Probes stay outside client::layer (work with no ConnectInfo and malformed XFF).
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // /api/v1/* requires ConnectInfo via client::layer.
+        let no_peer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("host", "staff.example.test")
+                    .header("origin", "https://staff.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_peer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(no_peer.headers()[header::CACHE_CONTROL], "no-store");
+
+        // With MockConnectInfo from a trusted proxy, malformed XFF fails with 400.
+        let with_peer = app.layer(MockConnectInfo(SocketAddr::new(
+            "10.0.0.2".parse().unwrap(),
+            4000,
+        )));
+        let bad_xff = with_peer
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("host", "staff.example.test")
+                    .header("origin", "https://staff.example.test")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_xff.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_xff.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
     async fn raw_get(addr: SocketAddr, path: &str, extra: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -608,7 +717,8 @@ mod tests {
         let state = trusting(state, &["127.0.0.0/8"]);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
-        let server = tokio::spawn(serve(public_addr, admin_addr, pool, state));
+        let staff_service = Staff::new(pool.clone());
+        let server = tokio::spawn(serve(public_addr, admin_addr, pool, state, staff_service));
         let mut ready = String::new();
         for _ in 0..100 {
             ready = raw_get(admin_addr, "/healthz", "").await;
@@ -647,9 +757,10 @@ mod tests {
         state.settings = Arc::new(bad);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
+        let staff_service = Staff::new(pool.clone());
         let err = timeout(
             Duration::from_secs(5),
-            serve(public_addr, admin_addr, pool, state),
+            serve(public_addr, admin_addr, pool, state, staff_service),
         )
         .await
         .unwrap()
@@ -664,10 +775,11 @@ mod tests {
         let (state, _dir) = test_public_state(&empty_pool);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
+        let staff_service = Staff::new(empty_pool.clone());
         assert!(
             timeout(
                 Duration::from_secs(5),
-                serve(public_addr, admin_addr, empty_pool, state),
+                serve(public_addr, admin_addr, empty_pool, state, staff_service),
             )
             .await
             .unwrap()
@@ -682,9 +794,10 @@ mod tests {
         let guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let busy_addr = guard.local_addr().unwrap();
         let public_addr = free_addr().await;
+        let staff_service = Staff::new(pool.clone());
         let error = timeout(
             Duration::from_secs(5),
-            serve(public_addr, busy_addr, pool, state),
+            serve(public_addr, busy_addr, pool, state, staff_service),
         )
         .await
         .unwrap()

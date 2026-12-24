@@ -270,6 +270,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         settings.public.scratch_dir().to_path_buf(),
     ));
     let limiter = Limiter::new(pool.clone(), settings.access.limit_config());
+    let staff = Staff::new(pool.clone());
     let state = PublicState {
         catalog,
         settings: Arc::new(settings.public),
@@ -278,7 +279,13 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         poster_cache: media::PosterCache::default(),
         limiter,
     };
-    http::serve(settings.public_bind, settings.admin_bind, pool, state)
-        .await
-        .map_err(|_| "server: failed to run listeners")
+    http::serve(
+        settings.public_bind,
+        settings.admin_bind,
+        pool,
+        state,
+        staff,
+    )
+    .await
+    .map_err(|_| "server: failed to run listeners")
 }
