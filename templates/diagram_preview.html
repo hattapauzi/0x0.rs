@@ -1,0 +1,2 @@
+{% extends "preview.html" %}
+{% block content %}{% if has_diagram %}<div class="diagram-host" data-diagram-host><pre class="preview-text diagram-source" data-diagram-source>{{ content|safe }}</pre></div>{% else %}<pre class="preview-text diagram-source">{{ content|safe }}</pre>{% endif %}{% endblock %}

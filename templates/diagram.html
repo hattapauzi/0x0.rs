@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Diagram</title>
+<style nonce="{{ nonce }}">
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+#diagram-root {
+  padding: 0.75rem;
+  display: flex;
+  justify-content: center;
+}
+#diagram-root > svg {
+  max-width: 100%;
+  height: auto;
+}
+</style>
+</head>
+<body>
+<div id="diagram-root"></div>
+<script src="{{ origin }}/assets/vendor/mermaid/mermaid.min.js" nonce="{{ nonce }}"></script>
+<script src="{{ origin }}/assets/diagram-frame.js" nonce="{{ nonce }}"></script>
+</body>
+</html>

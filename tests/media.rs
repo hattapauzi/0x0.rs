@@ -1,0 +1,1284 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::SocketAddr,
+    os::unix::io::AsRawFd,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::sleep,
+};
+use zero_host::{
+    catalog::{ByteClass, ByteKind, CanonicalName, FileFacts, Limits, Link, MediaFacts},
+    media::{
+        self, MediaError, PosterCache,
+        sandbox::{self, SandboxConfig, VideoFormat},
+    },
+    retention::Retention,
+    storage::Scratch,
+};
+
+mod support;
+
+struct ServerGuard {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct RawResponse {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
+
+async fn try_send_raw(addr: SocketAddr, req: &[u8]) -> std::io::Result<RawResponse> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(req).await?;
+    stream.flush().await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("missing header end in {:?}", String::from_utf8_lossy(&buf)),
+            )
+        })?;
+    let head = std::str::from_utf8(&buf[..header_end])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing status"))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing code"))?
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Ok(RawResponse {
+        status,
+        headers,
+        body: buf[header_end + 4..].to_vec(),
+    })
+}
+
+async fn send_raw(addr: SocketAddr, req: &[u8]) -> RawResponse {
+    try_send_raw(addr, req).await.unwrap()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn db_url_for_pool(base_url: &str, db_name: &str) -> String {
+    let (prefix, query) = match base_url.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base_url, None),
+    };
+    let (authority, _) = prefix
+        .rsplit_once('/')
+        .expect("DATABASE_URL must contain database path");
+    match query {
+        Some(q) => format!("{authority}/{db_name}?{q}"),
+        None => format!("{authority}/{db_name}"),
+    }
+}
+
+async fn spawn_server(
+    pool: &PgPool,
+    data_dir: &Path,
+    scratch_dir: &Path,
+    extra_env: &[(&str, &str)],
+) -> ServerGuard {
+    let public_port = free_port();
+    let admin_port = free_port();
+    let public_addr: SocketAddr = format!("127.0.0.1:{public_port}").parse().unwrap();
+    let admin_addr: SocketAddr = format!("127.0.0.1:{admin_port}").parse().unwrap();
+    let origin = format!("http://127.0.0.1:{public_port}");
+    let db_name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let base_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let db_url = db_url_for_pool(&base_url, &db_name);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_0x0"));
+    cmd.args([
+        "serve",
+        "--public-bind",
+        &public_addr.to_string(),
+        "--admin-bind",
+        &admin_addr.to_string(),
+        "--public-origin",
+        &origin,
+        "--storage-backend",
+        "local",
+        "--storage-root",
+        data_dir.to_str().unwrap(),
+        "--storage-scratch",
+        scratch_dir.to_str().unwrap(),
+    ])
+    .env_clear()
+    .env("DATABASE_URL", db_url)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+            }
+            panic!("0x0 serve exited early with {status}: {err}");
+        }
+        if let Ok(resp) = try_send_raw(
+            admin_addr,
+            b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+            && resp.status == 200
+        {
+            return ServerGuard {
+                child,
+                addr: public_addr,
+            };
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut err = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+    }
+    panic!("server did not become ready in time: {err}");
+}
+
+async fn upload_multipart(
+    addr: SocketAddr,
+    filename: &str,
+    content_type: &str,
+    data: &[u8],
+) -> String {
+    let boundary = "----zero-media-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let req_head = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        addr.port(),
+        body.len()
+    );
+    let mut req = req_head.into_bytes();
+    req.extend_from_slice(&body);
+    let resp = send_raw(addr, &req).await;
+    assert_eq!(
+        resp.status,
+        200,
+        "upload {filename} failed: {:?}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    String::from_utf8(resp.body).unwrap().trim().to_owned()
+}
+
+fn path_of(url: &str) -> String {
+    let after_scheme = url.split_once("://").unwrap().1;
+    after_scheme[after_scheme.find('/').unwrap()..].to_owned()
+}
+
+fn make_raster_bytes(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
+    let img = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([(x * 13) as u8, (y * 17) as u8, 128, 255])
+    });
+    let dyn_img = DynamicImage::ImageRgba8(img);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    dyn_img.write_to(&mut buf, format).unwrap();
+    buf.into_inner()
+}
+
+fn make_video_bytes(ext: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(format!("sample.{ext}"));
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x48:rate=10",
+        ])
+        .args(if ext == "mp4" {
+            &[
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ][..]
+        } else {
+            &["-c:v", "libvpx", "-b:v", "120k"][..]
+        })
+        .arg(&out)
+        .status()
+        .expect("host ffmpeg required for media integration tests");
+    assert!(status.success(), "ffmpeg failed generating {ext} fixture");
+    fs::read(&out).unwrap()
+}
+
+fn make_oversized_png_header(width: u32, height: u32) -> Vec<u8> {
+    // Minimal PNG signature + IHDR chunk declaring huge dimensions (not enough data to decode).
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    out.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&ihdr);
+    // CRC isn't even needed to fail dimension check, or add real CRC via simple table.
+    out.extend_from_slice(&crc32(b"IHDR", &ihdr).to_be_bytes());
+    let idat: &[u8] = &[0x78, 0x9C, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01];
+    out.extend_from_slice(&(idat.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(idat);
+    out.extend_from_slice(&crc32(b"IDAT", idat).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&crc32(b"IEND", &[]).to_be_bytes());
+    out
+}
+
+fn crc32(kind: &[u8], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+async fn scratch_from(bytes: &[u8], root: &Path) -> Scratch {
+    Scratch::materialize(
+        root,
+        stream::iter([Ok(Bytes::copy_from_slice(bytes))]).boxed(),
+        64 * 1024 * 1024,
+    )
+    .await
+    .unwrap()
+}
+
+fn format_facts(token: &str) -> FileFacts {
+    FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format(token.to_owned()),
+        revision: Some(1),
+        media: None,
+    }
+}
+
+#[sqlx::test]
+async fn raw_matrix(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let scratch = dir.path().join("scratch");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+
+    let server = spawn_server(&pool, &data, &scratch, &[]).await;
+
+    let jpeg = make_raster_bytes(ImageFormat::Jpeg, 32, 24);
+    let png = make_raster_bytes(ImageFormat::Png, 32, 24);
+    let gif = make_raster_bytes(ImageFormat::Gif, 16, 16);
+    let webp = make_raster_bytes(ImageFormat::WebP, 20, 20);
+    let mp4 = make_video_bytes("mp4");
+    let webm = make_video_bytes("webm");
+
+    // 1. Valid matching media matrix (including .jpg/.jpeg, .png/.apng, uppercase extensions).
+    let valid_cases: Vec<(&str, &str, &[u8], &str, bool)> = vec![
+        ("pic.jpg", "image/jpeg", &jpeg, "image/jpeg", false),
+        ("pic.jpeg", "image/jpeg", &jpeg, "image/jpeg", false),
+        ("PIC.JPG", "image/jpeg", &jpeg, "image/jpeg", false),
+        ("pic.png", "image/png", &png, "image/png", false),
+        ("anim.apng", "image/png", &png, "image/png", false),
+        ("anim.gif", "image/gif", &gif, "image/gif", false),
+        ("pic.webp", "image/webp", &webp, "image/webp", false),
+        ("clip.mp4", "video/mp4", &mp4, "video/mp4", true),
+        ("CLIP.MP4", "video/mp4", &mp4, "video/mp4", true),
+        ("clip.webm", "video/webm", &webm, "video/webm", true),
+    ];
+
+    for (name, req_mime, bytes, expected_mime, is_video) in valid_cases {
+        let url = upload_multipart(server.addr, name, req_mime, bytes).await;
+        let path = path_of(&url);
+
+        // /raw/ serves exact MIME with range support and ETag.
+        let raw = send_raw(
+            server.addr,
+            format!("GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(raw.status, 200, "raw GET failed for {name}");
+        assert_eq!(raw.header("content-type"), Some(expected_mime), "{name}");
+        assert_eq!(raw.header("accept-ranges"), Some("bytes"), "{name}");
+        assert_eq!(raw.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(raw.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(raw.header("x-robots-tag"), Some("noindex"));
+        assert_eq!(raw.header("cache-control"), Some("no-cache"));
+        assert_eq!(raw.body, bytes, "raw body mismatch for {name}");
+        let etag = raw
+            .header("etag")
+            .expect("missing ETag on /raw/")
+            .to_owned();
+
+        // Single byte range -> 206.
+        let r206 = send_raw(
+            server.addr,
+            format!(
+                "GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(r206.status, 206, "range 206 failed for {name}");
+        assert_eq!(r206.body, &bytes[..4]);
+        assert_eq!(
+            r206.header("content-range"),
+            Some(format!("bytes 0-3/{}", bytes.len()).as_str())
+        );
+
+        // Unsatisfiable range -> 416.
+        let r416 = send_raw(
+            server.addr,
+            format!(
+                "GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={}-9999999\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(r416.status, 416);
+
+        // Multiple ranges -> 200 full body.
+        let rmulti = send_raw(
+            server.addr,
+            format!(
+                "GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1, 2-3\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(rmulti.status, 200);
+        assert_eq!(rmulti.body, bytes);
+
+        // If-None-Match -> 304.
+        let r304 = send_raw(
+            server.addr,
+            format!(
+                "GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(r304.status, 304);
+
+        // If-Range mismatch -> 200 full body.
+        let rif = send_raw(
+            server.addr,
+            format!(
+                "GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-3\r\nIf-Range: \"wrong\"\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(rif.status, 200);
+        assert_eq!(rif.body, bytes);
+
+        // Wrong case on lookup spelling stays 404 (case-insensitive matching is ONLY for eligibility).
+        if name == "PIC.JPG" || name == "CLIP.MP4" {
+            let lowered = path.to_ascii_lowercase();
+            let r_wrong_case = send_raw(
+                server.addr,
+                format!(
+                    "GET /raw{lowered} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert_eq!(r_wrong_case.status, 404, "lookup must stay case-sensitive");
+        }
+
+        // Canonical view renders media HTML with strict nonce CSP and no ETag.
+        let page = send_raw(
+            server.addr,
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(page.status, 200, "canonical view failed for {name}");
+        assert!(
+            page.header("content-type")
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert!(page.header("etag").is_none());
+        let csp = page.header("content-security-policy").unwrap();
+        assert!(csp.starts_with("default-src 'none'; "));
+        assert!(csp.contains("img-src 'self'"));
+        assert!(csp.contains("media-src 'self'"));
+        let html = String::from_utf8(page.body).unwrap();
+        assert!(html.contains(&format!("/raw{path}")));
+        assert!(html.contains(&format!("/download{path}")));
+        assert!(html.contains("og:title"));
+
+        // Video poster routes work; raster poster routes return 404.
+        for thumb_path in [format!("/thumb{path}"), format!("/thumb{path}/poster.jpg")] {
+            let thumb = send_raw(
+                server.addr,
+                format!(
+                    "GET {thumb_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            if is_video {
+                assert_eq!(thumb.status, 200, "poster failed for {thumb_path}");
+                assert_eq!(thumb.header("content-type"), Some("image/jpeg"));
+                assert!(thumb.body.starts_with(&[0xFF, 0xD8, 0xFF]));
+            } else {
+                assert_eq!(
+                    thumb.status, 404,
+                    "poster should 404 for raster {thumb_path}"
+                );
+            }
+        }
+    }
+
+    // 2. Wrong extension, wrong signature, truncated/invalid body, unsafe originals -> /raw/ 404 & attachment canonical!
+    let denied_cases: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("wrong.png", "image/png", jpeg.clone()),
+        ("wrong.jpg", "image/jpeg", png.clone()),
+        ("wrong.gif", "image/gif", webp.clone()),
+        ("wrong.webp", "image/webp", gif.clone()),
+        ("wrong.txt", "text/plain", jpeg.clone()),
+        ("wrong.webm", "video/webm", mp4.clone()),
+        ("wrong.mp4", "video/mp4", webm.clone()),
+        ("fake.jpg", "image/jpeg", b"not a jpeg".to_vec()),
+        ("fake.png", "image/png", b"not a png".to_vec()),
+        ("fake.gif", "image/gif", b"not a gif".to_vec()),
+        ("fake.webp", "image/webp", b"not a webp".to_vec()),
+        ("fake.mp4", "video/mp4", b"not an mp4".to_vec()),
+        ("fake.webm", "video/webm", b"not a webm".to_vec()),
+        ("trunc.jpg", "image/jpeg", jpeg[..jpeg.len() / 2].to_vec()),
+        ("trunc.png", "image/png", png[..24].to_vec()),
+        ("trunc.gif", "image/gif", gif[..12].to_vec()),
+        ("trunc.webp", "image/webp", webp[..16].to_vec()),
+        ("trunc.mp4", "video/mp4", mp4[..32].to_vec()),
+        ("trunc.webm", "video/webm", webm[..32].to_vec()),
+        (
+            "xss.jpg",
+            "image/jpeg",
+            b"<html><script>alert(1)</script></html>".to_vec(),
+        ),
+        (
+            "svg.png",
+            "image/png",
+            b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>".to_vec(),
+        ),
+        (
+            "poly.html",
+            "text/html",
+            [jpeg.as_slice(), b"<script>alert(1)</script>".as_slice()].concat(),
+        ),
+    ];
+
+    for (name, mime, bytes) in denied_cases {
+        let url = upload_multipart(server.addr, name, mime, &bytes).await;
+        let path = path_of(&url);
+        let raw = send_raw(
+            server.addr,
+            format!("GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(raw.status, 404, "/raw/ must deny {name}");
+
+        let canon = send_raw(
+            server.addr,
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(canon.status, 200, "canonical must still serve {name}");
+        assert_eq!(
+            canon.header("content-type"),
+            Some("application/octet-stream"),
+            "canonical must fall back to attachment for {name}"
+        );
+        assert!(
+            canon
+                .header("content-disposition")
+                .unwrap()
+                .starts_with("attachment;"),
+            "canonical must send attachment disposition for {name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn huge_raster_frame_rejected_before_allocation() {
+    let dir = tempfile::tempdir().unwrap();
+    // 8000 x 6000 = 48_000_000 pixels > 40 MP limit!
+    let huge_png = make_oversized_png_header(8000, 6000);
+    let mut scratch = scratch_from(&huge_png, dir.path()).await;
+    let cfg = SandboxConfig {
+        scratch_dir: dir.path().to_path_buf(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let err = media::validate_with(&mut scratch, &format_facts("png"), &cfg)
+        .await
+        .expect_err("48 MP PNG must be rejected");
+    assert_eq!(err, MediaError::TooLarge);
+}
+
+#[tokio::test]
+async fn sandbox_denies_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_file = dir.path().join("host-secret.txt");
+    fs::write(&secret_file, "TOP_SECRET_SENTINEL").unwrap();
+    let input_file = dir.path().join("input.bin");
+    fs::write(&input_file, b"single-input").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Open an extra file descriptor > 2 to verify it is NOT inherited by the child.
+    let leaked_fd_file = fs::File::open(&secret_file).unwrap();
+    let leaked_fd = leaked_fd_file.as_raw_fd();
+    assert!(leaked_fd > 2);
+
+    // Clear CLOEXEC on the leaked fd to simulate an accidental parent FD leak.
+    unsafe {
+        let flags = libc::fcntl(leaked_fd, libc::F_GETFD);
+        libc::fcntl(leaked_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+    }
+
+    // Set a secret env var in the parent process.
+    let env_key = "ZERO_HOST_TEST_SECRET_SENTINEL";
+    unsafe {
+        std::env::set_var(env_key, "MUST_NOT_LEAK");
+    }
+
+    let script = format!(
+        "set -u; \
+         echo \"ENV=$(printenv {env_key} 2>/dev/null || echo ABSENT)\"; \
+         echo \"SECRET=$(test -e '{}' && echo VISIBLE || echo HIDDEN)\"; \
+         echo \"IN=$(ls /in | tr '\\n' ' ')\"; \
+         echo \"FD=$(test -e /proc/self/fd/{leaked_fd} && echo OPEN || echo CLOSED)\"; \
+         echo \"NET=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((\"192.0.2.1\", 9)); print(\"OPEN\")' 2>/dev/null || echo DENIED)\"",
+        secret_file.display()
+    );
+    let config = SandboxConfig::default();
+    let out = sandbox::run_bwrap_command(
+        &config,
+        &input_file,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &["-c", &script],
+        64 * 1024,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("bwrap sandbox probe should execute");
+    unsafe {
+        std::env::remove_var(env_key);
+    }
+    drop(leaked_fd_file);
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ENV=ABSENT"), "env leaked: {text}");
+    assert!(text.contains("SECRET=HIDDEN"), "host file visible: {text}");
+    assert!(
+        text.contains("IN=input "),
+        "unexpected /in contents: {text}"
+    );
+    assert!(text.contains("FD=CLOSED"), "extra fd leaked: {text}");
+    assert!(text.contains("NET=DENIED"), "network accessible: {text}");
+}
+
+#[tokio::test]
+async fn timeout_kills_process_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_file = dir.path().join("input.bin");
+    fs::write(&input_file, b"x").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let marker = out_dir.join("grandchild-survived");
+
+    let config = SandboxConfig::default();
+    let err = sandbox::run_bwrap_command(
+        &config,
+        &input_file,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &[
+            "-c",
+            "(sleep 1; echo alive > /out/grandchild-survived) & wait",
+        ],
+        64 * 1024,
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("sleeping process tree must time out");
+    assert_eq!(err, MediaError::Timeout);
+
+    sleep(Duration::from_millis(1400)).await;
+    assert!(
+        !marker.exists(),
+        "grandchild survived process-group kill on timeout!"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_probe_output_rejected() {
+    let invalid_cases = [
+        "not json at all",
+        "",
+        r#"{"streams":[],"format":{"duration":"1.0"}}"#,
+        r#"{"streams":[{"codec_type":"audio","codec_name":"aac"}]}"#,
+        r#"{"streams":[{"codec_type":"video","width":0,"height":48}]}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":0}]}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"-1"}}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"NaN"}}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"inf"}}"#,
+        r#"{"streams":[{"codec_type":"video","width":64,"height":48}],"format":{"duration":"1e30"}}"#,
+    ];
+    for payload in invalid_cases {
+        assert_eq!(
+            sandbox::parse_probe_json(payload.as_bytes()),
+            Err(MediaError::Invalid),
+            "expected MediaError::Invalid for {payload:?}"
+        );
+    }
+
+    assert_eq!(
+        sandbox::parse_probe_json(
+            br#"{"streams":[{"codec_type":"video","width":20000,"height":48}]}"#
+        ),
+        Err(MediaError::TooLarge)
+    );
+    assert_eq!(
+        sandbox::parse_probe_json(
+            br#"{"streams":[{"codec_type":"video","width":64,"height":20000}]}"#
+        ),
+        Err(MediaError::TooLarge)
+    );
+
+    let oversized = vec![b' '; media::MAX_PROBE_BYTES + 1];
+    assert_eq!(
+        sandbox::parse_probe_json(&oversized),
+        Err(MediaError::Invalid)
+    );
+
+    // Confirm real bwrap sandbox rejects a corrupt probe executed from /in/input (not masked host /tmp).
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bad-probe.sh");
+    fs::write(&input, "#!/bin/sh\nprintf 'not-json'\n").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let res = sandbox::run_bwrap_command(
+        &SandboxConfig::default(),
+        &input,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &["/in/input"],
+        media::MAX_PROBE_BYTES,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sandbox::parse_probe_json(&res.stdout),
+        Err(MediaError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn stdout_overflow_kills_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_file = dir.path().join("input.bin");
+    fs::write(&input_file, b"x").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let start = Instant::now();
+    let err = sandbox::run_bwrap_command(
+        &SandboxConfig::default(),
+        &input_file,
+        &out_dir,
+        Path::new("/usr/bin/sh"),
+        &["-c", "head -c 4096 /dev/zero; sleep 10"],
+        1024,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect_err("stdout overflow must fail closed");
+    assert_eq!(err, MediaError::TooLarge);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "stdout overflow waited too long ({:?}); process was not killed promptly",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn playlist_and_secondary_resources_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("secret.txt");
+    fs::write(&secret, "DO_NOT_READ").unwrap();
+    let cfg = SandboxConfig::default();
+
+    // HLS playlist / concat manifest / external reference payloads must never probe as video.
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nfile://{}\n#EXT-X-ENDLIST\n",
+        secret.display()
+    );
+    let concat = format!("ffconcat version 1.0\nfile 'file://{}'\n", secret.display());
+
+    for (token, format, payload) in [
+        ("mp4", VideoFormat::Mp4, hls.as_bytes()),
+        ("mp4", VideoFormat::Mp4, concat.as_bytes()),
+        ("webm", VideoFormat::Webm, hls.as_bytes()),
+        ("webm", VideoFormat::Webm, concat.as_bytes()),
+    ] {
+        let mut scratch = scratch_from(payload, dir.path()).await;
+        let res = sandbox::probe_video(&mut scratch, format, &cfg).await;
+        assert!(
+            res.is_err(),
+            "playlist/concat unexpectedly succeeded for {token}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn absent_sandbox_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = make_video_bytes("mp4");
+
+    // 1. Missing bwrap binary must fail closed (NEVER run ffprobe directly).
+    let no_bwrap = SandboxConfig {
+        bwrap_bin: PathBuf::from("/nonexistent/bwrap"),
+        ..SandboxConfig::default()
+    };
+    let mut scratch = scratch_from(&mp4, dir.path()).await;
+    assert_eq!(
+        media::validate_with(&mut scratch, &format_facts("mp4"), &no_bwrap).await,
+        Err(MediaError::SandboxUnavailable)
+    );
+
+    // 2. Missing MEDIA_SANDBOX_SOCKET must fail closed (NEVER fall back to bwrap or direct ffprobe).
+    let no_socket = SandboxConfig {
+        socket: Some(dir.path().join("missing.sock")),
+        ..SandboxConfig::default()
+    };
+    let mut scratch2 = scratch_from(&mp4, dir.path()).await;
+    assert_eq!(
+        media::validate_with(&mut scratch2, &format_facts("mp4"), &no_socket).await,
+        Err(MediaError::SandboxUnavailable)
+    );
+}
+
+#[sqlx::test]
+async fn busy_poster_slots_and_stale_cache_revocation(pool: PgPool) {
+    let (dir, catalog) = support::catalog(&pool, Limits::default());
+    let scratch_root = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_root).unwrap();
+
+    let mp4 = make_video_bytes("mp4");
+    let mut scratch = scratch_from(&mp4, &scratch_root).await;
+    let cfg = SandboxConfig::default();
+    let facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("mp4".into()),
+        revision: Some(1),
+        media: Some(
+            media::validate_with(&mut scratch, &format_facts("mp4"), &cfg)
+                .await
+                .unwrap(),
+        ),
+    };
+    assert!(matches!(facts.media, Some(MediaFacts::Video { .. })));
+
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from(mp4))]).boxed())
+        .await
+        .unwrap();
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    let link: Link = catalog
+        .publish_inspected(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            facts,
+            Retention::Fixed { days: 1 },
+        )
+        .await
+        .unwrap();
+    let resolved = catalog
+        .resolve(&format!("{}{}", link.id, link.extension))
+        .await
+        .unwrap();
+
+    // 1. Busy poster slots return MediaError::Busy.
+    let busy_cache = PosterCache::new(1, 8, 8 * 1024 * 1024);
+    let _held = busy_cache.acquire_test_permit().unwrap();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &busy_cache, &scratch_root).await,
+        Err(MediaError::Busy)
+    );
+    drop(_held);
+
+    // 2. Cache hit works while authorized, then fails closed when link is restricted or expired.
+    let cache = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let first = media::poster_with(&resolved, &catalog, &cfg, &cache, &scratch_root)
+        .await
+        .unwrap();
+    assert!(first.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    // Second hit with broken sandbox proves it hit cache.
+    let broken_cfg = SandboxConfig {
+        bwrap_bin: PathBuf::from("/nonexistent/bwrap"),
+        ..SandboxConfig::default()
+    };
+    let hit = media::poster_with(&resolved, &catalog, &broken_cfg, &cache, &scratch_root)
+        .await
+        .unwrap();
+    assert_eq!(hit, first);
+
+    // Restrict the link in DB: cached poster MUST NOT be served!
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&link.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &broken_cfg, &cache, &scratch_root).await,
+        Err(MediaError::Restricted)
+    );
+}
+
+#[sqlx::test]
+async fn sidecar_socket_unavailable_fails_closed_on_upload(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let scratch = dir.path().join("scratch");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    let missing_sock = dir.path().join("no-sidecar.sock");
+
+    let server = spawn_server(
+        &pool,
+        &data,
+        &scratch,
+        &[("MEDIA_SANDBOX_SOCKET", missing_sock.to_str().unwrap())],
+    )
+    .await;
+
+    let mp4 = make_video_bytes("mp4");
+    let url = upload_multipart(server.addr, "clip.mp4", "video/mp4", &mp4).await;
+    let path = path_of(&url);
+
+    // Must fail closed to attachment-only, NEVER fall back to local bwrap or unsandboxed ffmpeg.
+    let raw = send_raw(
+        server.addr,
+        format!("GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(raw.status, 404);
+
+    let canon = send_raw(
+        server.addr,
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(canon.status, 200);
+    assert_eq!(
+        canon.header("content-type"),
+        Some("application/octet-stream")
+    );
+}
+
+#[test]
+fn landlock_restricts_unrelated_paths_and_sockets() {
+    let dir = tempfile::tempdir().unwrap();
+    let job_dir = dir.path().join("job");
+    let input = job_dir.join("input");
+    let out = job_dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(&input, b"job-input-ok").unwrap();
+
+    let canary = dir.path().join("unrelated-canary");
+    fs::write(&canary, b"DO_NOT_READ_CANARY").unwrap();
+
+    let sock_path = dir.path().join("sibling.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args([
+            "media-landlock-probe",
+            "--input",
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--deny",
+            canary.to_str().unwrap(),
+            "--deny",
+            "/etc/passwd",
+            "--deny",
+            "/tmp",
+            "--deny",
+            sock_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run 0x0 media-landlock-probe");
+    assert!(
+        status.success(),
+        "0x0 media-landlock-probe failed: {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn raster_decode_valid_formats_and_busy_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_dir = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+
+    for (token, fmt, w, h) in [
+        ("jpeg", ImageFormat::Jpeg, 32, 24),
+        ("png", ImageFormat::Png, 32, 24),
+        ("gif", ImageFormat::Gif, 16, 16),
+        ("webp", ImageFormat::WebP, 20, 20),
+    ] {
+        let bytes = make_raster_bytes(fmt, w, h);
+        let mut scratch = scratch_from(&bytes, &scratch_dir).await;
+        let media = media::validate_with(&mut scratch, &format_facts(token), &cfg)
+            .await
+            .unwrap_or_else(|e| panic!("valid {token} failed via decode-raster: {e}"));
+        assert_eq!(
+            media,
+            MediaFacts::Image {
+                width: w,
+                height: h
+            }
+        );
+    }
+
+    // 48 MP PNG rejected as TooLarge by the isolated decode-raster worker.
+    let huge_png = make_oversized_png_header(8000, 6000);
+    let mut huge_scratch = scratch_from(&huge_png, &scratch_dir).await;
+    assert_eq!(
+        media::validate_with(&mut huge_scratch, &format_facts("png"), &cfg).await,
+        Err(MediaError::TooLarge)
+    );
+
+    // Bounded concurrency: 4 slow workers saturate slots, 5th returns MediaError::Busy.
+    let worker = dir.path().join("slow-decode-worker.sh");
+    fs::write(&worker, "#!/bin/sh\nsleep 0.5\nprintf '1x1\\n'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let slow_cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(worker),
+        raster_timeout: Duration::from_secs(3),
+        ..SandboxConfig::default()
+    };
+    let png = make_raster_bytes(ImageFormat::Png, 4, 4);
+    let mut tasks = Vec::new();
+    for _ in 0..media::MAX_CONCURRENT_RASTER_DECODERS {
+        let png_clone = png.clone();
+        let sr = scratch_dir.clone();
+        let c = slow_cfg.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut s = scratch_from(&png_clone, &sr).await;
+            media::validate_with(&mut s, &format_facts("png"), &c).await
+        }));
+    }
+    sleep(Duration::from_millis(120)).await;
+    let mut extra = scratch_from(&png, &scratch_dir).await;
+    let busy_res = media::validate_with(&mut extra, &format_facts("png"), &slow_cfg).await;
+    assert_eq!(busy_res, Err(MediaError::Busy));
+    for t in tasks {
+        let _ = t.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn raster_decode_timeout_kills_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_dir = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let token = format!("0x0-raster-timeout-{}", uuid::Uuid::new_v4());
+    let worker = dir.path().join(format!("{token}.sh"));
+    fs::write(&worker, "#!/bin/sh\nsleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = SandboxConfig {
+        scratch_dir: scratch_dir.clone(),
+        decode_bin: Some(worker),
+        raster_timeout: Duration::from_millis(300),
+        ..SandboxConfig::default()
+    };
+    let png = make_raster_bytes(ImageFormat::Png, 8, 8);
+    let mut scratch = scratch_from(&png, &scratch_dir).await;
+
+    let validate_task = tokio::spawn(async move {
+        media::validate_with(&mut scratch, &format_facts("png"), &cfg).await
+    });
+
+    // Find the real spawned worker PID by scanning /proc/<pid>/cmdline for our unique token.
+    let mut found_pid: Option<i32> = None;
+    let scan_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < scan_deadline {
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if let Ok(cmdline) = fs::read(entry.path().join("cmdline"))
+                    && cmdline.windows(token.len()).any(|w| w == token.as_bytes())
+                {
+                    found_pid = Some(pid);
+                    break;
+                }
+            }
+        }
+        if found_pid.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let worker_pid = found_pid.expect("did not observe spawned raster worker in /proc");
+
+    let err = validate_task
+        .await
+        .unwrap()
+        .expect_err("slow raster worker must time out");
+    assert_eq!(err, MediaError::Timeout);
+
+    // Worker PID must already be killed AND reaped (ESRCH, not a zombie).
+    let rc = unsafe { libc::kill(worker_pid, 0) };
+    assert_eq!(
+        rc, -1,
+        "raster worker PID {worker_pid} still alive after timeout"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "expected ESRCH for reaped raster worker PID {worker_pid}"
+    );
+}
+
+#[tokio::test]
+async fn crafted_mp4_valid_metadata_corrupt_mdat_rejected() {
+    let mut mp4 = make_video_bytes("mp4");
+    // Locate the `mdat` box and corrupt its video bitstream payload while preserving moov/trak/tkhd/stsd/stsz/stco.
+    let mdat_pos = mp4
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("sample MP4 must contain mdat box");
+    let box_start = mdat_pos - 4;
+    let box_size = u32::from_be_bytes([
+        mp4[box_start],
+        mp4[box_start + 1],
+        mp4[box_start + 2],
+        mp4[box_start + 3],
+    ]) as usize;
+    let payload_start = mdat_pos + 4;
+    let payload_end = if box_size == 0 {
+        mp4.len()
+    } else {
+        (box_start + box_size).min(mp4.len())
+    };
+    assert!(payload_end > payload_start + 16);
+    for byte in &mut mp4[payload_start..payload_end] {
+        *byte = 0xFF;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let crafted_path = dir.path().join("crafted.mp4");
+    fs::write(&crafted_path, &mp4).unwrap();
+
+    // Prove ffprobe alone WOULD accept this crafted MP4 (valid metadata, corrupt mdat).
+    let ffprobe_out = Command::new("/usr/bin/ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            "-enable_drefs",
+            "0",
+            "-use_absolute_path",
+            "0",
+            "-show_entries",
+            "format=duration:stream=codec_type,width,height,codec_name",
+            "-of",
+            "json",
+            "-i",
+            crafted_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("host ffprobe required");
+    assert!(
+        ffprobe_out.status.success(),
+        "expected ffprobe to exit 0 on crafted MP4"
+    );
+    assert!(
+        sandbox::parse_probe_json(&ffprobe_out.stdout).is_ok(),
+        "expected ffprobe JSON alone to look valid: {}",
+        String::from_utf8_lossy(&ffprobe_out.stdout)
+    );
+
+    // Bounded single-frame decode validation MUST reject it as MediaError::Invalid.
+    let mut scratch = scratch_from(&mp4, dir.path()).await;
+    let cfg = SandboxConfig::default();
+    assert_eq!(
+        media::validate_with(&mut scratch, &format_facts("mp4"), &cfg).await,
+        Err(MediaError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn native_bwrap_and_raster_use_config_scratch_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_parent = dir.path().join("custom-scratch");
+    fs::create_dir_all(&scratch_parent).unwrap();
+    let missing_scratch = dir.path().join("does-not-exist-scratch");
+
+    let mp4 = make_video_bytes("mp4");
+    let png = make_raster_bytes(ImageFormat::Png, 16, 12);
+
+    // 1. Missing config.scratch_dir MUST fail rather than falling back to std::env::temp_dir().
+    let bad_cfg = SandboxConfig {
+        scratch_dir: missing_scratch,
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let mut s_vid = scratch_from(&mp4, &scratch_parent).await;
+    assert_eq!(
+        sandbox::probe_video(&mut s_vid, VideoFormat::Mp4, &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+    let mut s_post = scratch_from(&mp4, &scratch_parent).await;
+    assert_eq!(
+        sandbox::extract_poster(&mut s_post, VideoFormat::Mp4, &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+    let mut s_img = scratch_from(&png, &scratch_parent).await;
+    assert_eq!(
+        media::validate_with(&mut s_img, &format_facts("png"), &bad_cfg).await,
+        Err(MediaError::Unavailable)
+    );
+
+    // 2. Valid config.scratch_dir succeeds for probe, poster, and raster decode.
+    let ok_cfg = SandboxConfig {
+        scratch_dir: scratch_parent.clone(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let mut s_vid2 = scratch_from(&mp4, &scratch_parent).await;
+    assert!(
+        sandbox::probe_video(&mut s_vid2, VideoFormat::Mp4, &ok_cfg)
+            .await
+            .is_ok()
+    );
+    let mut s_post2 = scratch_from(&mp4, &scratch_parent).await;
+    assert!(
+        sandbox::extract_poster(&mut s_post2, VideoFormat::Mp4, &ok_cfg)
+            .await
+            .unwrap()
+            .starts_with(&[0xFF, 0xD8, 0xFF])
+    );
+    let mut s_img2 = scratch_from(&png, &scratch_parent).await;
+    assert_eq!(
+        media::validate_with(&mut s_img2, &format_facts("png"), &ok_cfg).await,
+        Ok(MediaFacts::Image {
+            width: 16,
+            height: 12
+        })
+    );
+}

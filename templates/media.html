@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{ filename }}</title>
+<meta property="og:title" content="{{ filename }}">
+<meta property="og:type" content="{{ og_type }}">
+{% if is_video %}
+<meta name="twitter:card" content="player">
+<meta property="og:video" content="{{ og_media_url }}">
+<meta property="og:video:type" content="{{ mime }}">
+<meta property="og:video:width" content="{{ width }}">
+<meta property="og:video:height" content="{{ height }}">
+<meta property="og:image" content="{{ og_poster_url }}">
+{% else %}
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:image" content="{{ og_media_url }}">
+<meta property="og:image:type" content="{{ mime }}">
+<meta property="og:image:width" content="{{ width }}">
+<meta property="og:image:height" content="{{ height }}">
+{% endif %}
+<style nonce="{{ nonce }}">{{ preview_css|safe }}</style>
+</head>
+<body>
+<header class="preview-header">
+<div class="preview-meta">
+<h1 class="preview-name">{{ filename }}</h1>
+<span class="preview-size">{{ size_display }}</span>
+<span class="preview-details">{{ width }} × {{ height }} px{% if let Some(dur) = duration_display %} · {{ dur }}{% endif %}</span>
+</div>
+<a class="preview-download" href="{{ download_url }}" download>Download</a>
+</header>
+<main class="preview-main preview-media">
+{% if is_video %}
+<video class="preview-video" controls preload="metadata" poster="{{ poster_url }}" width="{{ width }}" height="{{ height }}">
+<source src="{{ raw_url }}" type="{{ mime }}">
+<a href="{{ download_url }}" download>Download {{ filename }}</a>
+</video>
+{% else %}
+<img class="preview-image" src="{{ raw_url }}" alt="{{ filename }}" width="{{ width }}" height="{{ height }}">
+{% endif %}
+</main>
+</body>
+</html>

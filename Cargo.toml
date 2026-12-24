@@ -1,6 +1,6 @@
 [package]
 name = "zero-host"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -10,21 +10,28 @@ name = "0x0"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
+axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+csv-core = "0.1"
 futures-util = "0.3"
 getrandom = "0.4.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+libc = "0.2"
 num-bigint = "0.4.6"
 object_store = { version = "0.14.3", features = ["aws"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10.9"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "macros", "uuid", "chrono"] }
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{ filename }}</title>
+<style nonce="{{ nonce }}">{{ grid_css|safe }}</style>
+<script src="/assets/grid.js" nonce="{{ nonce }}" defer></script>
+</head>
+<body>
+<header class="preview-header">
+<div class="preview-meta">
+<h1 class="preview-name">{{ filename }}</h1>
+<span class="preview-size">{{ size_display }}</span>
+</div>
+<a class="preview-download" href="{{ download_url }}" download>Download</a>
+</header>
+<main id="grid-app" class="grid-main" data-csv-url="{{ csv_url }}">
+<div class="grid-toolbar" role="region" aria-label="Grid navigation">
+<form id="grid-jump-form" class="grid-jump-form">
+<label>Row <input id="grid-jump-row" type="number" min="0" step="1" value="0" aria-label="Jump to row (0-based)"></label>
+<label>Col <input id="grid-jump-col" type="number" min="0" step="1" value="0" aria-label="Jump to column (0-based)"></label>
+<button class="grid-btn" type="submit">Go</button>
+</form>
+<div class="grid-nav">
+<button id="grid-prev-rows" class="grid-btn" type="button" disabled>Prev rows</button>
+<button id="grid-next-rows" class="grid-btn" type="button" disabled>Next rows</button>
+<button id="grid-prev-cols" class="grid-btn" type="button" disabled>Prev cols</button>
+<button id="grid-next-cols" class="grid-btn" type="button" disabled>Next cols</button>
+</div>
+<div id="grid-status" class="grid-status" role="status" aria-live="polite">Loading…</div>
+</div>
+<div id="grid-error" class="grid-error" role="alert" hidden>
+<span id="grid-error-msg"></span>
+<button id="grid-retry" class="grid-btn" type="button" hidden>Retry</button>
+</div>
+<div id="grid-viewport" class="grid-viewport" tabindex="0" role="region" aria-label="CSV data grid">
+<table class="grid-table">
+<thead id="grid-head"></thead>
+<tbody id="grid-body"></tbody>
+</table>
+</div>
+<section id="grid-cell-detail" class="grid-cell-detail" aria-label="Selected cell" hidden>
+<div id="grid-cell-detail-label" class="grid-cell-detail-label"></div>
+<pre id="grid-cell-detail-value" class="grid-cell-detail-value"></pre>
+</section>
+<noscript>JavaScript is required for the interactive CSV grid preview. Use the Download link above to inspect the raw file.</noscript>
+</main>
+</body>
+</html>

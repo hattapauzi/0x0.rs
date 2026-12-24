@@ -9,6 +9,12 @@ use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 
+mod public;
+
+pub use public::PublicSettings;
+#[cfg(test)]
+pub use public::StorageSettings;
+
 #[derive(Parser)]
 #[command(name = "0x0")]
 pub struct Cli {
@@ -18,6 +24,34 @@ pub struct Cli {
     public_bind: Option<String>,
     #[arg(long, global = true)]
     admin_bind: Option<String>,
+    #[arg(long, global = true)]
+    public_origin: Option<String>,
+    #[arg(long, global = true)]
+    public_ui: Option<bool>,
+    #[arg(long, global = true)]
+    public_max_bytes: Option<u64>,
+    #[arg(long, global = true)]
+    public_retention: Option<String>,
+    #[arg(long, global = true)]
+    public_fixed_days: Option<u32>,
+    #[arg(long, global = true)]
+    public_min_days: Option<u32>,
+    #[arg(long, global = true)]
+    public_max_days: Option<u32>,
+    #[arg(long, global = true)]
+    storage_backend: Option<String>,
+    #[arg(long, global = true)]
+    storage_root: Option<String>,
+    #[arg(long, global = true)]
+    storage_scratch: Option<String>,
+    #[arg(long, global = true)]
+    storage_bucket: Option<String>,
+    #[arg(long, global = true)]
+    storage_endpoint: Option<String>,
+    #[arg(long, global = true)]
+    storage_region: Option<String>,
+    #[arg(long, global = true)]
+    media_sandbox_socket: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -30,12 +64,39 @@ pub enum Command {
     Migrate,
     /// Serve public traffic and private health endpoints.
     Serve,
+    /// Run the isolated read-only, networkless, secretless media sidecar.
+    MediaSandbox {
+        #[arg(long)]
+        socket: PathBuf,
+        /// Maximum accepted video input bytes (must fit inside the sidecar `/tmp` tmpfs).
+        #[arg(long, default_value_t = zero_host::media::sandbox::SIDECAR_DEFAULT_MAX_INPUT)]
+        max_input_bytes: u64,
+    },
+    /// Internal worker that decodes and validates a single raster image without DB/storage config.
+    DecodeRaster {
+        #[arg(long)]
+        format: String,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Internal diagnostic probe verifying per-job Landlock ruleset enforcement.
+    #[command(hide = true)]
+    MediaLandlockProbe {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long = "deny")]
+        deny: Vec<PathBuf>,
+    },
 }
 
 pub struct Settings {
     pub public_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub database: PgConnectOptions,
+    pub public: PublicSettings,
+    pub media_sandbox_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for Settings {
@@ -44,6 +105,7 @@ impl fmt::Debug for Settings {
             .field("public_bind", &self.public_bind)
             .field("admin_bind", &self.admin_bind)
             .field("database", &"[REDACTED]")
+            .field("public", &self.public)
             .finish()
     }
 }
@@ -64,6 +126,15 @@ impl std::error::Error for ConfigError {}
 struct FileConfig {
     server: ServerConfig,
     database: DatabaseConfig,
+    public: public::PublicFileConfig,
+    storage: public::StorageFileConfig,
+    media: MediaFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaFileConfig {
+    sandbox_socket: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -84,12 +155,18 @@ impl Settings {
         let path = cli.config.as_deref().unwrap_or(Path::new("config.toml"));
         let file = match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
-                ConfigError("config: use valid TOML with only [server] bind fields and [database] url, all strings")
+                ConfigError(
+                    "config: use valid TOML with only [server], [database], [public], [storage], and [media] fields",
+                )
             })?,
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
                 FileConfig::default()
             }
-            Err(_) => return Err(ConfigError("config: provide a readable UTF-8 config.toml or --config file")),
+            Err(_) => {
+                return Err(ConfigError(
+                    "config: provide a readable UTF-8 config.toml or --config file",
+                ));
+            }
         };
 
         let public_bind = parse_bind(
@@ -125,12 +202,49 @@ impl Settings {
             lookup("DATABASE_URL_FILE"),
             file.database.url,
         )?;
+        let public = public::load_public(cli, file.public, file.storage, &lookup)?;
+        let media_sandbox_socket = cli
+            .media_sandbox_socket
+            .clone()
+            .or_else(|| lookup("MEDIA_SANDBOX_SOCKET"))
+            .or(file.media.sandbox_socket)
+            .map(|raw| {
+                if raw.is_empty() || raw.chars().any(char::is_control) {
+                    return Err(ConfigError(
+                        "media: sandbox_socket must be a non-empty valid path",
+                    ));
+                }
+                Ok(PathBuf::from(raw))
+            })
+            .transpose()?;
         Ok(Self {
             public_bind,
             admin_bind,
             database,
+            public,
+            media_sandbox_socket,
         })
     }
+}
+
+pub(super) fn read_secret_file(
+    path: &str,
+    too_big_msg: &'static str,
+    unreadable_msg: &'static str,
+    invalid_msg: &'static str,
+) -> Result<String, ConfigError> {
+    const MAX_BYTES: usize = 8192;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| ConfigError(unreadable_msg))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(ConfigError(too_big_msg));
+    }
+    if bytes.pop_if(|byte| *byte == b'\n').is_some() {
+        bytes.pop_if(|byte| *byte == b'\r');
+    }
+    String::from_utf8(bytes).map_err(|_| ConfigError(invalid_msg))
 }
 
 fn load_database(
@@ -146,22 +260,12 @@ fn load_database(
             ));
         }
         (Some(uri), None) => uri,
-        (None, Some(path)) => {
-            const MAX_BYTES: usize = 8192;
-            let mut bytes = Vec::new();
-            fs::File::open(path)
-                .and_then(|file| file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes))
-                .map_err(|_| ConfigError("database: provide a readable DATABASE_URL_FILE"))?;
-            if bytes.len() > MAX_BYTES {
-                return Err(ConfigError(
-                    "database: DATABASE_URL_FILE exceeds 8192 bytes",
-                ));
-            }
-            if bytes.pop_if(|byte| *byte == b'\n').is_some() {
-                bytes.pop_if(|byte| *byte == b'\r');
-            }
-            String::from_utf8(bytes).map_err(|_| INVALID_URI)?
-        }
+        (None, Some(path)) => read_secret_file(
+            &path,
+            "database: DATABASE_URL_FILE exceeds 8192 bytes",
+            "database: provide a readable DATABASE_URL_FILE",
+            INVALID_URI.0,
+        )?,
         (None, None) => fallback.ok_or(ConfigError(
             "database: set DATABASE_URL, DATABASE_URL_FILE, or [database].url",
         ))?,
@@ -339,5 +443,441 @@ mod tests {
             fixture_database,
         );
         assert!(explicit_missing_file.is_err());
+    }
+
+    #[test]
+    fn public_config_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let defaults = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(defaults.public.origin, "http://127.0.0.1:8080");
+        assert!(defaults.public.ui);
+        assert_eq!(defaults.public.max_bytes, 536_870_912);
+        assert_eq!(
+            defaults.public.retention,
+            zero_host::retention::Retention::Dynamic {
+                min_days: 30,
+                max_days: 365,
+            }
+        );
+        match &defaults.public.storage {
+            StorageSettings::Local { root, scratch } => {
+                assert_eq!(root, Path::new("./data"));
+                assert_eq!(scratch, Path::new("./scratch"));
+            }
+            StorageSettings::S3 { .. } => panic!("default storage must be local"),
+        }
+
+        fs::write(
+            &path,
+            "[public]\norigin = \"https://toml.example/\"\nui = false\nmax_bytes = 1024\nretention = \"fixed\"\nfixed_days = 7\n[storage]\nroot = \"/tmp/toml-data\"\nscratch = \"/tmp/toml-scratch\"\n",
+        )
+        .unwrap();
+        let from_toml = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(from_toml.public.origin, "https://toml.example");
+        assert!(!from_toml.public.ui);
+        assert_eq!(from_toml.public.max_bytes, 1024);
+        assert_eq!(
+            from_toml.public.retention,
+            zero_host::retention::Retention::Fixed { days: 7 }
+        );
+
+        // Env switching retention mode to dynamic ignores TOML fixed_days.
+        let env_dynamic_default = load(&path, &["check"], |key| match key {
+            "PUBLIC_RETENTION" => Some("dynamic".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(
+            env_dynamic_default.public.retention,
+            zero_host::retention::Retention::Dynamic {
+                min_days: 30,
+                max_days: 365,
+            }
+        );
+
+        let from_env = load(&path, &["check"], |key| match key {
+            "PUBLIC_ORIGIN" => Some("https://env.example:8443/".into()),
+            "PUBLIC_UI" => Some("true".into()),
+            "PUBLIC_MAX_BYTES" => Some("2048".into()),
+            "PUBLIC_RETENTION" => Some("dynamic".into()),
+            "PUBLIC_MIN_DAYS" => Some("5".into()),
+            "PUBLIC_MAX_DAYS" => Some("15".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(
+            from_env.public.retention,
+            zero_host::retention::Retention::Dynamic {
+                min_days: 5,
+                max_days: 15,
+            }
+        );
+
+        // Same-tier conflict is still rejected even when overriding a lower-tier mode.
+        let same_tier_conflict = load(&path, &["check"], |key| match key {
+            "PUBLIC_RETENTION" => Some("dynamic".into()),
+            "PUBLIC_FIXED_DAYS" => Some("14".into()),
+            _ => fixture_database(key),
+        });
+        assert!(same_tier_conflict.is_err());
+
+        // Switching backend from TOML local to env s3 ignores TOML root; CLI can switch back.
+        let ak_file = dir.path().join("ak");
+        let sk_file = dir.path().join("sk");
+        fs::write(&ak_file, "ak-fixture\n").unwrap();
+        fs::write(&sk_file, "sk-fixture\n").unwrap();
+        let env_s3 = load(&path, &["check"], |key| match key {
+            "STORAGE_BACKEND" => Some("s3".into()),
+            "STORAGE_BUCKET" => Some("env-bucket".into()),
+            "STORAGE_ENDPOINT" => Some("https://s3.env.example".into()),
+            "STORAGE_REGION" => Some("eu-west-1".into()),
+            "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+            "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert!(matches!(env_s3.public.storage, StorageSettings::S3 { .. }));
+
+        let cli_local = load(
+            &path,
+            &["--storage-backend", "local", "check"],
+            |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("env-bucket".into()),
+                "STORAGE_ENDPOINT" => Some("https://s3.env.example".into()),
+                "STORAGE_REGION" => Some("eu-west-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cli_local.public.storage,
+            StorageSettings::Local { .. }
+        ));
+
+        let cli_s3 = load(
+            &path,
+            &[
+                "--storage-backend",
+                "s3",
+                "--storage-bucket",
+                "cli-bucket",
+                "--storage-endpoint",
+                "https://s3.cli.example",
+                "--storage-region",
+                "us-west-2",
+                "check",
+            ],
+            |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("env-bucket".into()),
+                "STORAGE_ENDPOINT" => Some("http://insecure.example".into()),
+                "STORAGE_REGION" => Some("eu-west-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        match &cli_s3.public.storage {
+            StorageSettings::S3 {
+                bucket,
+                endpoint,
+                region,
+                ..
+            } => {
+                assert_eq!(bucket, "cli-bucket");
+                assert_eq!(endpoint, "https://s3.cli.example");
+                assert_eq!(region, "us-west-2");
+            }
+            StorageSettings::Local { .. } => panic!("expected s3"),
+        }
+
+        let from_env_clean = load(&path, &["check"], |key| match key {
+            "PUBLIC_ORIGIN" => Some("https://env.example:8443/".into()),
+            "PUBLIC_UI" => Some("true".into()),
+            "PUBLIC_MAX_BYTES" => Some("2048".into()),
+            "PUBLIC_RETENTION" => Some("fixed".into()),
+            "PUBLIC_FIXED_DAYS" => Some("14".into()),
+            "STORAGE_ROOT" => Some("/tmp/env-data".into()),
+            "STORAGE_SCRATCH" => Some("/tmp/env-scratch".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(from_env_clean.public.origin, "https://env.example:8443");
+        assert!(from_env_clean.public.ui);
+        assert_eq!(from_env_clean.public.max_bytes, 2048);
+        assert_eq!(
+            from_env_clean.public.retention,
+            zero_host::retention::Retention::Fixed { days: 14 }
+        );
+
+        let cli = Cli::try_parse_from([
+            "0x0",
+            "--config",
+            path.to_str().unwrap(),
+            "--public-origin",
+            "http://[::1]:8080/",
+            "--public-ui",
+            "false",
+            "--public-max-bytes",
+            "4096",
+            "--public-retention",
+            "fixed",
+            "--public-fixed-days",
+            "21",
+            "--storage-root",
+            "/tmp/cli-data",
+            "--storage-scratch",
+            "/tmp/cli-scratch",
+            "check",
+        ])
+        .unwrap();
+        let from_cli = Settings::load(&cli, |key| match key {
+            "PUBLIC_ORIGIN" => Some("ftp://invalid".into()),
+            "PUBLIC_UI" => Some("invalid".into()),
+            "PUBLIC_MAX_BYTES" => Some("0".into()),
+            "PUBLIC_RETENTION" => Some("invalid".into()),
+            "PUBLIC_FIXED_DAYS" => Some("0".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(from_cli.public.origin, "http://[::1]:8080");
+        assert!(!from_cli.public.ui);
+        assert_eq!(from_cli.public.max_bytes, 4096);
+        assert_eq!(
+            from_cli.public.retention,
+            zero_host::retention::Retention::Fixed { days: 21 }
+        );
+        match &from_cli.public.storage {
+            StorageSettings::Local { scratch, .. } | StorageSettings::S3 { scratch, .. } => {
+                assert_eq!(scratch, Path::new("/tmp/cli-scratch"));
+            }
+        }
+    }
+
+    #[test]
+    fn public_config_reject_unsafe_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        for bad in [
+            "http://user@files.example",
+            "http://user:pass@files.example",
+            "ftp://files.example",
+            "https://files.example?a=1",
+            "https://files.example#hash",
+            "https://files.example/path",
+            "https://files.example/\t",
+            "https://files.example:0",
+            "https://[::1]:bad",
+            "https://[::1:8080",
+            "https://files.example\\x",
+            "https://files.example/%2f",
+            "https://999.999.999.999",
+            "https://127.1",
+            "https://-bad.example",
+        ] {
+            let result = load(&path, &["check"], |key| match key {
+                "PUBLIC_ORIGIN" => Some(bad.into()),
+                _ => fixture_database(key),
+            });
+            assert!(result.is_err(), "expected error for {bad:?}");
+        }
+        for (input, expected) in [
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("https://FILES.Example:8443/", "https://files.example:8443"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+            ("https://[2001:DB8::1]:9443/", "https://[2001:db8::1]:9443"),
+        ] {
+            let settings = load(&path, &["check"], |key| match key {
+                "PUBLIC_ORIGIN" => Some(input.into()),
+                _ => fixture_database(key),
+            })
+            .unwrap();
+            assert_eq!(settings.public.origin, expected);
+        }
+    }
+
+    #[test]
+    fn public_config_retention_and_storage_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        for vars in [
+            &[("PUBLIC_RETENTION", "fixed")][..],
+            &[("PUBLIC_RETENTION", "dynamic"), ("PUBLIC_FIXED_DAYS", "1")][..],
+            &[
+                ("PUBLIC_RETENTION", "fixed"),
+                ("PUBLIC_MIN_DAYS", "1"),
+                ("PUBLIC_FIXED_DAYS", "2"),
+            ][..],
+            &[("PUBLIC_RETENTION", "permanent"), ("PUBLIC_MAX_DAYS", "10")][..],
+            &[("PUBLIC_RETENTION", "dynamic"), ("PUBLIC_MIN_DAYS", "400")][..],
+            &[("PUBLIC_RETENTION", "dynamic"), ("PUBLIC_MIN_DAYS", "0")][..],
+            &[
+                ("PUBLIC_RETENTION", "dynamic"),
+                ("PUBLIC_MAX_DAYS", "4294967295"),
+            ][..],
+            &[("PUBLIC_RETENTION", "fixed"), ("PUBLIC_FIXED_DAYS", "0")][..],
+            &[
+                ("PUBLIC_RETENTION", "fixed"),
+                ("PUBLIC_FIXED_DAYS", "4294967295"),
+            ][..],
+            &[("PUBLIC_MAX_BYTES", "0")][..],
+            &[("PUBLIC_MAX_BYTES", "9223372036854775808")][..],
+            &[("STORAGE_ROOT", "./data"), ("STORAGE_SCRATCH", "data")][..],
+            &[
+                ("STORAGE_ROOT", "./data"),
+                ("STORAGE_SCRATCH", "data/sub/.."),
+            ][..],
+            &[
+                ("STORAGE_ROOT", "./data"),
+                ("STORAGE_SCRATCH", "./data/scratch"),
+            ][..],
+            &[
+                ("STORAGE_ROOT", "./data/sub"),
+                ("STORAGE_SCRATCH", "./data"),
+            ][..],
+        ] {
+            let res = load(&path, &["check"], |key| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+                    .or_else(|| fixture_database(key))
+            });
+            assert!(res.is_err(), "expected error for {vars:?}");
+        }
+
+        // Relative path matching equivalent absolute path must be rejected.
+        let abs_data = std::env::current_dir().unwrap().join("data");
+        let abs_overlap = load(&path, &["check"], |key| match key {
+            "STORAGE_ROOT" => Some("./data".into()),
+            "STORAGE_SCRATCH" => Some(abs_data.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        });
+        assert!(abs_overlap.is_err());
+
+        // Sibling prefix directories remain allowed.
+        let sibling_ok = load(&path, &["check"], |key| match key {
+            "STORAGE_ROOT" => Some("./data".into()),
+            "STORAGE_SCRATCH" => Some("./data2".into()),
+            _ => fixture_database(key),
+        });
+        assert!(sibling_ok.is_ok());
+
+        // TOML must reject S3 secrets without echoing sentinel values.
+        for key in ["access_key", "secret_key"] {
+            fs::write(
+                &path,
+                format!("[storage]\nbackend = \"s3\"\n{key} = \"toml-secret-sentinel\"\n"),
+            )
+            .unwrap();
+            let err = load(&path, &["check"], fixture_database).unwrap_err();
+            assert!(!err.to_string().contains("toml-secret-sentinel"));
+        }
+    }
+
+    #[test]
+    fn public_config_store_secrets_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let ak_file = dir.path().join("ak");
+        let sk_file = dir.path().join("sk");
+        fs::write(&path, "").unwrap();
+        fs::write(&ak_file, "ak-sentinel-value\r\n").unwrap();
+        fs::write(&sk_file, "sk-sentinel-value\n").unwrap();
+
+        let conflict = load(&path, &["check"], |key| match key {
+            "STORAGE_BACKEND" => Some("s3".into()),
+            "STORAGE_BUCKET" => Some("private-bucket".into()),
+            "STORAGE_ENDPOINT" => Some("https://s3.example".into()),
+            "STORAGE_REGION" => Some("us-east-1".into()),
+            "STORAGE_ACCESS_KEY" => Some("ak-sentinel-value".into()),
+            "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+            "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        });
+        assert!(conflict.is_err());
+        assert!(
+            !conflict
+                .unwrap_err()
+                .to_string()
+                .contains("ak-sentinel-value")
+        );
+
+        let local_with_secret = load(&path, &["check"], |key| match key {
+            "STORAGE_ACCESS_KEY" => Some("ak-sentinel-value".into()),
+            _ => fixture_database(key),
+        });
+        assert!(local_with_secret.is_err());
+        assert!(
+            !local_with_secret
+                .unwrap_err()
+                .to_string()
+                .contains("ak-sentinel-value")
+        );
+
+        let over_limit = dir.path().join("ak-big");
+        fs::write(&over_limit, "x".repeat(8193)).unwrap();
+        let big = load(&path, &["check"], |key| match key {
+            "STORAGE_BACKEND" => Some("s3".into()),
+            "STORAGE_BUCKET" => Some("private-bucket".into()),
+            "STORAGE_ENDPOINT" => Some("https://s3.example".into()),
+            "STORAGE_REGION" => Some("us-east-1".into()),
+            "STORAGE_ACCESS_KEY_FILE" => Some(over_limit.to_str().unwrap().into()),
+            "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        });
+        assert!(big.is_err());
+
+        for loopback in [
+            "http://127.0.0.1:9000",
+            "http://localhost:9000",
+            "http://[::1]:9000",
+            "https://s3.example",
+        ] {
+            let ok = load(&path, &["check"], |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("private-bucket".into()),
+                "STORAGE_ENDPOINT" => Some(loopback.into()),
+                "STORAGE_REGION" => Some("us-east-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            })
+            .unwrap();
+            let debug = format!("{ok:?}");
+            assert!(!debug.contains("ak-sentinel-value"));
+            assert!(!debug.contains("sk-sentinel-value"));
+            assert!(debug.contains("[REDACTED]"));
+        }
+
+        for remote_http in [
+            "http://s3.example",
+            "http://10.0.0.1:9000",
+            "http://0.0.0.0:9000",
+            "http://127.0.0.1.evil.example:9000",
+            "http://localhost.evil.example:9000",
+            "http://[::ffff:127.0.0.1]:9000",
+        ] {
+            let err = load(&path, &["check"], |key| match key {
+                "STORAGE_BACKEND" => Some("s3".into()),
+                "STORAGE_BUCKET" => Some("private-bucket".into()),
+                "STORAGE_ENDPOINT" => Some(remote_http.into()),
+                "STORAGE_REGION" => Some("us-east-1".into()),
+                "STORAGE_ACCESS_KEY_FILE" => Some(ak_file.to_str().unwrap().into()),
+                "STORAGE_SECRET_KEY_FILE" => Some(sk_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            });
+            assert!(
+                err.is_err(),
+                "should reject non-loopback HTTP {remote_http}"
+            );
+        }
     }
 }

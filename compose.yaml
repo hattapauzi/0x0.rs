@@ -17,7 +17,9 @@ services:
       start_period: 5s
 
   migrate:
-    build: .
+    build:
+      context: .
+      target: runtime
     command: ["migrate"]
     restart: "no"
     depends_on:
@@ -30,18 +32,60 @@ services:
     secrets:
       - database_url
 
+  media:
+    build:
+      context: .
+      target: media
+    # 96 MiB input cap leaves headroom inside the 128 MiB /tmp tmpfs and 512 MiB mem_limit.
+    command:
+      [
+        "media-sandbox",
+        "--socket",
+        "/run/0x0-media/sandbox.sock",
+        "--max-input-bytes",
+        "100663296",
+      ]
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 64
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,uid=10001,gid=10001,mode=0700
+    volumes:
+      - media_ipc:/run/0x0-media
+    stop_grace_period: 10s
+
   app:
-    build: .
+    build:
+      context: .
+      target: runtime
     command: ["serve"]
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      media:
+        condition: service_started
     environment:
       DATABASE_URL_FILE: /run/secrets/database_url
       PUBLIC_BIND: 0.0.0.0:8080
       ADMIN_BIND: 0.0.0.0:8082
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:${PUBLIC_PORT:-8081}}
+      STORAGE_BACKEND: local
+      STORAGE_ROOT: /var/lib/0x0/data
+      STORAGE_SCRATCH: /var/lib/0x0/scratch
+      MEDIA_SANDBOX_SOCKET: /run/0x0-media/sandbox.sock
+    volumes:
+      - appdata:/var/lib/0x0/data
+      - media_ipc:/run/0x0-media
+    tmpfs:
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
     ports:
       - "127.0.0.1:${PUBLIC_PORT:-8081}:8080"
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
@@ -57,6 +101,8 @@ services:
 
 volumes:
   pgdata: {}
+  appdata: {}
+  media_ipc: {}
 
 secrets:
   db_password:

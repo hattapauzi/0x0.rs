@@ -2,15 +2,78 @@ mod config;
 mod db;
 mod http;
 
-use std::{env, io, net::SocketAddr, process::ExitCode};
+use std::{env, io, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use config::{Cli, Command, Settings};
+use http::PublicState;
 use sqlx::postgres::PgConnectOptions;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+use zero_host::media::{self, sandbox::SandboxConfig};
+
+fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    // Run single-threaded internal workers BEFORE constructing Tokio or loading DB/storage config.
+    // This keeps virtual address space minimal under RLIMIT_AS = 768 MiB.
+    match cli.command {
+        Command::DecodeRaster { format, input } => {
+            return ExitCode::from(media::run_decode_raster(&format, &input));
+        }
+        Command::MediaLandlockProbe { input, out, deny } => {
+            return match media::sandbox::run_landlock_probe(&input, &out, &deny) {
+                Ok(()) => {
+                    println!("landlock-probe: ok");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        _ => {}
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => {
+            eprintln!("runtime: failed to initialize async runtime");
+            return ExitCode::from(2);
+        }
+    };
+
+    runtime.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> ExitCode {
+    // Run the secretless media sidecar BEFORE loading database/storage settings.
+    if let Command::MediaSandbox {
+        socket,
+        max_input_bytes,
+    } = cli.command
+    {
+        if max_input_bytes == 0 {
+            eprintln!("media-sandbox: max_input_bytes must be greater than 0");
+            return ExitCode::from(2);
+        }
+        let config = SandboxConfig {
+            max_input_bytes,
+            scratch_dir: std::path::PathBuf::from("/tmp"),
+            ..SandboxConfig::default()
+        };
+        return match media::sandbox::run_sidecar(&socket, &config).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let settings = match Settings::load(&cli, |key| {
         env::var_os(key).map(|value| value.into_string().unwrap_or_default())
     }) {
@@ -37,7 +100,7 @@ async fn main() -> ExitCode {
                 .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
                 .try_init();
-            match run_serve(settings.public_bind, settings.admin_bind, settings.database).await {
+            match run_serve(settings).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(message) => {
                     eprintln!("{message}");
@@ -45,6 +108,9 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::MediaSandbox { .. }
+        | Command::DecodeRaster { .. }
+        | Command::MediaLandlockProbe { .. } => unreachable!(),
     }
 }
 
@@ -59,15 +125,26 @@ async fn run_migrate(options: PgConnectOptions) -> Result<(), &'static str> {
     result
 }
 
-async fn run_serve(
-    public_bind: SocketAddr,
-    admin_bind: SocketAddr,
-    options: PgConnectOptions,
-) -> Result<(), &'static str> {
-    let pool = db::connect(options)
+async fn run_serve(settings: Settings) -> Result<(), &'static str> {
+    let pool = db::connect(settings.database)
         .await
         .map_err(|_| "database: failed to connect to PostgreSQL")?;
-    http::serve(public_bind, admin_bind, pool)
+    let catalog = settings
+        .public
+        .catalog(pool.clone())
+        .map_err(|_| "storage: failed to initialize catalog")?;
+    let media_config = Arc::new(SandboxConfig::with_socket_and_scratch(
+        settings.media_sandbox_socket,
+        settings.public.max_bytes,
+        settings.public.scratch_dir().to_path_buf(),
+    ));
+    let state = PublicState {
+        catalog,
+        settings: Arc::new(settings.public),
+        media_config,
+        poster_cache: media::PosterCache::default(),
+    };
+    http::serve(settings.public_bind, settings.admin_bind, pool, state)
         .await
         .map_err(|_| "server: failed to run listeners")
 }

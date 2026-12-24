@@ -1,3 +1,6 @@
 pub mod catalog;
+pub mod csv;
+pub mod media;
+pub mod names;
 pub mod retention;
 pub mod storage;

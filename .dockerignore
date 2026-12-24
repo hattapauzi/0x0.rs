@@ -4,5 +4,9 @@
 !build.rs
 !src/
 !src/**
+!templates/
+!templates/**
+!assets/
+!assets/**
 !migrations/
 !migrations/**

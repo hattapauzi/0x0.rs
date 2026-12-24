@@ -9,7 +9,11 @@ Before approving or merging any pull request, reviewers must verify and record e
 1. **Independent authorship:** All source code, configuration, documentation, build scripts, and packaging must be authored independently. Do not copy, reuse, or translate code, templates, fixtures, or service unit files from EUPL-1.2-licensed projects or other incompatible sources.
 2. **Fixture origin:** Test fixtures and sample inputs must be synthetic and disposable, created specifically for the test suite without real user data, third-party copyrighted material, or real credentials.
 3. **Third-party licenses and notices:** Any new or updated Rust crate in `Cargo.lock` must use a reviewed, MIT-compatible SPDX license explicitly listed in `deny.toml` (no blanket exceptions). Changes to `deny.toml` require reviewing `cargo deny list --layout crate`.
-4. **Runtime container image audit:** `Dockerfile` builds on `debian:bookworm-slim`, installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), and drops privileges to `10001:10001`. Reviewers must audit any addition or change to OS packages (including `ca-certificates` and `curl`) or base images for license compatibility, minimal package footprint, and notice obligations.
+4. **Runtime and media container image audit:** `Dockerfile` builds on `debian:bookworm-slim` and drops privileges to `10001:10001`:
+   - The `runtime` stage installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), with **no** `ffmpeg`, Node.js, or Playwright.
+   - The `media` sidecar stage installs only **`ffmpeg`** (`--no-install-recommends`, Debian Bookworm candidate **`7:5.1.9-0+deb12u1`**; provides `ffmpeg` and `ffprobe`), isolated in a read-only, networkless, secretless container. For native host deployments on Debian Bookworm, **`bubblewrap`** (`0.12.0-1~deb12u1`) provides `bwrap` namespace isolation (verified on host with `bubblewrap 0.13.1` and `ffmpeg n9.1`).
+   - **FFmpeg GPL/LGPL corresponding-source obligation:** Debian's `ffmpeg` binary package is compiled with optional GPLv2+/GPLv3+/LGPLv2.1+ libraries (such as `libx264`). It is executed solely as an external isolated subprocess in the separate `media` container/process (never linked into the MIT-licensed `0x0` Rust binary). Anyone redistributing a built `media` container image must comply with Debian's `/usr/share/doc/ffmpeg/copyright` and the applicable GPL/LGPL corresponding-source obligations.
+   - Reviewers must audit any addition or change to OS packages or base images for license compatibility, minimal package footprint, and notice obligations.
 5. **Secret hygiene:** Never commit `.env` files or credentials, and never expose database URIs or passwords in `argv`, logs, diagnostics, or container layers.
 
 ## What `cargo-deny` Does and Does Not Verify
@@ -27,6 +31,20 @@ CI runs `cargo-deny` (`0.22.3`) against `deny.toml` to verify resolved `Cargo.lo
 
 CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --version 0.22.3 --locked`). Older `0.18.x` releases (such as `0.18.5`) fail to parse current RustSec advisories that use CVSS 4.0 (e.g., `RUSTSEC-2026-0552`, `unsupported CVSS version: 4.0`). Note that in `0.22.3`, `--config` is a top-level flag placed before `check`.
 
+## Vendored Frontend Asset: Mermaid
+
+Diagram previews bundle a pinned, self-contained MIT-licensed browser build of `mermaid` (`13.0.0`) under `assets/vendor/mermaid/` so previews make zero remote runtime requests:
+
+- `assets/vendor/mermaid/mermaid.min.js` (SHA-256 recorded in `PROVENANCE.md`; retains embedded third-party MIT/BSD-3-Clause/ISC notices)
+- `assets/vendor/mermaid/LICENSE` (verbatim upstream MIT license)
+- `assets/vendor/mermaid/PROVENANCE.md` (package version, official npm registry tarball URL, SRI SHA-512, SHA-256 checksums, verification date, and security configuration notes)
+
+Re-verify tracked checksums after any change to `assets/vendor/mermaid/`:
+
+```bash
+sha256sum assets/vendor/mermaid/mermaid.min.js assets/vendor/mermaid/LICENSE
+```
+
 ## Local Verification
 
 Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; supply `DATABASE_URL` only to test commands rather than storing `.env` or exposing it to `clippy`/`build`:
@@ -37,8 +55,13 @@ env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- 
 env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost cargo test --locked
 cargo deny --version
-cargo deny check
+cargo deny --locked check
+bash tests/storage-s3.sh
+bash tests/media-sandbox.sh
+DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/public-contract.sh
 bash tests/compose.sh
+DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost npm test --prefix tests/browser
+git diff --check main...HEAD
 ```
 
 ### Storage parity and recovery

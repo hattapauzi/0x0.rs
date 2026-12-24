@@ -6,7 +6,10 @@ use sqlx::PgPool;
 use support::{WAIT, catalog, session, wait_for_blocker};
 use tokio::{sync::Barrier, time::timeout};
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, Staged},
+    catalog::{
+        ByteClass, ByteKind, CanonicalName, Catalog, Error, FileFacts, Limits, Link, MediaFacts,
+        Staged,
+    },
     retention::Retention,
 };
 
@@ -475,4 +478,188 @@ async fn missing_staged_object_cannot_become_authoritative(pool: PgPool) {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[sqlx::test]
+async fn dedup_loser_does_not_overwrite_winner_facts(pool: PgPool) {
+    let (_root, catalog) = catalog(&pool, Limits::default());
+    let winner_staged = stage(&catalog).await;
+    let loser_staged = stage(&catalog).await;
+
+    let winner_facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("png".into()),
+        revision: Some(1),
+        media: Some(MediaFacts::Image {
+            width: 16,
+            height: 16,
+        }),
+    };
+    let loser_facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Binary,
+        revision: Some(2),
+        media: None,
+    };
+
+    catalog
+        .save_staged_facts(&winner_staged, &winner_facts)
+        .await
+        .unwrap();
+    catalog
+        .save_staged_facts(&loser_staged, &loser_facts)
+        .await
+        .unwrap();
+
+    // Lower revision cannot overwrite higher revision on the same staged upload.
+    assert_eq!(
+        catalog
+            .save_staged_facts(&loser_staged, &winner_facts)
+            .await
+            .err(),
+        Some(Error::Conflict)
+    );
+    // Invalid facts rejected.
+    assert_eq!(
+        catalog
+            .save_staged_facts(&loser_staged, &FileFacts::legacy(ByteKind::Binary))
+            .await
+            .err(),
+        Some(Error::Input)
+    );
+    assert_eq!(
+        catalog
+            .save_staged_facts(
+                &loser_staged,
+                &FileFacts {
+                    kind: ByteKind::Binary,
+                    class: ByteClass::Format("image/png".into()),
+                    revision: Some(3),
+                    media: None,
+                },
+            )
+            .await
+            .err(),
+        Some(Error::Input)
+    );
+
+    let first = catalog
+        .publish(
+            winner_staged,
+            CanonicalName::new("img.png", ".png"),
+            ByteKind::Binary,
+            FIXED,
+        )
+        .await
+        .unwrap();
+    let second = catalog
+        .publish(
+            loser_staged,
+            CanonicalName::new("img.png", ".png"),
+            ByteKind::Binary,
+            FIXED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.id, second.id);
+
+    let resolved = catalog
+        .resolve(&format!("{}{}", first.id, first.extension))
+        .await
+        .unwrap();
+    assert_eq!(resolved.facts, winner_facts);
+}
+
+#[sqlx::test]
+async fn repair_uses_only_matching_generation_facts(pool: PgPool) {
+    let (root, catalog) = catalog(&pool, Limits::default());
+    let first_staged = stage(&catalog).await;
+    let first_facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("png".into()),
+        revision: Some(1),
+        media: Some(MediaFacts::Image {
+            width: 10,
+            height: 20,
+        }),
+    };
+    catalog
+        .save_staged_facts(&first_staged, &first_facts)
+        .await
+        .unwrap();
+    let link = catalog
+        .publish(
+            first_staged,
+            CanonicalName::new("img.png", ".png"),
+            ByteKind::Binary,
+            FIXED,
+        )
+        .await
+        .unwrap();
+    let path = format!("{}{}", link.id, link.extension);
+    let r1 = catalog.resolve(&path).await.unwrap();
+    assert_eq!(r1.facts, first_facts);
+
+    // Delete backing object and repair with a legacy publish (no facts).
+    let key1: String =
+        sqlx::query_scalar("SELECT storage_key FROM fhost.generations WHERE state = 'present'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    tokio::fs::remove_file(root.path().join(key1))
+        .await
+        .unwrap();
+    let legacy_repair = stage(&catalog).await;
+    let link2 = catalog
+        .publish(
+            legacy_repair,
+            CanonicalName::new("img.png", ".png"),
+            ByteKind::Binary,
+            FIXED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.id, link2.id);
+    let r2 = catalog.resolve(&path).await.unwrap();
+    assert!(r2.facts.is_legacy());
+    assert!(r2.facts.download_only());
+    assert_eq!(r2.facts.revision, None);
+    assert_ne!(r2.cache_version, r1.cache_version);
+
+    // Delete again and repair with a generation carrying new facts.
+    let key2: String =
+        sqlx::query_scalar("SELECT storage_key FROM fhost.generations WHERE state = 'present'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    tokio::fs::remove_file(root.path().join(key2))
+        .await
+        .unwrap();
+    let new_repair = stage(&catalog).await;
+    let new_facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("webp".into()),
+        revision: Some(2),
+        media: Some(MediaFacts::Image {
+            width: 10,
+            height: 20,
+        }),
+    };
+    catalog
+        .save_staged_facts(&new_repair, &new_facts)
+        .await
+        .unwrap();
+    let link3 = catalog
+        .publish(
+            new_repair,
+            CanonicalName::new("img.png", ".png"),
+            ByteKind::Binary,
+            FIXED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.id, link3.id);
+    let r3 = catalog.resolve(&path).await.unwrap();
+    assert_eq!(r3.facts, new_facts);
+    assert_ne!(r3.cache_version, r2.cache_version);
 }

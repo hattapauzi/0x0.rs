@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{ filename }}</title>
+<style nonce="{{ nonce }}">{{ preview_css|safe }}</style>
+</head>
+<body>
+<header class="preview-header">
+<div class="preview-meta">
+<h1 class="preview-name">{{ filename }}</h1>
+<span class="preview-size">{{ size_display }}</span>
+</div>
+<a class="preview-download" href="{{ download_url }}" download>Download</a>
+</header>
+<main class="preview-main">
+{% block content %}<article class="preview-markdown">{{ content|safe }}</article>{% endblock %}
+</main>
+{% if has_diagram %}<script src="/assets/diagram.js" nonce="{{ nonce }}" defer></script>{% endif %}
+</body>
+</html>

@@ -1,21 +1,168 @@
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+mod errors;
+mod files;
+#[cfg(test)]
+mod files_tests;
+mod headers;
+mod home;
+#[cfg(test)]
+mod home_tests;
+mod media;
+mod multipart;
+mod upload;
+#[cfg(test)]
+mod upload_tests;
+
+use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
-    extract::State,
-    http::{StatusCode, header},
+    Extension, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Method, StatusCode, Uri, header},
+    middleware::Next,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use zero_host::{
+    catalog::Catalog,
+    csv::CsvCache,
+    media::{PosterCache, sandbox::SandboxConfig},
+};
 
-use crate::db;
+use crate::{config::PublicSettings, db};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn public() -> Router {
+#[derive(Clone)]
+pub struct PublicState {
+    pub catalog: Catalog,
+    pub settings: Arc<PublicSettings>,
+    pub media_config: Arc<SandboxConfig>,
+    pub poster_cache: PosterCache,
+}
+
+#[cfg(test)]
+impl PublicState {
+    pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
+        Self {
+            catalog,
+            media_config: Arc::new(SandboxConfig::with_socket_and_scratch(
+                None,
+                settings.max_bytes,
+                settings.scratch_dir().to_path_buf(),
+            )),
+            settings,
+            poster_cache: PosterCache::default(),
+        }
+    }
+}
+
+pub fn public(state: PublicState) -> Router {
+    let csv_cache = Arc::new(CsvCache::new(state.settings.scratch_dir().to_path_buf()));
     Router::new()
+        .route(
+            "/",
+            get(home::index)
+                .options(home::options)
+                .merge(post(upload::upload).layer(DefaultBodyLimit::disable()))
+                .fallback(home_method_not_allowed),
+        )
+        .route("/assets/public.css", get(home::css))
+        .route("/assets/upload.js", get(home::js))
+        .route("/assets/diagram.js", get(files::diagram::host_js))
+        .route("/assets/diagram-frame", get(files::diagram::frame_html))
+        .route("/assets/diagram-frame.js", get(files::diagram::frame_js))
+        .route(
+            "/assets/vendor/mermaid/mermaid.min.js",
+            get(files::diagram::mermaid_js),
+        )
+        .route("/assets/grid.js", get(grid_js))
+        .fallback(public_dispatch)
+        .layer(Extension(csv_cache))
+        .layer(axum::middleware::from_fn(enforce_uri_length))
+        .with_state(state)
+}
+
+async fn grid_js() -> Response {
+    home::static_asset("text/javascript; charset=utf-8", files::csv::GRID_JS)
+}
+
+async fn home_method_not_allowed(req: Request) -> Response {
+    let is_head = req.method() == Method::HEAD;
+    let accept = req.headers().get(header::ACCEPT);
+    files::error_response(
+        errors::PublicError::MethodNotAllowed("GET, HEAD, POST, OPTIONS"),
+        accept,
+        errors::Surface::Canonical,
+        is_head,
+    )
+}
+
+fn classify_public_path(raw_path: &str) -> Option<(errors::Surface, &str)> {
+    if let Some(rest) = raw_path.strip_prefix("/download/") {
+        Some((errors::Surface::Download, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/raw/") {
+        Some((errors::Surface::Raw, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/thumb/") {
+        Some((errors::Surface::Poster, rest))
+    } else if let Some(rest) = raw_path.strip_prefix("/csv/") {
+        Some((errors::Surface::Csv, rest))
+    } else if let Some(rest) = raw_path.strip_prefix('/')
+        && !rest.is_empty()
+        && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
+    {
+        Some((errors::Surface::Canonical, rest))
+    } else {
+        None
+    }
+}
+
+fn raw_uri_len(uri: &Uri) -> usize {
+    uri.path_and_query()
+        .map(|pq| pq.as_str().len())
+        .unwrap_or_else(|| uri.path().len())
+}
+
+async fn enforce_uri_length(req: Request, next: Next) -> Response {
+    if raw_uri_len(req.uri()) > files::MAX_URI_BYTES {
+        let is_head = req.method() == Method::HEAD;
+        let accept = req.headers().get(header::ACCEPT).cloned();
+        let surface = classify_public_path(req.uri().path())
+            .map(|(surface, _)| surface)
+            .unwrap_or(errors::Surface::Canonical);
+        return files::error_response(
+            errors::PublicError::UriTooLong,
+            accept.as_ref(),
+            surface,
+            is_head,
+        );
+    }
+    next.run(req).await
+}
+
+async fn public_dispatch(
+    State(state): State<PublicState>,
+    Extension(csv_cache): Extension<Arc<CsvCache>>,
+    req: Request,
+) -> Response {
+    // Drop the request body immediately before awaiting catalog/storage I/O.
+    let (head, _body) = req.into_parts();
+    let Some((surface, rest)) = classify_public_path(head.uri.path()) else {
+        let is_head = head.method == Method::HEAD;
+        let accept = head.headers.get(header::ACCEPT);
+        return files::error_response(
+            errors::PublicError::NotFound,
+            accept,
+            errors::Surface::Canonical,
+            is_head,
+        );
+    };
+    let rest = rest.to_owned();
+    if surface == errors::Surface::Csv {
+        return files::csv::serve(&state, &csv_cache, &rest, head).await;
+    }
+    files::serve_file(&state, &rest, surface, head).await
 }
 
 pub fn internal(pool: PgPool) -> Router {
@@ -29,7 +176,16 @@ pub async fn serve(
     public_bind: SocketAddr,
     admin_bind: SocketAddr,
     pool: PgPool,
+    state: PublicState,
 ) -> io::Result<()> {
+    if state.settings.validate().is_err() {
+        tracing::error!("invalid public settings");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid public settings",
+        ));
+    }
+
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
         return Err(io::Error::other("database schema is not ready"));
@@ -68,7 +224,7 @@ pub async fn serve(
 
     let public_stop = stop.subscribe();
     servers.spawn(async move {
-        axum::serve(public_listener, public())
+        axum::serve(public_listener, public(state))
             .with_graceful_shutdown(wait_for_stop(public_stop))
             .await
     });
@@ -243,10 +399,38 @@ mod tests {
             .unwrap()
     }
 
+    fn test_public_state(pool: &PgPool) -> (PublicState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = PublicSettings {
+            origin: "http://127.0.0.1:8080".into(),
+            ui: true,
+            max_bytes: 536_870_912,
+            retention: zero_host::retention::Retention::default(),
+            storage: crate::config::StorageSettings::Local {
+                root: data,
+                scratch: dir.path().join("scratch"),
+            },
+        };
+        let catalog = settings.catalog(pool.clone()).unwrap();
+        (PublicState::for_test(catalog, Arc::new(settings)), dir)
+    }
+
     #[sqlx::test]
     async fn private_health_survives_database_loss(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
-            assert_eq!(status(public(), path).await, StatusCode::NOT_FOUND);
+            assert_eq!(
+                status(public(state.clone()), path).await,
+                StatusCode::NOT_FOUND
+            );
+        }
+        for path in ["/", "/download/abc", "/raw/abc", "/thumb/abc", "/csv/abc"] {
+            assert_eq!(
+                status(internal(pool.clone()), path).await,
+                StatusCode::NOT_FOUND
+            );
         }
         let ready_ok = get_response(internal(pool.clone()), "/readyz").await;
         assert_eq!(ready_ok.status(), StatusCode::OK);
@@ -262,14 +446,35 @@ mod tests {
         }
     }
 
+    #[sqlx::test]
+    async fn invalid_settings_fail_before_bind(pool: PgPool) {
+        let (mut state, _dir) = test_public_state(&pool);
+        let mut bad = (*state.settings).clone();
+        bad.origin = "ftp://invalid".into();
+        state.settings = Arc::new(bad);
+        let public_addr = free_addr().await;
+        let admin_addr = free_addr().await;
+        let err = timeout(
+            Duration::from_secs(5),
+            serve(public_addr, admin_addr, pool, state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(TcpListener::bind(public_addr).await.is_ok());
+        assert!(TcpListener::bind(admin_addr).await.is_ok());
+    }
+
     #[sqlx::test(migrations = false)]
     async fn reject_unmigrated_startup(empty_pool: PgPool) {
+        let (state, _dir) = test_public_state(&empty_pool);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
         assert!(
             timeout(
                 Duration::from_secs(5),
-                serve(public_addr, admin_addr, empty_pool),
+                serve(public_addr, admin_addr, empty_pool, state),
             )
             .await
             .unwrap()
@@ -280,13 +485,17 @@ mod tests {
 
     #[sqlx::test]
     async fn second_bind_releases_first(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         let guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let busy_addr = guard.local_addr().unwrap();
         let public_addr = free_addr().await;
-        let error = timeout(Duration::from_secs(5), serve(public_addr, busy_addr, pool))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = timeout(
+            Duration::from_secs(5),
+            serve(public_addr, busy_addr, pool, state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AddrInUse);
         assert!(TcpListener::bind(public_addr).await.is_ok());
         drop(guard);
@@ -300,7 +509,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let sibling_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(sibling_listener, public())
+            axum::serve(sibling_listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(sibling_stop))
                 .await
         });
@@ -323,7 +532,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let sibling_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(sibling_listener, public())
+            axum::serve(sibling_listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(sibling_stop))
                 .await
         });
@@ -347,7 +556,7 @@ mod tests {
         let mut servers = JoinSet::new();
         let server_stop = stop.subscribe();
         servers.spawn(async move {
-            axum::serve(listener, public())
+            axum::serve(listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(server_stop))
                 .await
         });
