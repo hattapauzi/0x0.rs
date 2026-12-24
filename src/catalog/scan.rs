@@ -10,8 +10,13 @@ use sqlx::{
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::{Catalog, Error, Staged, publish::lock_digest};
-use crate::scan::{Engine, ScanError, Scanner, Verdict};
+use super::{
+    Catalog, Error, ModerationError, Staged, moderation::Verification, publish::lock_digest,
+};
+use crate::{
+    scan::{Engine, ScanError, Scanner, Verdict},
+    staff::audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
+};
 
 /// How often a waiting upload looks at the row again.
 const POLL: Duration = Duration::from_millis(500);
@@ -29,13 +34,33 @@ pub(super) const SCAN_SLOTS: usize = 4;
 const MAX_SIGNATURE_AGE: Duration = Duration::from_secs(48 * 3600);
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(10 * 60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// How long content that had a link is kept after a detection.
+const INFECTED_HOLD_DAYS: i32 = 30;
 
 /// Why a staged upload may not be published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanGate {
+    /// Found infected, or already blocked for any reason.
     Infected,
     TooLarge,
     Unavailable,
+}
+
+/// Why the daemon cannot vouch for anything right now.
+enum Unfit {
+    Down,
+    Stale,
+    Database,
+}
+
+/// A clean scan for a release, not stored until [`record_release_tx`] records it in the
+/// transaction that lifts the block.
+#[derive(Debug, Clone)]
+pub(crate) struct Cleared {
+    digest: [u8; 32],
+    token: Uuid,
+    revision: i32,
+    engine: Engine,
 }
 
 /// A row of `fhost.scans`, and the database clock as it was read.
@@ -152,17 +177,31 @@ impl Catalog {
 
     /// The daemon's engine, if it answers and its signatures are current by database time.
     pub async fn scan_health(&self, scanner: &Scanner) -> Result<Engine, ScanGate> {
-        let Ok(engine) = scanner.recent_engine().await else {
-            tracing::warn!("scanner unavailable");
-            return Err(ScanGate::Unavailable);
+        self.health(scanner, &mut false).await
+    }
+
+    /// [`Catalog::scan_health`] that logs only while `warned` is unset.
+    async fn health(&self, scanner: &Scanner, warned: &mut bool) -> Result<Engine, ScanGate> {
+        let why = match self.check_engine(scanner).await {
+            Ok(engine) => return Ok(engine),
+            Err(Unfit::Down) => "scanner unavailable",
+            Err(Unfit::Stale) => "scanner signatures are out of date",
+            Err(Unfit::Database) => return Err(ScanGate::Unavailable),
         };
+        if !std::mem::replace(warned, true) {
+            tracing::warn!("{why}");
+        }
+        Err(ScanGate::Unavailable)
+    }
+
+    async fn check_engine(&self, scanner: &Scanner) -> Result<Engine, Unfit> {
+        let engine = scanner.recent_engine().await.map_err(|_| Unfit::Down)?;
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&self.pool)
             .await
-            .map_err(unavailable)?;
+            .map_err(|_| Unfit::Database)?;
         if engine.signed_at < now - MAX_SIGNATURE_AGE || engine.signed_at > now + MAX_CLOCK_SKEW {
-            tracing::warn!("scanner signatures are out of date");
-            return Err(ScanGate::Unavailable);
+            return Err(Unfit::Stale);
         }
         Ok(engine)
     }
@@ -186,6 +225,7 @@ impl Catalog {
 
     async fn scan_or_follow(&self, scanner: &Scanner, staged: &Staged) -> Result<(), ScanGate> {
         let mut failures_before = None;
+        let mut warned = false;
         // Kept across rounds to hold our place in the queue.
         let mut queued = None;
         loop {
@@ -200,20 +240,28 @@ impl Catalog {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(unavailable)?;
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM fhost.payloads WHERE digest = $1 AND blocked)",
+            )
+            .bind(staged.digest.as_slice())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(unavailable)?;
+            if blocked || record.as_ref().is_some_and(Record::infected) {
+                self.discard_staged(staged).await;
+                return Err(ScanGate::Infected);
+            }
             let failures = record.as_ref().map_or(0, |record| record.failures);
             let before = *failures_before.get_or_insert(failures);
             let mut leased = false;
             if let Some(record) = &record {
-                if record.infected() {
-                    return Err(ScanGate::Infected);
-                }
                 // Another upload of these bytes found them too large while we waited.
                 if record.failure.as_deref() == Some("limit") && record.failures > before {
                     return Err(ScanGate::TooLarge);
                 }
                 leased = record.lease_until.is_some_and(|until| until > record.now);
             }
-            let engine = match self.scan_health(scanner).await {
+            let engine = match self.health(scanner, &mut warned).await {
                 Ok(engine) => engine,
                 // The scan under way may still serve us: one missed answer decides nothing.
                 Err(_) if leased => {
@@ -297,6 +345,10 @@ impl Catalog {
         if !matches!(recorded, Ok(true)) {
             tracing::warn!("scan result was not recorded");
         }
+        // Here, so that a client that went away leaves no infected copy behind.
+        if matches!(verdict, Ok(Verdict::Infected(_))) {
+            self.discard_staged(&staged).await;
+        }
         Some(match verdict {
             // Refused even if it could not be recorded.
             Ok(Verdict::Infected(_)) => Err(ScanGate::Infected),
@@ -327,10 +379,16 @@ impl Catalog {
             .bind(digest.as_slice())
             .fetch_one(&mut *tx)
             .await?;
+        let blocked: bool =
+            sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE digest = $1")
+                .bind(digest.as_slice())
+                .fetch_one(&mut *tx)
+                .await?;
         let Some(policy) = newest(&mut *tx).await?.filter(|policy| policy.virus) else {
             return Ok(None);
         };
-        if record.infected()
+        if blocked
+            || record.infected()
             || (record.usable(policy, record.now) && record.by(engine))
             || record.lease_until.is_some_and(|until| until > record.now)
         {
@@ -380,9 +438,9 @@ impl Catalog {
             .bind(digest.as_slice())
             .fetch_one(&mut *tx)
             .await?;
-        // A result still usable and from newer signatures stays, unless this one is a detection.
+        // A result still usable and from newer signatures stays, unless this one is a
+        // detection. The version does not matter: older signatures know less.
         let outranked = !matches!(verdict, Ok(Verdict::Infected(_)))
-            && current.by(engine)
             && current.signatures > Some(engine.signatures.into())
             && newest(&mut *tx)
                 .await?
@@ -413,20 +471,8 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
             }
-            // Where infected content gets blocked, under the digest lock held here.
             Ok(Verdict::Infected(detection)) => {
-                sqlx::query(
-                    "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
-                         infected_at = greatest(
-                             clock_timestamp(), clean_at + interval '1 microsecond'),
-                         detection = $2,
-                         failure = NULL, failures = 0, next_at = NULL
-                     WHERE digest = $1",
-                )
-                .bind(digest.as_slice())
-                .bind(detection)
-                .execute(&mut *tx)
-                .await?;
+                block_infected_tx(&mut tx, digest, detection).await?;
             }
             Err(error) => {
                 let failure = match error {
@@ -447,6 +493,172 @@ impl Catalog {
         }
         tx.commit().await?;
         Ok(true)
+    }
+}
+
+/// Records a detection and blocks the content everywhere. Upload scans and rescans both
+/// end here, so it is the one writer of `infected_at`. The caller holds the digest lock.
+///
+/// Blocked content is not scanned again, and a repeat changes only the scan row. A present
+/// copy of content that ever had a link is held for [`INFECTED_HOLD_DAYS`], or longer if
+/// a hold already says so; `reclaim` deletes it afterwards, whatever its links say.
+pub(super) async fn block_infected_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+    detection: &str,
+) -> Result<(), Error> {
+    // Ends any lease: a clean scan already running must not override this.
+    sqlx::query(
+        "INSERT INTO fhost.scans AS s (digest, infected_at, detection)
+         VALUES ($1, clock_timestamp(), $2)
+         ON CONFLICT (digest) DO UPDATE SET lease_token = NULL, lease_until = NULL,
+             infected_at = greatest(clock_timestamp(), s.clean_at + interval '1 microsecond'),
+             detection = $2, failure = NULL, failures = 0, next_at = NULL",
+    )
+    .bind(digest.as_slice())
+    .bind(detection)
+    .execute(&mut **tx)
+    .await?;
+    let blocked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "INSERT INTO fhost.restrictions
+             (id, scope, source, kind, digest, reason, created_by_kind, created_at)
+         VALUES ($1, 'digest', 'scanner', 'malware', $2, $3, 'system', clock_timestamp())
+         ON CONFLICT (digest, kind) WHERE lifted_at IS NULL AND scope = 'digest'
+         DO NOTHING
+         RETURNING created_at",
+    )
+    .bind(Uuid::new_v4())
+    .bind(digest.as_slice())
+    .bind(AuditReason::Malware.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(blocked_at) = blocked_at else {
+        return Ok(());
+    };
+    let subject: Uuid = sqlx::query_scalar(
+        "UPDATE fhost.payloads SET blocked = true WHERE digest = $1 RETURNING subject_id",
+    )
+    .bind(digest.as_slice())
+    .fetch_one(&mut **tx)
+    .await?;
+    // `greatest` skips a NULL hold. A purge has detached its copies, which are not present.
+    sqlx::query(
+        "UPDATE fhost.generations
+         SET hold_until = greatest(hold_until, $2 + make_interval(days => $3))
+         WHERE digest = $1 AND state = 'present'
+           AND EXISTS (SELECT 1 FROM fhost.links WHERE digest = $1)",
+    )
+    .bind(digest.as_slice())
+    .bind(blocked_at)
+    .bind(INFECTED_HOLD_DAYS)
+    .execute(&mut **tx)
+    .await?;
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::System,
+            subject,
+            AuditAction::MalwareBlock,
+            AuditReason::Malware,
+        ),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)
+}
+
+/// Stores the clean result of a release scan, if nothing has touched the scan row since
+/// that scan began. The caller holds the digest lock and lifts the block in `tx`.
+pub(super) async fn record_release_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    cleared: &Cleared,
+) -> Result<bool, sqlx::Error> {
+    // Read after the digest lock; no one writes the row without it.
+    let recorded = sqlx::query(
+        "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
+             clean_at = greatest(clock_timestamp(), infected_at + interval '1 microsecond'),
+             clean_revision = $3, engine = $4, signatures = $5,
+             failure = NULL, failures = 0, next_at = NULL
+         WHERE digest = $1 AND lease_token = $2 AND lease_until > clock_timestamp()",
+    )
+    .bind(cleared.digest.as_slice())
+    .bind(cleared.token)
+    .bind(cleared.revision)
+    .bind(&cleared.engine.version)
+    .bind(i64::from(cleared.engine.signatures))
+    .execute(&mut **tx)
+    .await?;
+    Ok(recorded.rows_affected() == 1)
+}
+
+impl Catalog {
+    /// Scans the stored bytes of blocked content for a release, outside any transaction.
+    /// Its lease replaces any other, and whoever writes the row next ends it.
+    pub(crate) async fn scan_for_release(
+        &self,
+        (generation, size, digest, _): Verification,
+    ) -> Result<Cleared, ModerationError> {
+        let scanner = self.scanner.as_ref().ok_or(ModerationError::NoScanner)?;
+        let engine = self
+            .check_engine(scanner)
+            .await
+            .map_err(|unfit| match unfit {
+                Unfit::Down => ModerationError::ScannerUnavailable,
+                Unfit::Stale => ModerationError::SignaturesStale,
+                Unfit::Database => ModerationError::Unavailable,
+            })?;
+        let token = Uuid::new_v4();
+        let mut tx = self.pool.begin().await?;
+        lock_digest(&mut tx, digest).await?;
+        let revision = newest(&mut *tx)
+            .await?
+            .ok_or(ModerationError::Unavailable)?
+            .revision;
+        sqlx::query(
+            "INSERT INTO fhost.scans AS s (digest, lease_token, lease_until)
+             VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3))
+             ON CONFLICT (digest) DO UPDATE
+                 SET lease_token = excluded.lease_token, lease_until = excluded.lease_until",
+        )
+        .bind(digest.as_slice())
+        .bind(token)
+        .bind(LEASE_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let verdict = verdict_of(async {
+            let bytes = self
+                .store
+                .range(generation, 0..size)
+                .await
+                .map_err(|_| ScanError::Source)?;
+            scanner.scan(bytes, size, digest).await
+        })
+        .await;
+        let refusal = match verdict {
+            Ok(Verdict::Clean) => {
+                return Ok(Cleared {
+                    digest,
+                    token,
+                    revision,
+                    engine,
+                });
+            }
+            Ok(Verdict::Infected(_)) => ModerationError::StillInfected,
+            Err(ScanError::Limit) => ModerationError::ScanLimit,
+            Err(ScanError::Unavailable) => ModerationError::ScannerUnavailable,
+            Err(ScanError::Source) => ModerationError::Integrity,
+        };
+        // Nothing to record: only give the lease back.
+        sqlx::query(
+            "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL
+             WHERE digest = $1 AND lease_token = $2",
+        )
+        .bind(digest.as_slice())
+        .bind(token)
+        .execute(&self.pool)
+        .await?;
+        Err(refusal)
     }
 }
 

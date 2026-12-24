@@ -609,6 +609,13 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
     ));
     let limiter = Limiter::new(pool.clone(), settings.access.limit_config());
     let staff = Staff::new(pool.clone());
+    let scanner = settings
+        .scan_clamd_socket
+        .map(|socket| Scanner::new(socket, settings.scan_max_bytes));
+    let catalog = match &scanner {
+        Some(scanner) => catalog.with_scanner(scanner.clone()),
+        None => catalog,
+    };
     let state = PublicState {
         catalog,
         csv_cache: Arc::new(CsvCache::new(settings.public.scratch_dir().to_path_buf())),
@@ -617,9 +624,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         media_config,
         poster_cache: media::PosterCache::default(),
         limiter,
-        scanner: settings
-            .scan_clamd_socket
-            .map(|socket| Scanner::new(socket, settings.scan_max_bytes)),
+        scanner,
     };
     http::serve(
         settings.public_bind,

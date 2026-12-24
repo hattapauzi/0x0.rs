@@ -21,7 +21,7 @@ use super::{
 };
 use crate::catalog::{
     Attribution, Catalog, ConfirmedPurge, HoldDeadline, ModerationError, Outcome, attribution,
-    moderation::{self, RestoreStep, Verification},
+    moderation::{self, Checked, RestoreStep},
     purge,
 };
 use crate::names;
@@ -433,6 +433,15 @@ async fn lock_impact(
         moderation::lock_digest_mod(tx, *digest).await?;
     }
     let digests: Vec<Vec<u8>> = ordered.iter().map(|d| d.to_vec()).collect();
+    // A release writes scan rows, which come before links.
+    if request.kind == ActionKind::Restore {
+        sqlx::query(
+            "SELECT digest FROM fhost.scans WHERE digest = ANY($1) ORDER BY digest FOR UPDATE",
+        )
+        .bind(&digests)
+        .execute(&mut **tx)
+        .await?;
+    }
     sqlx::query("SELECT id FROM fhost.links WHERE digest = ANY($1) ORDER BY id FOR UPDATE")
         .bind(&digests)
         .execute(&mut **tx)
@@ -530,8 +539,9 @@ async fn check_preconditions(
         }
     }
     if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
-        let rows: Vec<(bool, String, bool, bool)> = sqlx::query_as(
-            "SELECT r.lifted_at IS NOT NULL, r.source, r.scope = 'digest' AND p.purge_pending,
+        let rows: Vec<(bool, String, String, bool, bool)> = sqlx::query_as(
+            "SELECT r.lifted_at IS NOT NULL, r.source, r.kind,
+                    r.scope = 'digest' AND p.purge_pending,
                     r.scope = 'digest'
                     AND EXISTS (SELECT 1 FROM fhost.purges q WHERE q.digest = r.digest)
              FROM fhost.restrictions r JOIN fhost.payloads p ON p.digest = r.digest
@@ -540,11 +550,13 @@ async fn check_preconditions(
         .bind(ids)
         .fetch_all(&mut **tx)
         .await?;
-        for (lifted, source, purging, purged) in rows {
+        let admin = role.allows(Permission::Purge);
+        for (lifted, source, kind, purging, purged) in rows {
             if lifted {
                 return Err(ModerationError::Conflict.into());
             }
-            if source != "manual" || (purged && !role.allows(Permission::Purge)) {
+            let releasable = source == "manual" || (kind == "malware" && admin);
+            if !releasable || (purged && !admin) {
                 return Err(ModerationError::Forbidden.into());
             }
             if purging {
@@ -809,7 +821,7 @@ pub async fn apply(
     confirm_bulk: bool,
     attribution_days: u32,
 ) -> Result<Applied, ActionError> {
-    let mut verified: Vec<Verification> = Vec::new();
+    let mut verified: Vec<Checked> = Vec::new();
     for _ in 0..APPLY_ATTEMPTS {
         let permission = request.kind.permission();
         let (mut tx, role) = staff_tx(catalog.pool(), principal, permission).await?;
@@ -910,11 +922,12 @@ pub async fn apply(
         if !needed.is_empty() {
             // Release all SQL locks, including the confirmation, before touching storage.
             tx.rollback().await?;
+            // shortcut: release scans run one after another inside the confirmation's five
+            // minutes and each one's lease; release large files one at a time if it bites.
             needed.sort_unstable();
             needed.dedup();
             for verification in needed {
-                catalog.verify_generation_for_restore(verification).await?;
-                verified.push(verification);
+                verified.push(catalog.verify_generation_for_restore(verification).await?);
             }
             continue;
         }
@@ -966,6 +979,15 @@ pub struct RestrictionSummary {
     pub created_at: DateTime<Utc>,
 }
 
+/// An active malware block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Malware {
+    pub detection: String,
+    pub detected_at: DateTime<Utc>,
+    /// When `reclaim` may delete the bytes; none when a purge has them or they are gone.
+    pub deletes_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDetail {
     pub file: FileSummary,
@@ -973,6 +995,7 @@ pub struct FileDetail {
     pub links: Vec<(Alias, Option<Attribution>)>,
     /// Active digest restrictions plus those of the listed links.
     pub restrictions: Vec<RestrictionSummary>,
+    pub malware: Option<Malware>,
     pub next_after: Option<Uuid>,
 }
 
@@ -1133,6 +1156,30 @@ pub async fn get_file(
     })
     .collect();
 
+    // `greatest` skips NULL: with no hold the bytes have been due since the detection.
+    let malware = sqlx::query(
+        "SELECT COALESCE(s.detection, 'unnamed') AS detection, r.created_at,
+                CASE WHEN g.generation IS NOT NULL AND NOT p.purge_pending
+                    THEN greatest(g.hold_until, g.operation_until, r.created_at)
+                END AS deletes_at
+         FROM fhost.restrictions r
+         JOIN fhost.payloads p ON p.digest = r.digest
+         LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+              AND g.state = 'present'
+         LEFT JOIN fhost.scans s ON s.digest = r.digest
+         WHERE r.digest = $1 AND r.scope = 'digest' AND r.kind = 'malware'
+           AND r.lifted_at IS NULL",
+    )
+    .bind(&digest)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .map(|row| Malware {
+        detection: row.get("detection"),
+        detected_at: row.get("created_at"),
+        deletes_at: row.get("deletes_at"),
+    });
+
     let now = clock(&mut tx).await.map_err(unavailable)?;
     let mut attributed: HashMap<String, Attribution> =
         attribution::link_attribution_tx(&mut tx, &link_ids, attribution_days, now)
@@ -1154,6 +1201,7 @@ pub async fn get_file(
         file,
         links,
         restrictions,
+        malware,
         next_after,
     })
 }

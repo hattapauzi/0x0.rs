@@ -112,11 +112,19 @@ impl From<&RestrictionSummary> for RestrictionView {
 }
 
 #[derive(Serialize)]
+struct MalwareView {
+    detection: String,
+    detected_at: String,
+    deletes_at: Option<String>,
+}
+
+#[derive(Serialize)]
 struct FileDetailResponse {
     #[serde(flatten)]
     file: FileView,
     links: Vec<LinkView>,
     restrictions: Vec<RestrictionView>,
+    malware: Option<MalwareView>,
     next_after: Option<String>,
 }
 
@@ -234,6 +242,11 @@ async fn handle_get_file(
                 .iter()
                 .map(RestrictionView::from)
                 .collect(),
+            malware: detail.malware.map(|malware| MalwareView {
+                detection: malware.detection,
+                detected_at: malware.detected_at.to_rfc3339(),
+                deletes_at: malware.deletes_at.map(|ts| ts.to_rfc3339()),
+            }),
             next_after: detail.next_after.map(|id| id.to_string()),
         },
     )

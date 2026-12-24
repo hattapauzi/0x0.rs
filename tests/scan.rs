@@ -25,17 +25,19 @@ use uuid::Uuid;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, ScanGate},
+    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, ScanGate},
+    jobs::{JobKind, Maintenance, Ran, enqueue},
     retention::Retention,
     scan::{ScanError, Scanner, Verdict},
     storage::{ByteStream, StoreError},
@@ -1859,7 +1861,11 @@ async fn a_newer_result_counts_for_an_older_daemon(pool: PgPool) {
 async fn older_signatures_do_not_replace_a_newer_result(pool: PgPool) {
     let (_root, catalog) = gated(&pool).await;
     let mut daemon = Daemon::new(None);
-    for verdict in [OK, b"stream: what ERROR\0"] {
+    let failed = (
+        b"stream: what ERROR\0".as_slice(),
+        Err(ScanGate::Unavailable),
+    );
+    for (verdict, expected) in [(OK, Ok(())), failed] {
         sql(&pool, "DELETE FROM fhost.scans").await;
         let upload = gate(&catalog, scanner(&daemon), b"outrun").await;
         let scan = daemon.next().await;
@@ -1867,11 +1873,11 @@ async fn older_signatures_do_not_replace_a_newer_result(pool: PgPool) {
         sql(
             &pool,
             "UPDATE fhost.scans SET clean_at = clock_timestamp(), clean_revision = 1,
-                 engine = '1.5.5', signatures = 28219",
+                 engine = '1.5.6', signatures = 28219",
         )
         .await;
         scan.reply.send(verdict).unwrap();
-        let _ = upload.await.unwrap();
+        assert_eq!(upload.await.unwrap(), expected);
         assert!(
             truth(
                 &pool,
@@ -2088,4 +2094,764 @@ async fn lost_bytes_are_replaced_only_with_a_result(pool: PgPool) {
     sql(&pool, "UPDATE fhost.scans SET failure = NULL").await;
     publish(&catalog, b"lost").await.unwrap();
     assert!(!truth(&pool, &same).await);
+}
+
+// A detection blocks the content, holds what was online and lets an admin release it.
+
+const MALWARE: &str =
+    "FROM fhost.restrictions WHERE source = 'scanner' AND kind = 'malware' AND lifted_at IS NULL";
+
+async fn count(pool: &PgPool, from: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) {from}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn blocks(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "FROM fhost.staff_audit WHERE action = 'malware_block' AND actor_kind = 'system'
+             AND reason = 'malware'",
+    )
+    .await
+}
+
+/// A link published before anything was scanned.
+async fn online(catalog: &Catalog, bytes: &'static [u8], name: &str) -> Link {
+    let staged = catalog.stage(source(&[bytes])).await.unwrap();
+    catalog
+        .publish(
+            staged,
+            CanonicalName::new(name, ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap()
+}
+
+/// The same bytes uploaded again, now that scans are required, and found infected.
+async fn detect(pool: &PgPool, catalog: &Catalog, bytes: &'static [u8]) {
+    apply(pool, &REQUIRED).await;
+    let daemon = Daemon::new(Some(EICAR));
+    let upload = gate(catalog, scanner(&daemon), bytes).await;
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+}
+
+async fn resolved(catalog: &Catalog, link: &Link) -> Result<(), Error> {
+    catalog
+        .resolve(&format!("{}{}", link.id, link.extension))
+        .await
+        .map(drop)
+}
+
+/// The held copy of blocked content.
+const COPY: &str = "fhost.generations g JOIN fhost.payloads p USING (digest, generation)";
+
+/// Moves every hold to a moment already past, as time would.
+async fn lapse(pool: &PgPool) {
+    sql(
+        pool,
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() WHERE hold_until IS NOT NULL",
+    )
+    .await;
+}
+
+fn maintenance(pool: &PgPool, catalog: &Catalog) -> Maintenance {
+    Maintenance {
+        catalog: catalog.clone(),
+        pool: pool.clone(),
+        attribution_days: 7,
+        expired_link_days: 30,
+        stop: watch::channel(false).1,
+    }
+}
+
+async fn reclaim_job(pool: &PgPool, catalog: &Catalog) {
+    catalog.ensure_storage_marker().await.unwrap();
+    enqueue(pool, JobKind::Reclaim).await.unwrap();
+    let ran = timeout(SLOW, maintenance(pool, catalog).run_one()).await;
+    assert_eq!(ran.unwrap().unwrap(), Ran::Done(JobKind::Reclaim));
+}
+
+#[sqlx::test]
+async fn infection_blocks_every_alias_at_once(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    apply(&pool, &OFF).await;
+    let daemon = Daemon::new(Some(EICAR));
+    let (one, two) = (server(&site, &daemon).await, server(&site, &daemon).await);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let files: [(&str, Vec<u8>); 3] = [
+        ("first.csv", b"a,b\n1,2\n".to_vec()),
+        ("second.csv", b"a,b\n1,2\n".to_vec()),
+        ("pic.png", png.into_inner()),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in &files {
+        let (status, response) = upload(one.public, name, bytes).await;
+        assert_eq!(status, 200, "{response}");
+        let path = response.rsplit_once("127.0.0.1:8080").unwrap().1.trim();
+        paths.push(path.to_owned());
+    }
+    let get = async |replica: &Replica, path: String| {
+        support::replica::raw(replica.public, "GET", &path, &[], "")
+            .await
+            .0
+    };
+    // Page, download, CSV tile and raw media, warm in the second server's caches.
+    let mut served = Vec::new();
+    for path in &paths {
+        served.push(path.clone());
+        served.push(format!("/download{path}"));
+    }
+    served.extend(
+        paths[..2]
+            .iter()
+            .map(|path| format!("/csv{path}?rb=0&cb=0")),
+    );
+    served.push(format!("/raw{}", paths[2]));
+    for path in &served {
+        assert_eq!(get(&two, path.clone()).await, 200, "{path}");
+    }
+    served.push(format!("/thumb{}/poster.jpg", paths[2]));
+
+    apply(&pool, &REQUIRED).await;
+    for (name, bytes) in &files[1..] {
+        assert_eq!(upload(one.public, name, bytes).await.0, 451);
+    }
+    for path in served {
+        assert_eq!(get(&two, path.clone()).await, 451, "{path}");
+    }
+    assert_eq!(count(&pool, MALWARE).await, 2);
+}
+
+#[sqlx::test]
+async fn never_published_bytes_are_deleted(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    // A leader and two followers of the same bytes.
+    let uploads: Vec<_> = (0..3).map(|_| uploading(&replica, b"never out")).collect();
+    let scan = daemon.next().await;
+    staged(&pool, 3).await;
+    scan.reply.send(EICAR).unwrap();
+    for upload in uploads {
+        assert_eq!(upload.await.unwrap().0, 451);
+    }
+    until(
+        &pool,
+        "NOT EXISTS (SELECT 1 FROM fhost.generations WHERE state <> 'absent')",
+    )
+    .await;
+    assert_eq!(count(&pool, MALWARE).await, 1);
+    assert_eq!(blocks(&pool).await, 1);
+    assert!(truth(&pool, "blocked FROM fhost.payloads").await);
+    assert!(truth(&pool, "detection = 'Eicar-Signature' FROM fhost.scans").await);
+    assert_eq!(
+        count(&pool, "FROM fhost.generations WHERE hold_until IS NOT NULL").await,
+        0
+    );
+    // The only object left is the storage marker.
+    let objects = std::fs::read_dir(site.dir.path().join("data/private")).unwrap();
+    assert_eq!(objects.count(), 1);
+}
+
+#[sqlx::test]
+async fn an_abandoned_upload_is_discarded_at_once(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    let body = form("file.txt", b"walked away");
+    let client = send(replica.public, body.len(), &body).await;
+    let scan = daemon.next().await;
+    drop(client);
+    until(&pool, "NOT EXISTS (SELECT 1 FROM fhost.rate_leases)").await;
+    scan.reply.send(EICAR).unwrap();
+    until(
+        &pool,
+        "EXISTS (SELECT 1 FROM fhost.generations WHERE state = 'absent')",
+    )
+    .await;
+}
+
+#[sqlx::test]
+async fn a_blocked_digest_is_refused_without_a_scan(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    sql(
+        &pool,
+        "INSERT INTO fhost.payloads (digest, blocked) VALUES (sha256('banned'), true)",
+    )
+    .await;
+    assert_eq!(upload(replica.public, "a.txt", b"banned").await.0, 451);
+    assert_eq!(daemon.scanned(), 0);
+    assert!(truth(&pool, "count(*) = 0 FROM fhost.scans").await);
+    assert!(truth(&pool, "state = 'absent' FROM fhost.generations").await);
+}
+
+#[sqlx::test]
+async fn published_bytes_are_held_30_days(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let live = online(&catalog, b"was live", "live").await;
+    online(&catalog, b"was once", "once").await;
+    sql(
+        &pool,
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 day'
+         WHERE canonical_name = 'once'",
+    )
+    .await;
+    detect(&pool, &catalog, b"was live").await;
+    detect(&pool, &catalog, b"was once").await;
+    assert_eq!(resolved(&catalog, &live).await, Err(Error::Restricted));
+    let held = format!(
+        "FROM {COPY} JOIN fhost.restrictions r USING (digest)
+         WHERE g.state = 'present' AND g.hold_until = r.created_at + interval '30 days'"
+    );
+    assert_eq!(count(&pool, &held).await, 2);
+    // Only the refused new copies went.
+    assert_eq!(
+        count(&pool, "FROM fhost.generations WHERE state = 'absent'").await,
+        2
+    );
+    assert_eq!(
+        std::fs::read_dir(root.path().join("private"))
+            .unwrap()
+            .count(),
+        2
+    );
+    assert_eq!(blocks(&pool).await, 2);
+}
+
+#[sqlx::test]
+async fn duplicates_do_not_extend_the_deadline(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    online(&catalog, b"again and again", "file").await;
+    apply(&pool, &REQUIRED).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&catalog, scanner(&daemon), b"again and again").await;
+    let scan = daemon.next().await;
+    // Another writer has blocked it meanwhile, with a day left on the clock.
+    for statement in [
+        "INSERT INTO fhost.restrictions
+             (id, scope, source, kind, digest, reason, created_by_kind)
+         SELECT gen_random_uuid(), 'digest', 'scanner', 'malware', digest, 'malware', 'system'
+         FROM fhost.payloads",
+        "UPDATE fhost.generations g SET hold_until = r.created_at + interval '1 day'
+         FROM fhost.restrictions r WHERE r.digest = g.digest AND g.state = 'present'",
+    ] {
+        sql(&pool, statement).await;
+    }
+    scan.reply.send(EICAR).unwrap();
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+    let unchanged = format!(
+        "g.hold_until = r.created_at + interval '1 day'
+         FROM {COPY} JOIN fhost.restrictions r USING (digest)"
+    );
+    assert!(truth(&pool, &unchanged).await);
+    assert_eq!((count(&pool, MALWARE).await, blocks(&pool).await), (1, 0));
+
+    let again = gate(&catalog, scanner(&daemon), b"again and again").await;
+    assert_eq!(again.await.unwrap(), Err(ScanGate::Infected));
+    assert_eq!(daemon.scanned(), 0);
+    assert!(truth(&pool, &unchanged).await);
+}
+
+#[sqlx::test]
+async fn a_longer_hold_wins(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    for (bytes, name, hold) in [
+        (b"longer".as_slice(), "longer", "60 days"),
+        (b"shorter".as_slice(), "shorter", "1 day"),
+    ] {
+        online(&catalog, bytes, name).await;
+        sqlx::query(
+            "UPDATE fhost.generations SET hold_until = clock_timestamp() + $1::interval
+             WHERE digest = $2 AND state = 'present'",
+        )
+        .bind(hold)
+        .bind(sha(bytes).as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        apply(&pool, &OFF).await;
+    }
+    detect(&pool, &catalog, b"longer").await;
+    detect(&pool, &catalog, b"shorter").await;
+    let days = |name: &str, days: &str| {
+        format!(
+            "g.hold_until BETWEEN clock_timestamp() + interval '{days} days' - interval '1 hour'
+                 AND clock_timestamp() + interval '{days} days'
+             FROM {COPY} WHERE g.digest = sha256('{name}')"
+        )
+    };
+    assert!(truth(&pool, &days("longer", "60")).await);
+    assert!(truth(&pool, &days("shorter", "30")).await);
+}
+
+#[sqlx::test]
+async fn reclaim_deletes_after_the_deadline(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let infected = online(&catalog, b"infected", "infected").await;
+    let quarantined = online(&catalog, b"quarantined", "quarantined").await;
+    // Both links are permanent.
+    sql(&pool, "UPDATE fhost.links SET expires_at = NULL").await;
+    for statement in [
+        "INSERT INTO fhost.restrictions
+             (id, scope, source, kind, digest, reason, created_by_kind)
+         SELECT gen_random_uuid(), 'digest', 'manual', 'quarantine', sha256('quarantined'),
+             'abuse', 'system'",
+        "UPDATE fhost.payloads SET blocked = true WHERE digest = sha256('quarantined')",
+    ] {
+        sql(&pool, statement).await;
+    }
+    detect(&pool, &catalog, b"infected").await;
+    let present = "FROM fhost.generations WHERE state = 'present'";
+
+    reclaim_job(&pool, &catalog).await;
+    assert_eq!(count(&pool, present).await, 2);
+
+    lapse(&pool).await;
+    reclaim_job(&pool, &catalog).await;
+    // The quarantined file keeps its bytes for as long as it has a link.
+    assert_eq!(count(&pool, present).await, 1);
+    assert!(truth(&pool, &format!("digest = sha256('quarantined') {present}")).await);
+    // The marker and the quarantined file.
+    assert_eq!(
+        std::fs::read_dir(root.path().join("private"))
+            .unwrap()
+            .count(),
+        2
+    );
+    assert_eq!(resolved(&catalog, &infected).await, Err(Error::Restricted));
+    assert_eq!(
+        resolved(&catalog, &quarantined).await,
+        Err(Error::Restricted)
+    );
+    assert_eq!((count(&pool, MALWARE).await, blocks(&pool).await), (1, 1));
+    assert!(
+        truth(
+            &pool,
+            "count(*) = 1 FROM fhost.scans WHERE infected_at IS NOT NULL"
+        )
+        .await
+    );
+    // The same bytes bring nothing back.
+    let daemon = Daemon::new(Some(OK));
+    let again = gate(&catalog, scanner(&daemon), b"infected").await;
+    assert_eq!(again.await.unwrap(), Err(ScanGate::Infected));
+    assert_eq!(count(&pool, present).await, 1);
+}
+
+#[sqlx::test]
+async fn hold_added_during_reclaim_wins(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    online(&catalog, b"contested", "file").await;
+    detect(&pool, &catalog, b"contested").await;
+    lapse(&pool).await;
+    let generation: Uuid = sqlx::query_scalar(&format!("SELECT g.generation FROM {COPY}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // A staff hold, and then a release of the block, land while reclaim waits.
+    for change in [
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() + interval '1 day'
+         WHERE state = 'present'",
+        "UPDATE fhost.restrictions SET lifted_at = clock_timestamp(), lifted_by_kind = 'system',
+             lift_reason = 'false_positive'",
+    ] {
+        assert!(
+            catalog
+                .reclaimable(None, 10)
+                .await
+                .unwrap()
+                .0
+                .contains(&generation)
+        );
+        let mut holder = session(&pool).await;
+        let mut tx = holder.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM fhost.payloads FOR UPDATE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let meanwhile = async {
+            blocked(&pool, 1).await;
+            sqlx::query(change).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let (reclaimed, ()) = tokio::join!(catalog.reclaim(generation), meanwhile);
+        assert_eq!(reclaimed, Ok(false), "{change}");
+        lapse(&pool).await;
+    }
+    assert!(truth(&pool, &format!("g.state = 'present' FROM {COPY}")).await);
+}
+
+#[sqlx::test]
+async fn a_race_between_publish_and_detection_never_leaves_a_live_link(pool: PgPool) {
+    apply(&pool, &REQUIRED).await;
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    for (bytes, detection_first) in [(b"first".as_slice(), true), (b"other".as_slice(), false)] {
+        // Clean by a daemon of another version: good to publish, yet the gate scans again.
+        let name = if detection_first { "first" } else { "other" };
+        apply(&pool, &REQUIRED).await;
+        scanned_clean(&pool, name, "0 seconds").await;
+        sql(&pool, "UPDATE fhost.scans SET engine = '0.1'").await;
+        let mut daemon = Daemon::new(None);
+        let scanning = gate(&catalog, scanner(&daemon), bytes).await;
+        let scan = daemon.next().await;
+        let staged = catalog.stage(source(&[bytes])).await.unwrap();
+
+        // Holds back whoever writes first, digest lock in hand.
+        let mut holder = session(&pool).await;
+        let mut tx = holder.begin().await.unwrap();
+        let table = if detection_first {
+            "LOCK TABLE fhost.restrictions IN EXCLUSIVE MODE"
+        } else {
+            "LOCK TABLE fhost.links IN SHARE MODE"
+        };
+        sqlx::query(table).execute(&mut *tx).await.unwrap();
+        let publishing = catalog.publish(
+            staged,
+            CanonicalName::new(name, ".txt"),
+            ByteKind::Text,
+            Retention::Permanent,
+        );
+        let published = if detection_first {
+            let detection = async {
+                scan.reply.send(EICAR).unwrap();
+                blocked(&pool, 1).await;
+            };
+            detection.await;
+            let release = async {
+                blocked(&pool, 2).await;
+                tx.commit().await.unwrap();
+            };
+            tokio::join!(publishing, release).0
+        } else {
+            let detection = async {
+                blocked(&pool, 1).await;
+                scan.reply.send(EICAR).unwrap();
+                blocked(&pool, 2).await;
+                tx.commit().await.unwrap();
+            };
+            tokio::join!(publishing, detection).0
+        };
+        assert_eq!(scanning.await.unwrap(), Err(ScanGate::Infected));
+        match published {
+            Ok(link) => {
+                assert!(!detection_first);
+                assert_eq!(resolved(&catalog, &link).await, Err(Error::Restricted));
+            }
+            Err(error) => {
+                assert!(detection_first);
+                assert_eq!(error, Error::Restricted);
+            }
+        }
+        sql(&pool, "DELETE FROM fhost.scans").await;
+    }
+    assert_eq!(links(&pool).await, 1);
+}
+
+/// An admin of the site, the content's subject and its malware restriction.
+struct Release {
+    admin: support::replica::Session,
+    action: serde_json::Value,
+    subject: String,
+}
+
+/// A published file that a re-upload then found infected.
+async fn found_online(
+    site: &Site,
+    daemon: &Daemon,
+    replica: &Replica,
+    bytes: &'static [u8],
+) -> (Link, Release) {
+    apply(&site.pool, &OFF).await;
+    let link = online(&site.catalog, bytes, "file").await;
+    apply(&site.pool, &REQUIRED).await;
+    daemon.rules().verdict = Some(EICAR);
+    assert_eq!(upload(replica.public, "file.txt", bytes).await.0, 451);
+    let restriction: Uuid = sqlx::query_scalar(&format!("SELECT id {MALWARE}"))
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+    let release = Release {
+        admin: support::replica::login(replica.admin, "admin").await,
+        action: json!({ "type": "restore", "restriction_ids": [restriction.to_string()] }),
+        subject: site.content_subject(&link).await,
+    };
+    (link, release)
+}
+
+impl Release {
+    /// Previews and applies the release; the status and the error or result.
+    async fn attempt(&self, replica: &Replica) -> (u16, serde_json::Value) {
+        let (status, impact) =
+            support::replica::preview(replica.admin, &self.admin, &self.action, "false_positive")
+                .await;
+        assert_eq!(status, 200, "{impact}");
+        support::replica::apply(
+            replica.admin,
+            &self.admin,
+            &self.action,
+            "false_positive",
+            &impact,
+            false,
+        )
+        .await
+    }
+
+    async fn detail(&self, replica: &Replica) -> serde_json::Value {
+        let path = format!("/api/v1/files/{}", self.subject);
+        let (status, file) = support::replica::get(replica.admin, &self.admin, &path).await;
+        assert_eq!(status, 200, "{file}");
+        file
+    }
+}
+
+/// The attempt is refused saying `why`, and nothing has changed.
+async fn refuses(pool: &PgPool, release: &Release, replica: &Replica, why: &str) {
+    let state = "SELECT concat_ws('|',
+         (SELECT count(*) FROM fhost.restrictions WHERE lifted_at IS NULL),
+         (SELECT count(*) FROM fhost.staff_audit WHERE action = 'restriction_restore'),
+         (SELECT concat_ws(',', clean_at, infected_at, lease_token, failure) FROM fhost.scans))";
+    let before: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
+    let (status, body) = release.attempt(replica).await;
+    assert_eq!((status, body["error"].as_str()), (409, Some(why)), "{body}");
+    let after: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
+    assert_eq!(after, before, "{why}");
+}
+
+#[sqlx::test]
+async fn restore_needs_an_admin_and_a_clean_scan(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"false alarm").await;
+
+    let file = release.detail(&replica).await;
+    assert_eq!(file["malware"]["detection"], "Eicar-Signature", "{file}");
+    assert_eq!(file["malware"]["deletes_at"], file["hold_until"], "{file}");
+    assert!(file["malware"]["detected_at"].is_string(), "{file}");
+
+    support::replica::create_moderator(replica.admin, &release.admin, "mod").await;
+    let moderator = support::replica::login(replica.admin, "mod").await;
+    let (status, body) =
+        support::replica::preview(replica.admin, &moderator, &release.action, "false_positive")
+            .await;
+    assert_eq!((status, body["error"].as_str()), (403, Some("forbidden")));
+
+    daemon.scanned();
+    refuses(&pool, &release, &replica, "still detected as malware").await;
+    assert_eq!(daemon.scanned(), 1);
+
+    daemon.rules().verdict = Some(OK);
+    let held = release.detail(&replica).await["hold_until"].clone();
+    let (status, body) = release.attempt(&replica).await;
+    assert_eq!(status, 200, "{body}");
+    // A fresh scan, not the one that was just answered for these bytes.
+    assert_eq!(daemon.scanned(), 1);
+    assert_eq!(resolved(&site.catalog, &link).await, Ok(()));
+    let file = release.detail(&replica).await;
+    assert_eq!(file["malware"], serde_json::Value::Null, "{file}");
+    assert_eq!(file["hold_until"], held);
+    assert!(
+        truth(
+            &pool,
+            "clean_at > infected_at AND lease_token IS NULL FROM fhost.scans"
+        )
+        .await
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "FROM fhost.staff_audit WHERE action = 'restriction_restore'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        upload(replica.public, "file.txt", b"false alarm").await.0,
+        200
+    );
+}
+
+/// A detection recorded while the release scan runs wins.
+#[sqlx::test]
+async fn a_release_overtaken_by_another_writer_changes_nothing(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"overtaken").await;
+    daemon.scanned();
+    daemon.rules().verdict = None;
+    let attempt = release.attempt(&replica);
+    let overtake = async {
+        let scan = daemon.next().await;
+        sql(
+            &pool,
+            "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
+                 infected_at = clock_timestamp()",
+        )
+        .await;
+        scan.reply.send(OK).unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(attempt, overtake);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("state conflict")),
+        "{body}"
+    );
+    assert_eq!(resolved(&site.catalog, &link).await, Err(Error::Restricted));
+}
+
+#[sqlx::test]
+async fn restore_refuses_when_bytes_are_gone_or_the_scanner_is_down(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (_link, release) = found_online(&site, &daemon, &replica, b"kept back").await;
+
+    daemon.rules().verdict = Some(b"stream: Heuristics.Limits.Exceeded.MaxScanSize FOUND\0");
+    refuses(
+        &pool,
+        &release,
+        &replica,
+        "file exceeds the malware scan limits",
+    )
+    .await;
+    daemon.rules().verdict = Some(b"stream: what ERROR\0");
+    refuses(&pool, &release, &replica, "scanner unavailable").await;
+
+    // A server of its own each time, so that none has a remembered answer.
+    let stale = Daemon::new(Some(OK));
+    stale.rules().signed = Utc::now() - Duration::from_secs(49 * 3600);
+    let behind = server(&site, &stale).await;
+    refuses(
+        &pool,
+        &release,
+        &behind,
+        "scanner signatures are out of date",
+    )
+    .await;
+    let unset = site.replica().await;
+    refuses(&pool, &release, &unset, "no scanner is configured").await;
+    let down = server(&site, &daemon).await;
+    daemon.stop();
+    refuses(&pool, &release, &down, "scanner unavailable").await;
+
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let key: String = sqlx::query_scalar(&format!("SELECT g.storage_key FROM {COPY}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(site.dir.path().join("data").join(key)).unwrap();
+    // Cleanup deletes nothing on storage that holds none of the known files.
+    apply(&pool, &OFF).await;
+    online(&site.catalog, b"bystander", "bystander").await;
+    apply(&pool, &REQUIRED).await;
+    refuses(&pool, &release, &replica, "stored bytes are gone").await;
+    lapse(&pool).await;
+    reclaim_job(&pool, &site.catalog).await;
+    refuses(&pool, &release, &replica, "stored bytes are gone").await;
+    let file = release.detail(&replica).await;
+    assert_eq!(
+        file["malware"]["deletes_at"],
+        serde_json::Value::Null,
+        "{file}"
+    );
+}
+
+#[sqlx::test]
+async fn restore_does_not_revive_expired_links(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"expired").await;
+    sql(
+        &pool,
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second'",
+    )
+    .await;
+    daemon.scanned();
+    daemon.rules().verdict = Some(OK);
+    let (status, body) = release.attempt(&replica).await;
+    assert_eq!(status, 200, "{body}");
+    // Scanned although no link could become visible.
+    assert_eq!(daemon.scanned(), 1);
+    assert_eq!(body["results"][0]["visible_links_remaining"], false);
+    assert_eq!(resolved(&site.catalog, &link).await, Err(Error::NotFound));
+    assert!(truth(&pool, "state = 'expired' FROM fhost.links").await);
+}
+
+#[sqlx::test]
+async fn an_older_infection_beats_a_newer_clean_result(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&catalog, scanner(&daemon), b"missed").await;
+    let scan = daemon.next().await;
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET clean_at = clock_timestamp(), clean_revision = 1,
+             engine = '1.5.5', signatures = 28219",
+    )
+    .await;
+    scan.reply.send(EICAR).unwrap();
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+    assert!(truth(&pool, "infected_at > clean_at FROM fhost.scans").await);
+    assert_eq!(count(&pool, MALWARE).await, 1);
+}
+
+thread_local! {
+    /// What this test's thread logged; `sqlx::test` runs each test on its own.
+    static LOGGED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Log;
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOGGED.with_borrow_mut(|logged| logged.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[sqlx::test]
+async fn a_waiting_upload_logs_an_outage_once(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    scanned(
+        &pool,
+        "waited",
+        "lease_token, lease_until",
+        "gen_random_uuid(), clock_timestamp() + interval '1 hour'",
+    )
+    .await;
+    // Global, as in maintenance.rs; only this thread's lines are counted.
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| Log)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let staged = catalog.stage(source(&[b"waited"])).await.unwrap();
+    let scanner = Scanner::new(PathBuf::from("/nonexistent/clamd.sock"), MAX);
+    let waited = catalog
+        .ensure_scanned(&scanner, &staged, Duration::from_secs(3))
+        .await;
+    assert_eq!(waited, Err(ScanGate::Unavailable));
+    let logged = String::from_utf8(LOGGED.take()).unwrap();
+    assert_eq!(logged.matches("scanner unavailable").count(), 1, "{logged}");
 }

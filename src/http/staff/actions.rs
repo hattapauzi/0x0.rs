@@ -116,6 +116,16 @@ impl From<ActionError> for StaffHttpError {
                 ModerationError::Protected => {
                     Self::Conflict("hold or protected operation prevents purge")
                 }
+                ModerationError::NoScanner => Self::Conflict("no scanner is configured"),
+                ModerationError::ScannerUnavailable => Self::Conflict("scanner unavailable"),
+                ModerationError::SignaturesStale => {
+                    Self::Conflict("scanner signatures are out of date")
+                }
+                ModerationError::ScanLimit => {
+                    Self::Conflict("file exceeds the malware scan limits")
+                }
+                ModerationError::StillInfected => Self::Conflict("still detected as malware"),
+                ModerationError::BytesGone => Self::Conflict("stored bytes are gone"),
                 ModerationError::Conflict => Self::Conflict("state conflict"),
                 ModerationError::Absent | ModerationError::Integrity => {
                     Self::Conflict("stored object failed verification")

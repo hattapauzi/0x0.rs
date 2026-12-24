@@ -139,7 +139,7 @@ Maintenance deletes what has run out. A scheduler queues jobs in PostgreSQL and 
 
 | Job | Every | What it does |
 | --- | --- | --- |
-| `reclaim` | hour | Expires links, forgets [old expired links](#expired-link-records), and deletes stored bytes that no link needs, including leftovers of interrupted uploads. |
+| `reclaim` | hour | Expires links, forgets [old expired links](#expired-link-records), and deletes stored bytes that no link needs, including leftovers of interrupted uploads and [malware](#blocked-malware) whose 30 days are over. |
 | `attribution` | hour | Deletes upload addresses older than `attribution_days`. |
 | `bans` | hour | Removes network bans that have ended. |
 | `purges` | 15 minutes | Moves pending purges forward. |
@@ -388,6 +388,18 @@ A hold keeps stored bytes from cleanup and purge until its deadline, and `set_ho
 ```
 
 It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once (a purge is still refused while an operation on the bytes is in progress), and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
+
+### Blocked malware
+
+A detection blocks the content at once: every link answers `451`, and the same bytes are refused when uploaded again. A copy that never got a link is deleted straight away. A file that had one is kept for 30 days from the detection (longer if a staff hold says so), and `reclaim` then deletes it, permanent links included. The block, the scan result and the audit record stay. While the hold lasts a purge is refused; release the hold first.
+
+`0x0 staff file inspect <subject>` shows the detection, its time and the deletion date under `malware`. To release a false positive, an Admin runs `restore` on the malware restriction:
+
+```bash
+0x0 staff action apply restore --reason false_positive --restriction <id>
+```
+
+The server scans the stored file again first, so it needs a working scanner with current signatures, and it needs the file: once the bytes are deleted, the block cannot be released. Expired links stay expired, other restrictions and the hold stay.
 
 ### Roles and revocation
 

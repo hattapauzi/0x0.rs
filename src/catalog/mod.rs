@@ -30,7 +30,10 @@ use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::storage::{Store, StoreError};
+use crate::{
+    scan::Scanner,
+    storage::{Store, StoreError},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -58,6 +61,8 @@ pub struct Catalog {
     limits: Limits,
     stage_lease_ms: i64,
     scratch_dir: Option<PathBuf>,
+    /// For releasing blocked content; uploads are handed theirs.
+    scanner: Option<Scanner>,
     // Clones share the server's upload scan slots.
     scan_slots: Arc<Semaphore>,
 }
@@ -80,12 +85,18 @@ impl Catalog {
             limits,
             stage_lease_ms,
             scratch_dir: None,
+            scanner: None,
             scan_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
         })
     }
 
     pub fn with_scratch(mut self, root: PathBuf) -> Self {
         self.scratch_dir = Some(root);
+        self
+    }
+
+    pub fn with_scanner(mut self, scanner: Scanner) -> Self {
+        self.scanner = Some(scanner);
         self
     }
 

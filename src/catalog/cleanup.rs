@@ -99,9 +99,14 @@ impl Catalog {
                     $3)
                 AND (g.hold_until IS NULL OR g.hold_until <= statement_timestamp())
                 AND (g.operation_until IS NULL OR g.operation_until <= statement_timestamp())
+                -- No link of content blocked as malware counts as live.
                 AND NOT EXISTS (
                     SELECT 1 FROM fhost.links l WHERE l.digest = g.digest AND l.state = 'active'
-                      AND (l.expires_at IS NULL OR l.expires_at > statement_timestamp()))
+                      AND (l.expires_at IS NULL OR l.expires_at > statement_timestamp())
+                      AND NOT EXISTS (
+                          SELECT 1 FROM fhost.restrictions r
+                          WHERE r.digest = l.digest AND r.scope = 'digest'
+                            AND r.kind = 'malware' AND r.lifted_at IS NULL))
               ORDER BY g.generation LIMIT $2)
              UNION ALL
              SELECT generation FROM unfinished
@@ -188,7 +193,11 @@ impl Catalog {
                      AND NOT EXISTS (SELECT 1 FROM fhost.payloads p WHERE p.digest = g.digest AND p.generation = g.generation))
                  OR (g.state = 'present' AND NOT EXISTS (
                      SELECT 1 FROM fhost.links l WHERE l.digest = g.digest AND l.state = 'active'
-                       AND (l.expires_at IS NULL OR l.expires_at > $2))))
+                       AND (l.expires_at IS NULL OR l.expires_at > $2)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM fhost.restrictions r
+                           WHERE r.digest = l.digest AND r.scope = 'digest'
+                             AND r.kind = 'malware' AND r.lifted_at IS NULL))))
              RETURNING storage_key, state = 'deleting'",
         )
         .bind(generation).bind(now).bind(token).bind(DELETE_LEASE_SECONDS)

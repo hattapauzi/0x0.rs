@@ -13,6 +13,7 @@ use super::{
     Catalog, Error,
     facts::{DbFacts, decode_facts},
     publish::lock_digest,
+    scan::{self, Cleared},
 };
 use crate::{
     staff::{
@@ -84,6 +85,13 @@ pub enum ModerationError {
     PurgePending,
     /// An unresolved hold or protected operation vetoes a purge.
     Protected,
+    // Why a release of blocked malware was refused.
+    NoScanner,
+    ScannerUnavailable,
+    SignaturesStale,
+    ScanLimit,
+    StillInfected,
+    BytesGone,
     Conflict,
     Absent,
     Integrity,
@@ -101,6 +109,12 @@ impl fmt::Display for ModerationError {
             Self::NoActiveHold => "moderation: no active hold to release",
             Self::PurgePending => "moderation: pending purge prevents unblocking digest",
             Self::Protected => "moderation: hold or protected operation prevents purge",
+            Self::NoScanner => "moderation: no scanner is configured",
+            Self::ScannerUnavailable => "moderation: scanner unavailable",
+            Self::SignaturesStale => "moderation: scanner signatures are out of date",
+            Self::ScanLimit => "moderation: file exceeds the scan limits",
+            Self::StillInfected => "moderation: still detected as malware",
+            Self::BytesGone => "moderation: stored bytes are gone",
             Self::Conflict => "moderation: concurrent state conflict",
             Self::Absent => "moderation: backing object absent",
             Self::Integrity => "moderation: backing object integrity check failed",
@@ -727,8 +741,11 @@ pub(crate) async fn release_hold_tx(
     })
 }
 
-/// Generation identity, size and digest that restore must verify in storage.
-pub(crate) type Verification = (Uuid, u64, [u8; 32]);
+/// Generation identity, size and digest that restore must verify in storage, and whether
+/// it must also scan them.
+pub(crate) type Verification = (Uuid, u64, [u8; 32], bool);
+/// A passed [`Verification`], with the clean scan if one was wanted.
+pub(crate) type Checked = (Verification, Option<Cleared>);
 
 pub(crate) enum RestoreStep {
     /// Nothing was changed; roll back, verify outside SQL locks and run again.
@@ -744,10 +761,15 @@ pub(crate) async fn restore_tx(
     restriction_id: Uuid,
     digest: [u8; 32],
     reason: AuditReason,
-    verified: &[Verification],
+    verified: &[Checked],
 ) -> Result<RestoreStep, ModerationError> {
+    // A release writes the scan row, which comes before links and restrictions.
+    sqlx::query("SELECT 1 FROM fhost.scans WHERE digest = $1 FOR UPDATE")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
     let r_row = sqlx::query(
-        "SELECT r.scope, r.source, r.link_id, r.lifted_at,
+        "SELECT r.scope, r.source, r.kind, r.link_id, r.lifted_at,
                 p.subject_id AS payload_subject_id,
                 p.generation AS payload_generation,
                 p.size AS payload_size,
@@ -780,7 +802,9 @@ pub(crate) async fn restore_tx(
     if lifted_at.is_some() {
         return Err(ModerationError::Conflict);
     }
-    if source != "manual" {
+    // Of the scanner's blocks only malware can be released, by an admin and a fresh scan.
+    let malware = source == "scanner" && r_row.get::<String, _>("kind") == "malware";
+    if source != "manual" && !(malware && actor_role.allows(Permission::Purge)) {
         return Err(ModerationError::Forbidden);
     }
     // Lifting the ban that an admin-only purge left is admin only too.
@@ -913,16 +937,27 @@ pub(crate) async fn restore_tx(
         None
     };
 
-    if any_unblocked_unexpired_link && let Some((gen_id, gen_size)) = present_gen {
+    // A release needs the bytes, whether or not a link would show them.
+    if malware && present_gen.is_none() {
+        return Err(ModerationError::BytesGone);
+    }
+    if (malware || any_unblocked_unexpired_link)
+        && let Some((gen_id, gen_size)) = present_gen
+    {
         let expected_size = u64::try_from(gen_size)
             .ok()
             .filter(|&s| s > 0 && payload_size == Some(gen_size))
             .ok_or(ModerationError::Integrity)?;
         check_generation_facts_tx(tx, gen_id, payload_kind.as_deref()).await?;
 
-        let needed = (gen_id, expected_size, digest);
-        if !verified.contains(&needed) {
+        let needed = (gen_id, expected_size, digest, malware);
+        let Some((_, cleared)) = verified.iter().find(|(done, _)| *done == needed) else {
             return Ok(RestoreStep::Verify(needed));
+        };
+        if let Some(cleared) = cleared
+            && !scan::record_release_tx(tx, cleared).await?
+        {
+            return Err(ModerationError::Conflict);
         }
     }
 
@@ -1233,8 +1268,7 @@ impl Catalog {
                 RestoreStep::Verify(needed) => {
                     // Release all SQL locks before verifying generation bytes in storage.
                     tx.rollback().await?;
-                    self.verify_generation_for_restore(needed).await?;
-                    verified.push(needed);
+                    verified.push(self.verify_generation_for_restore(needed).await?);
                 }
                 RestoreStep::Done(outcome) => {
                     tx.commit().await?;
@@ -1246,17 +1280,26 @@ impl Catalog {
         Err(ModerationError::Conflict)
     }
 
+    /// Runs outside SQL locks.
     pub(crate) async fn verify_generation_for_restore(
         &self,
-        (generation, size, digest): Verification,
-    ) -> Result<(), ModerationError> {
-        // v0.6 scanner checks for visibility restoration will also execute here outside SQL.
+        needed: Verification,
+    ) -> Result<Checked, ModerationError> {
+        let (generation, size, digest, scan) = needed;
         tokio::time::timeout(
             self.limits.total,
             self.store.verify(generation, size, digest),
         )
         .await
         .unwrap_or(Err(StoreError::Unavailable))
-        .map_err(ModerationError::from)
+        .map_err(|error| match error {
+            StoreError::Absent if scan => ModerationError::BytesGone,
+            error => error.into(),
+        })?;
+        let cleared = match scan {
+            true => Some(self.scan_for_release(needed).await?),
+            false => None,
+        };
+        Ok((needed, cleared))
     }
 }

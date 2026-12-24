@@ -414,6 +414,23 @@ impl Catalog {
         })
     }
 
+    /// Deletes this upload's own staged copy at once. Best effort, as below.
+    pub(super) async fn discard_staged(&self, staged: &Staged) {
+        let locked = async {
+            let mut tx = self.pool.begin().await?;
+            lock_digest(&mut tx, staged.digest).await?;
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?;
+            Ok::<_, Error>((tx, now))
+        }
+        .await;
+        match locked {
+            Ok((tx, now)) => self.discard_refused(tx, staged, now).await,
+            Err(_) => tracing::warn!("refused upload was not claimed for deletion"),
+        }
+    }
+
     /// Claims the refused staged generation under the digest lock, then deletes it outside
     /// SQL. Best effort: the refusal stands, and the generation stays claimable.
     async fn discard_refused(

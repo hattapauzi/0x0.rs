@@ -22,6 +22,7 @@ const MODERATOR_ACTIONS: &[AuditAction] = &[
     AuditAction::HoldRelease,
     AuditAction::RestrictionRestore,
     AuditAction::ContentPurge,
+    AuditAction::MalwareBlock,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub enum AuditAction {
     HoldRelease,
     RestrictionRestore,
     ContentPurge,
+    /// A scan found malware; the system is the actor.
+    MalwareBlock,
 }
 
 impl AuditAction {
@@ -85,6 +88,7 @@ impl AuditAction {
             Self::HoldRelease => "hold_release",
             Self::RestrictionRestore => "restriction_restore",
             Self::ContentPurge => "content_purge",
+            Self::MalwareBlock => "malware_block",
         }
     }
 }
