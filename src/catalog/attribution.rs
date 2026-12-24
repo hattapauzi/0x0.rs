@@ -396,40 +396,83 @@ impl Catalog {
 /// Deletes up to `batch` attribution rows past their stored disclosure deadline or older than
 /// `days` (or all rows when `days == 0`). Idempotent and never removes explicit network bans.
 pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
+    let mut tx = pool.begin().await?;
+    let deleted = scrub_tx(&mut tx, days, batch).await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// Deleting attribution rows, directly or by deleting their links, is serialized by this
+/// advisory lock: the statements involved lock the same rows in different orders. Take it
+/// before any other lock except the job row.
+pub(super) async fn lock_attribution_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('fhost.link_attribution', 0))")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// [`scrub`] inside the caller's transaction. Waits for rows another writer holds, so
+/// fewer than `batch` means nothing eligible was left.
+pub async fn scrub_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    days: u32,
+    batch: u32,
+) -> Result<u64, Error> {
     let days_i32 = checked_attribution_days(days)?;
     if batch == 0 {
         return Ok(0);
     }
-    let batch_i64 = i64::from(batch);
+    lock_attribution_tx(tx).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?;
 
-    let mut tx = pool.begin().await?;
-    let res = sqlx::query(
-        "WITH now_ts AS MATERIALIZED (
-             SELECT clock_timestamp() AS ts
-         ),
-         doomed AS (
-             SELECT la.link_id
-             FROM fhost.link_attribution la, now_ts
-             WHERE $1 = 0
-                OR la.disclosure_until <= now_ts.ts
-                OR la.created_at <= now_ts.ts - make_interval(days => $1)
-             ORDER BY la.disclosure_until ASC, la.created_at ASC, la.link_id ASC
-             LIMIT $2
-             FOR UPDATE SKIP LOCKED
+    // One statement per cutoff, so each is an index scan.
+    let mut deleted = sqlx::query(
+        "WITH doomed AS MATERIALIZED (
+             SELECT link_id FROM fhost.link_attribution
+             WHERE disclosure_until <= CASE WHEN $2 = 0 THEN 'infinity' ELSE $1 END
+             ORDER BY disclosure_until, created_at, link_id
+             LIMIT $3
+             FOR UPDATE
          )
          DELETE FROM fhost.link_attribution la
          USING doomed
          WHERE la.link_id = doomed.link_id",
     )
+    .bind(now)
     .bind(days_i32)
-    .bind(batch_i64)
-    .execute(&mut *tx)
-    .await?;
+    .bind(i64::from(batch))
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if days > 0 {
+        deleted += sqlx::query(
+            "WITH doomed AS MATERIALIZED (
+                 SELECT link_id FROM fhost.link_attribution
+                 WHERE created_at <= $1 - make_interval(days => $2)
+                 ORDER BY created_at, link_id
+                 LIMIT $3
+                 FOR UPDATE
+             )
+             DELETE FROM fhost.link_attribution la
+             USING doomed
+             WHERE la.link_id = doomed.link_id",
+        )
+        .bind(now)
+        .bind(days_i32)
+        .bind(i64::from(batch) - deleted as i64)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    }
 
-    let deleted = res.rows_affected();
     if deleted > 0 {
         audit::append(
-            &mut tx,
+            tx,
             AuditEvent::new(
                 AuditActor::System,
                 Uuid::nil(),
@@ -440,7 +483,6 @@ pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
         .await
         .map_err(|_| Error::Unavailable)?;
     }
-    tx.commit().await?;
     Ok(deleted)
 }
 

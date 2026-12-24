@@ -276,9 +276,10 @@ async fn abandoned_upload(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    // Both absent generations are swept again, in no particular order.
+    assert!(catalog.reconcile_one().await.unwrap());
     assert!(catalog.reconcile_one().await.unwrap());
     assert!(!late.exists());
-    assert!(catalog.reconcile_one().await.unwrap());
     assert!(!catalog.reconcile_one().await.unwrap());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fhost.links")

@@ -3,6 +3,7 @@ mod cleanup;
 mod facts;
 mod ingest;
 mod inspect;
+mod links;
 pub mod moderation;
 mod publish;
 pub mod purge;
@@ -12,11 +13,13 @@ pub use attribution::{
     Attribution, MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink,
     NetworkBan, NetworkBanPage, NetworkError, NetworkExpiry, UploadContext,
 };
+pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
 pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
+pub(crate) use purge::{Pace, Stop};
 pub use read::{Opened, Resolved};
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};

@@ -15,11 +15,15 @@ use config::{
     Cli, Command, DatabaseSettings, MaintenanceCommand, Settings, StaffCommand, StaffRemote,
 };
 use http::PublicState;
+use sqlx::PgPool;
+use tokio::sync::watch;
+use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 use zeroize::Zeroize;
 
 use zero_host::{
     catalog::attribution,
     csv::CsvCache,
+    jobs::{self, JobKind, Maintenance},
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
     staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
@@ -111,7 +115,12 @@ async fn async_main(cli: Cli) -> ExitCode {
         Command::Maintenance {
             command: MaintenanceCommand::ScrubAttribution { batch },
         } => return run_scrub(&cli, *batch, lookup).await,
-        Command::Check | Command::Serve => {}
+        Command::Maintenance {
+            command: MaintenanceCommand::Status,
+        } => return run_status(&cli, lookup).await,
+        Command::Prune { job } => return run_prune(&cli, *job, lookup).await,
+        Command::Scheduler { once } => return run_scheduler(&cli, *once, lookup).await,
+        Command::Check | Command::Serve | Command::Worker { .. } => {}
         Command::MediaSandbox { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
@@ -142,9 +151,12 @@ async fn async_main(cli: Cli) -> ExitCode {
                 }
             }
         }
+        Command::Worker { drain } => run_worker(settings, drain).await,
         Command::Migrate
         | Command::Staff { .. }
         | Command::Maintenance { .. }
+        | Command::Scheduler { .. }
+        | Command::Prune { .. }
         | Command::MediaSandbox { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
@@ -175,16 +187,10 @@ async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String
             return ExitCode::from(2);
         }
     };
-    let Ok(pool) = db::connect_with_max(settings.database, settings.database_max_connections).await
-    else {
-        eprintln!("database: failed to connect to PostgreSQL");
-        return ExitCode::from(1);
+    let pool = match ready_pool(settings).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
     };
-    if !db::ready(&pool).await {
-        pool.close().await;
-        eprintln!("database: schema is not ready");
-        return ExitCode::from(1);
-    }
     let (mut total, mut outcome) = (0, Err("more attribution may remain; run again"));
     for _ in 0..MAX_SCRUB_BATCHES {
         let Ok(deleted) = attribution::scrub(&pool, days, batch).await else {
@@ -192,14 +198,15 @@ async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String
             break;
         };
         total += deleted;
-        // A short batch can also mean rows locked by another writer; the next run gets those.
+        // The scrub waits for rows another writer holds, so a short batch means none are left.
         if deleted < u64::from(batch) {
             outcome = Ok(());
             break;
         }
     }
     pool.close().await;
-    println!("scrubbed {total}");
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), format!("scrubbed {total}\n").as_bytes());
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -207,6 +214,178 @@ async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String
             ExitCode::from(1)
         }
     }
+}
+
+/// A pool on a migrated database, or the exit code after saying why not.
+async fn ready_pool(settings: DatabaseSettings) -> Result<PgPool, ExitCode> {
+    let Ok(pool) = db::connect_with_max(settings.database, settings.database_max_connections).await
+    else {
+        eprintln!("database: failed to connect to PostgreSQL");
+        return Err(ExitCode::from(1));
+    };
+    if !db::ready(&pool).await {
+        pool.close().await;
+        eprintln!("database: schema is not ready");
+        return Err(ExitCode::from(1));
+    }
+    Ok(pool)
+}
+
+/// [`ready_pool`] for the commands that need nothing but the database.
+async fn database_only(
+    cli: &Cli,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PgPool, ExitCode> {
+    match Settings::load_database(cli, lookup) {
+        Ok(settings) => ready_pool(settings).await,
+        Err(error) => {
+            eprintln!("{error}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Turns `true` on SIGINT or SIGTERM. Call before any work, so none is interrupted.
+fn stop_signal() -> Result<watch::Receiver<bool>, ExitCode> {
+    let Ok(shutdown) = http::shutdown_signal() else {
+        eprintln!("runtime: failed to watch signals");
+        return Err(ExitCode::from(2));
+    };
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        stop.send_replace(true);
+        // Not eprintln!: a closed stderr must not turn into a panic.
+        let _ = io::Write::write_all(&mut io::stderr(), b"stopping\n");
+    });
+    Ok(stopped)
+}
+
+/// Logs from this crate's library only: the storage client's own messages carry URLs and keys.
+fn init_job_logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .finish()
+        .with(Targets::new().with_target("zero_host", tracing::Level::INFO))
+        .try_init();
+}
+
+async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let kinds = jobs::status(&pool).await;
+    pool.close().await;
+    let Ok(kinds) = kinds else {
+        eprintln!("maintenance: status failed");
+        return ExitCode::from(1);
+    };
+    let mut code = ExitCode::SUCCESS;
+    let mut lines = String::new();
+    for status in kinds {
+        let last = status.last_success.map_or("never".into(), |at| {
+            at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        });
+        lines += &format!(
+            "{} state={} last_success={last} attempts={} failure={} health={}\n",
+            status.kind,
+            status.state,
+            status.attempts,
+            status.failure.as_deref().unwrap_or("none"),
+            status.health,
+        );
+        if status.health != "ok" {
+            code = ExitCode::from(1);
+        }
+    }
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), lines.as_bytes());
+    code
+}
+
+async fn run_prune(
+    cli: &Cli,
+    job: Option<JobKind>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> ExitCode {
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let kinds = job.map_or(JobKind::ALL.to_vec(), |kind| vec![kind]);
+    let mut code = ExitCode::SUCCESS;
+    let mut queued = String::new();
+    for kind in kinds {
+        let outcome = match jobs::enqueue(&pool, kind).await {
+            Ok(jobs::Enqueued::Created(_)) => "created",
+            Ok(jobs::Enqueued::Existing(_)) => "already queued",
+            Err(_) => {
+                eprintln!("maintenance: prune failed");
+                code = ExitCode::from(1);
+                continue;
+            }
+        };
+        queued += &format!("{} {outcome}\n", kind.as_str());
+    }
+    pool.close().await;
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), queued.as_bytes());
+    code
+}
+
+async fn run_scheduler(cli: &Cli, once: bool, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    // One pass keeps the default signals, which can interrupt it.
+    let stop = match (!once).then(stop_signal).transpose() {
+        Ok(stop) => stop,
+        Err(code) => return code,
+    };
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    init_job_logs();
+    let mut code = ExitCode::SUCCESS;
+    if let Some(stop) = stop {
+        jobs::scheduler(&pool, &stop).await;
+    } else if jobs::schedule_due(&pool).await.is_err() {
+        eprintln!("maintenance: scheduling failed");
+        code = ExitCode::from(1);
+    }
+    pool.close().await;
+    code
+}
+
+async fn run_worker(settings: Settings, drain: bool) -> ExitCode {
+    let stop = match stop_signal() {
+        Ok(stop) => stop,
+        Err(code) => return code,
+    };
+    let database = DatabaseSettings {
+        database: settings.database,
+        database_max_connections: settings.database_max_connections,
+    };
+    let pool = match ready_pool(database).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let Ok(catalog) = settings.public.catalog(pool.clone()) else {
+        pool.close().await;
+        eprintln!("storage: failed to initialize catalog");
+        return ExitCode::from(1);
+    };
+    init_job_logs();
+    let maintenance = Maintenance {
+        catalog,
+        pool: pool.clone(),
+        attribution_days: settings.access.attribution_days,
+        expired_link_days: settings.expired_link_days,
+        stop,
+    };
+    let clean = maintenance.work(drain).await;
+    pool.close().await;
+    ExitCode::from(u8::from(!clean))
 }
 
 async fn run_staff(cli: Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {

@@ -1,0 +1,47 @@
+# One maintenance pass: queue what is due, then run it. Started by 0x0-maintenance.timer.
+# Before installing, check the user and the paths below against your server (see README.md).
+[Unit]
+Description=0x0 scheduled maintenance
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+# A run that is still going is never started a second time: the timer's next start is ignored.
+# A failed command leaves the unit failed, and `systemctl --failed` shows it.
+Type=oneshot
+User=zero-host
+Group=zero-host
+# Holds the database URL and the storage settings. Never put secrets on a command line.
+EnvironmentFile=/etc/0x0/maintenance.env
+ExecStart=/usr/local/bin/0x0 scheduler --once
+ExecStart=/usr/local/bin/0x0 worker --drain
+# Oneshot services have no start limit by default, so a hung run would block every later one.
+# Six hours is meant to let a large backlog drain. A run cut off here fails the unit; its job
+# goes back to the queue and the next run carries on.
+TimeoutStartSec=6h
+# One object delete can take 30 s.
+TimeoutStopSec=45s
+
+UMask=0077
+# Everything is read-only except the storage and scratch paths.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/0x0/data /var/lib/0x0/scratch
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

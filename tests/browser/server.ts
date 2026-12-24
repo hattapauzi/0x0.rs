@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -32,21 +33,20 @@ export function findBinary(): string {
   );
 }
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        server.close();
-        reject(new Error('Failed to obtain ephemeral port'));
-        return;
-      }
-      const { port } = addr;
-      server.close((err) => (err ? reject(err) : resolve(port)));
-    });
-    server.on('error', reject);
-  });
+// Both ports are held at once: asked for one after the other, they can be the same.
+async function freePorts(): Promise<[number, number]> {
+  const servers = [net.createServer(), net.createServer()];
+  const ports: number[] = [];
+  for (const server of servers) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    ports.push((server.address() as net.AddressInfo).port);
+  }
+  for (const server of servers) {
+    server.close();
+    await once(server, 'close');
+  }
+  return [ports[0], ports[1]];
 }
 
 async function waitForReady(url: string, child: ChildProcess): Promise<void> {
@@ -81,8 +81,7 @@ export async function spawnServer(extraEnv: Record<string, string> = {}): Promis
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
 
-  const publicPort = await freePort();
-  const adminPort = await freePort();
+  const [publicPort, adminPort] = await freePorts();
   const origin = `http://127.0.0.1:${publicPort}`;
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 

@@ -10,11 +10,12 @@ use sqlx::{
     Postgres, Transaction,
     types::chrono::{DateTime, Utc},
 };
+use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::{
-    Catalog, ModerationError, Outcome,
-    cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
+    Catalog, Error, ModerationError, Outcome,
+    cleanup::{DELETE_LEASE_SECONDS, DeleteClaim, Deletion},
     moderation::{
         has_pending_purge_tx, insert_digest_restriction_tx, lock_digest_mod,
         recompute_payload_blocked_tx, resolve_digest_subject_unlocked,
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::{
     csv::{CsvCache, MAX_INDEX_DURATION},
+    jobs::{JobError, Lease},
     media::{POSTER_SOURCE_DEADLINE, PosterCache, sandbox::JOB_TIMEOUT},
     staff::{
         Permission, Principal,
@@ -80,6 +82,51 @@ impl ConfirmedPurge {
         Self {
             account_id,
             digests,
+        }
+    }
+}
+
+/// The job lease and time budget a background purge deletes under.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace<'a> {
+    pub lease: &'a Lease,
+    pub until: Instant,
+    pub stop: &'a watch::Receiver<bool>,
+}
+
+/// Why [`Catalog::destroy`] ended early.
+pub(crate) enum Stop {
+    /// The job lease, checked before each object.
+    Lease(JobError),
+    /// The time budget, after at least one object, or a request to stop.
+    Budget,
+    Catalog(ModerationError),
+}
+
+impl From<ModerationError> for Stop {
+    fn from(error: ModerationError) -> Self {
+        Self::Catalog(error)
+    }
+}
+
+impl From<sqlx::Error> for Stop {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Catalog(error.into())
+    }
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Self::Catalog(error.into())
+    }
+}
+
+impl From<Stop> for ModerationError {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Catalog(error) => error,
+            // Only a paced deletion stops for these.
+            Stop::Lease(_) | Stop::Budget => Self::Unavailable,
         }
     }
 }
@@ -239,19 +286,47 @@ impl Catalog {
         let mut status = PurgeStatus::Complete;
         for digest in confirmed.digests {
             let done = async {
-                self.destroy(digest).await?;
-                let mut tx = self.pool.begin().await?;
-                lock_digest_mod(&mut tx, digest).await?;
-                let record = refresh_tx(&mut tx, digest).await?;
-                tx.commit().await?;
-                Ok::<_, ModerationError>(record)
+                self.destroy(digest, None).await?;
+                self.refresh(digest).await
             }
             .await;
-            if !matches!(done, Ok(Some((PurgeStatus::Complete, ..)))) {
+            if !matches!(done, Ok(Some(PurgeStatus::Complete))) {
                 status = PurgeStatus::Pending;
             }
         }
         Ok(status)
+    }
+
+    pub(crate) async fn pending_purges(
+        &self,
+        after: Option<[u8; 32]>,
+        limit: u32,
+    ) -> Result<Vec<[u8; 32]>, Error> {
+        let digests: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT digest FROM fhost.purges
+             WHERE completed_at IS NULL AND digest > $1
+             ORDER BY digest LIMIT $2",
+        )
+        .bind(after.as_ref().map_or(&[][..], |digest| &digest[..]))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        digests
+            .into_iter()
+            .map(|digest| digest.try_into().map_err(|_| Error::Integrity))
+            .collect()
+    }
+
+    /// Completes the digest's purge if nothing is left to wait for.
+    pub(crate) async fn refresh(
+        &self,
+        digest: [u8; 32],
+    ) -> Result<Option<PurgeStatus>, ModerationError> {
+        let mut tx = self.pool.begin().await?;
+        lock_digest_mod(&mut tx, digest).await?;
+        let record = refresh_tx(&mut tx, digest).await?;
+        tx.commit().await?;
+        Ok(record.map(|(status, ..)| status))
     }
 
     /// Admin view of the latest purge of a link or content subject.
@@ -271,7 +346,7 @@ impl Catalog {
         subject_id: Uuid,
     ) -> Result<PurgeRecord, ModerationError> {
         let (digest, _) = self.inspect_purge(principal, subject_id).await?;
-        self.destroy(digest).await?;
+        self.destroy(digest, None).await?;
         self.purge_status(principal, subject_id).await
     }
 
@@ -304,7 +379,12 @@ impl Catalog {
     /// Takes over the delete token of each remaining generation of a purged digest, then
     /// deletes outside SQL locks. A pending purge takes them all. A completed one takes
     /// only unattached copies, and unfinished uploads only while the digest is blocked.
-    async fn destroy(&self, digest: [u8; 32]) -> Result<(), ModerationError> {
+    /// Returns the worst outcome among them.
+    pub(crate) async fn destroy(
+        &self,
+        digest: [u8; 32],
+        pace: Option<(Pace<'_>, &mut bool)>,
+    ) -> Result<Deletion, Stop> {
         let mut tx = self.pool.begin().await?;
         lock_digest_mod(&mut tx, digest).await?;
         let pending = has_pending_purge_tx(&mut tx, digest).await?;
@@ -327,15 +407,25 @@ impl Catalog {
         .await?;
         tx.commit().await?;
 
+        let mut pace = pace;
+        let mut worst = Deletion::Done;
         for (generation, key, token) in claims {
-            self.delete_claimed(DeleteClaim {
+            // Claims left behind by stopping lapse and are taken again.
+            if let Some((pace, attempted)) = &mut pace {
+                if *pace.stop.borrow() || (**attempted && Instant::now() >= pace.until) {
+                    return Err(Stop::Budget);
+                }
+                pace.lease.renew().await.map_err(Stop::Lease)?;
+                **attempted = true;
+            }
+            let claim = DeleteClaim {
                 generation,
                 key,
                 token,
-            })
-            .await?;
+            };
+            worst = worst.max(self.delete_claimed(claim).await?);
         }
-        Ok(())
+        Ok(worst)
     }
 
     /// Drops this process's expired derivatives and those of detached generations. The
