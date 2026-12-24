@@ -493,6 +493,9 @@ pub struct SandboxConfig {
     pub raster_timeout: Duration,
 }
 
+/// Default wall-clock deadline for one isolated probe or poster job.
+pub const JOB_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
@@ -500,7 +503,7 @@ impl Default for SandboxConfig {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
             ffprobe_bin: PathBuf::from("/usr/bin/ffprobe"),
             ffmpeg_bin: PathBuf::from("/usr/bin/ffmpeg"),
-            timeout: Duration::from_secs(10),
+            timeout: JOB_TIMEOUT,
             max_input_bytes: SIDECAR_DEFAULT_MAX_INPUT,
             scratch_dir: env::temp_dir(),
             decode_bin: None,

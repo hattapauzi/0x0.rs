@@ -2,6 +2,7 @@ mod support;
 
 use std::{
     net::SocketAddr,
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -20,7 +21,7 @@ use uuid::Uuid;
 use zero_host::{
     catalog::{
         ByteClass, ByteKind, CanonicalName, Catalog, ConfirmedPurge, Error, FileFacts, Limits,
-        Link, ModerationError, PurgeStatus,
+        Link, ModerationError, PurgeStatus, Staged,
     },
     limits::{LimitConfig, Limiter},
     retention::Retention,
@@ -537,7 +538,6 @@ async fn purge_recovery(pool: PgPool) {
         )
         .await;
     assert_eq!(republished.err(), Some(Error::Restricted));
-    // The rejected upload left its own copy of the bytes; a retry removes that too.
 
     // Lost response: bytes are gone but absence is unconfirmed.
     backend.set(Fault::LostResponse);
@@ -640,4 +640,170 @@ async fn purge_recovery(pool: PgPool) {
             .err(),
         Some(Error::Restricted)
     );
+}
+
+const BYTES: &[u8] = b"leftover";
+
+async fn stage_copy(site: &Site) -> Staged {
+    site.catalog
+        .stage(stream::iter([Ok(Bytes::from_static(BYTES))]).boxed())
+        .await
+        .unwrap()
+}
+
+async fn publish_copy(site: &Site, staged: Staged) -> Result<Link, Error> {
+    site.catalog
+        .publish(
+            staged,
+            CanonicalName::new("l.txt", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+}
+
+async fn expire_verified_leases(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE fhost.generations SET lease_until = clock_timestamp() WHERE state = 'verified'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn writable(dir: &Path, writable: bool) {
+    let mode = if writable { 0o700 } else { 0o500 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Refused uploads of a purged digest must not leave its bytes behind.
+#[sqlx::test]
+async fn purge_leftovers(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let admin = principal(&pool).await;
+    let catalog = &site.catalog;
+    let link = site.publish(BYTES, "l.txt").await;
+    let subject = content(&site, &link).await;
+
+    // Verified before the purge commits and published after it: the stale refusal.
+    let before = stage_copy(&site).await;
+    let confirmed = confirm(catalog, &admin, subject).await.unwrap();
+    assert_eq!(publish_copy(&site, before).await.err(), Some(Error::Stale));
+    assert_eq!(objects(&site), 1, "stale upload left its copy");
+
+    // Uploaded while pending: refused and removed, so it cannot hold the purge open.
+    let during = stage_copy(&site).await;
+    assert_eq!(
+        publish_copy(&site, during).await.err(),
+        Some(Error::Restricted)
+    );
+    assert_eq!(objects(&site), 1, "refused upload left its copy");
+
+    // An upload whose digest is still unknown when the purge completes.
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let input = stream::once(async move {
+        held.await.unwrap();
+        Ok(Bytes::from_static(BYTES))
+    })
+    .boxed();
+    let spanning = tokio::spawn({
+        let catalog = catalog.clone();
+        async move { catalog.stage(input).await }
+    });
+    timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM fhost.generations WHERE state = 'pending'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    catalog.purge(&admin, confirmed).await.unwrap();
+    pass_derivative_lifetime(&pool).await;
+    assert_eq!(
+        status_of(catalog, &admin, subject).await,
+        PurgeStatus::Complete
+    );
+    release.send(()).unwrap();
+    let spanned = timeout(WAIT, spanning).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        publish_copy(&site, spanned).await.err(),
+        Some(Error::Restricted)
+    );
+    assert_eq!(
+        objects(&site),
+        0,
+        "upload spanning completion left its copy"
+    );
+
+    // Uploaded after completion, both refusals.
+    let after = stage_copy(&site).await;
+    assert_eq!(
+        publish_copy(&site, after).await.err(),
+        Some(Error::Restricted)
+    );
+    let lapsed = stage_copy(&site).await;
+    expire_verified_leases(&pool).await;
+    assert_eq!(publish_copy(&site, lapsed).await.err(), Some(Error::Stale));
+    assert_eq!(objects(&site), 0);
+
+    // Storage denies the cleanup: still refused, still claimable, removed by retry.
+    let denied = stage_copy(&site).await;
+    let private = site.dir.path().join("data/private");
+    writable(&private, false);
+    let refused = publish_copy(&site, denied).await;
+    writable(&private, true);
+    assert_eq!(refused.err(), Some(Error::Restricted));
+    assert_eq!(objects(&site), 1);
+    let claimable: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.generations WHERE state = 'deleting' AND delete_token IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claimable, 1);
+    assert_eq!(
+        retried(catalog, &admin, subject).await,
+        PurgeStatus::Complete
+    );
+    assert_eq!(objects(&site), 0);
+
+    // An upload that died before publishing: only a retry can find it.
+    stage_copy(&site).await;
+    assert_eq!(objects(&site), 1);
+    retried(catalog, &admin, subject).await;
+    assert_eq!(objects(&site), 0, "retry did not sweep after completion");
+
+    // Once the block is lifted, a retry leaves new uploads and publications alone.
+    let restriction: Uuid = sqlx::query_scalar(
+        "SELECT id FROM fhost.restrictions WHERE lifted_at IS NULL AND scope = 'digest'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    catalog
+        .apply_action(
+            &admin,
+            zero_host::catalog::Action::Restore {
+                restriction_id: restriction,
+                reason: AuditReason::FalsePositive,
+            },
+        )
+        .await
+        .unwrap();
+    let replacement = publish_copy(&site, stage_copy(&site).await).await.unwrap();
+    let in_flight = stage_copy(&site).await;
+    retried(catalog, &admin, subject).await;
+    assert_eq!(objects(&site), 2);
+    catalog
+        .open(&format!("{}.txt", replacement.id), None)
+        .await
+        .unwrap();
+    publish_copy(&site, in_flight).await.unwrap();
 }

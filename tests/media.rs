@@ -18,13 +18,13 @@ use tokio::{
     time::sleep,
 };
 use zero_host::{
-    catalog::{ByteClass, ByteKind, CanonicalName, FileFacts, Limits, Link, MediaFacts},
+    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     media::{
         self, MediaError, PosterCache,
         sandbox::{self, SandboxConfig, VideoFormat},
     },
     retention::Retention,
-    storage::Scratch,
+    storage::{Scratch, Store},
 };
 
 mod support;
@@ -1626,4 +1626,90 @@ async fn denial_matrix_poster_and_raw_impl(pool: PgPool) {
     );
 
     s3_task.abort();
+}
+
+/// A source that stops sending must not keep a scratch copy alive indefinitely.
+#[sqlx::test]
+async fn stalled_poster_source_times_out_and_drops_its_copy(pool: PgPool) {
+    use axum::{Router, body::Body, http::StatusCode, routing::get};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let catalog = Catalog::new(
+        pool.clone(),
+        Store::local(dir.path()).unwrap(),
+        Limits::default(),
+    )
+    .unwrap();
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"video"))]).boxed())
+        .await
+        .unwrap();
+    let link = catalog
+        .publish(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            ByteKind::Binary,
+            Retention::Fixed { days: 1 },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts
+         (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms)
+         SELECT generation, 1, 'binary', 'mp4', 'video', 640, 360, 1000 FROM fhost.payloads",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let headers = [
+        ("content-length", "5"),
+        ("content-range", "bytes 0-4/5"),
+        ("etag", "\"stall\""),
+        ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+    ];
+    let router = Router::new().route(
+        "/test-bucket/private/{id}",
+        get(move || async move {
+            let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"v"))])
+                .chain(stream::pending());
+            (
+                StatusCode::PARTIAL_CONTENT,
+                headers,
+                Body::from_stream(body),
+            )
+        })
+        .head(move || async move { (StatusCode::OK, [headers[0], headers[2], headers[3]]) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // No client timeout: the poster path itself has to give up.
+    let store = Store::s3(
+        object_store::aws::AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_client_options(object_store::ClientOptions::new().with_timeout_disabled())
+            .with_allow_http(true)
+            .with_skip_signature(true),
+    )
+    .unwrap();
+    let stalled = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let resolved = stalled.resolve(&format!("{}.mp4", link.id)).await.unwrap();
+
+    let cache = PosterCache::new(1, 8, 1024).with_source_deadline(Duration::from_millis(200));
+    let config = SandboxConfig::with_socket_and_scratch(None, 1024, scratch.clone());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        media::poster_with(&resolved, &stalled, &config, &cache, &scratch),
+    )
+    .await
+    .expect("stalled source was never abandoned");
+    assert_eq!(result, Err(MediaError::Unavailable));
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert!(cache.acquire_test_permit().is_ok(), "poster slot released");
+    server.abort();
 }

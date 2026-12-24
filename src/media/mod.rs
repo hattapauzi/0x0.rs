@@ -47,6 +47,8 @@ pub const POSTER_CONCURRENCY: usize = 2;
 pub const POSTER_CACHE_MAX_ENTRIES: usize = 64;
 /// Maximum total bytes kept in the bounded poster cache.
 pub const POSTER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Wall-clock deadline for fetching a source video into scratch.
+pub const POSTER_SOURCE_DEADLINE: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaError {
@@ -356,6 +358,7 @@ impl CacheInner {
 pub struct PosterCache {
     inner: Arc<Mutex<CacheInner>>,
     slots: Arc<Semaphore>,
+    source_deadline: Duration,
 }
 
 impl Default for PosterCache {
@@ -378,6 +381,7 @@ impl PosterCache {
                 max_bytes,
             })),
             slots: Arc::new(Semaphore::new(concurrency.max(1))),
+            source_deadline: POSTER_SOURCE_DEADLINE,
         }
     }
 
@@ -396,6 +400,12 @@ impl PosterCache {
         let mut inner = self.lock();
         inner.retain(|_, expires| expires > now);
         inner.entries.iter().map(|(key, ..)| key.0).collect()
+    }
+
+    /// Shortens how long fetching a video into scratch may take.
+    pub fn with_source_deadline(mut self, deadline: Duration) -> Self {
+        self.source_deadline = deadline.min(POSTER_SOURCE_DEADLINE);
+        self
     }
 
     /// Expose a permit acquisition helper for concurrency/busy-slot tests.
@@ -524,15 +534,20 @@ async fn extract_poster_uncached(
         .try_acquire_owned()
         .map_err(|_| MediaError::Busy)?;
 
-    let opened = catalog.open_resolved(file, None).await?;
-    let mut scratch = Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
-        .await
-        .map_err(|err| match err {
-            crate::storage::StoreError::TooLarge => MediaError::TooLarge,
-            crate::storage::StoreError::Absent => MediaError::NotFound,
-            crate::storage::StoreError::Integrity => MediaError::Integrity,
-            _ => MediaError::Unavailable,
-        })?;
+    // Dropping the copy on timeout removes it, so no full copy outlives a purge.
+    let mut scratch = tokio::time::timeout(cache.source_deadline, async {
+        let opened = catalog.open_resolved(file, None).await?;
+        Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
+            .await
+            .map_err(|err| match err {
+                crate::storage::StoreError::TooLarge => MediaError::TooLarge,
+                crate::storage::StoreError::Absent => MediaError::NotFound,
+                crate::storage::StoreError::Integrity => MediaError::Integrity,
+                _ => MediaError::Unavailable,
+            })
+    })
+    .await
+    .map_err(|_| MediaError::Unavailable)??;
 
     sandbox::extract_poster(&mut scratch, format, config).await
 }

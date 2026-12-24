@@ -126,7 +126,19 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn remove(&self, claim: &DeleteClaim) -> Result<(), Error> {
+    /// Deletes an already committed claim outside SQL locks. A storage failure releases
+    /// the claim, leaving the generation for a later attempt.
+    pub(super) async fn delete_claimed(&self, claim: DeleteClaim) -> Result<(), Error> {
+        if self.remove(&claim).await.is_err() {
+            tracing::warn!("generation deletion failed; it remains claimable");
+            return self.retry(&claim).await;
+        }
+        // A stale claim means another worker took over and will finalize.
+        let _ = self.finalize(claim).await;
+        Ok(())
+    }
+
+    async fn remove(&self, claim: &DeleteClaim) -> Result<(), Error> {
         if claim.key != key(claim.generation) {
             return Err(Error::Integrity);
         }
@@ -136,7 +148,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) async fn finalize(&self, claim: DeleteClaim) -> Result<(), Error> {
+    async fn finalize(&self, claim: DeleteClaim) -> Result<(), Error> {
         let changed = sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT generation, lease_until FROM fhost.generations
@@ -159,7 +171,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) async fn retry(&self, claim: &DeleteClaim) -> Result<(), Error> {
+    async fn retry(&self, claim: &DeleteClaim) -> Result<(), Error> {
         sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT generation, lease_until FROM fhost.generations

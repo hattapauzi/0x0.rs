@@ -21,8 +21,8 @@ use super::{
     },
 };
 use crate::{
-    csv::CsvCache,
-    media::PosterCache,
+    csv::{CsvCache, MAX_INDEX_DURATION},
+    media::{POSTER_SOURCE_DEADLINE, PosterCache, sandbox::JOB_TIMEOUT},
     staff::{
         Permission, Principal,
         audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
@@ -35,6 +35,14 @@ pub const DERIVATIVE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long after initiation a purge may complete: the TTL plus room for work that was
 /// already deriving from the bytes when the purge committed.
 pub const MAX_DERIVATIVE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+// Every deadline on in-flight derivation must fit in that room. A poster fetches its
+// source and then runs one job, which the sidecar client allows two extra seconds.
+const _: () = {
+    let room = MAX_DERIVATIVE_LIFETIME.as_secs() - DERIVATIVE_TTL.as_secs();
+    assert!(MAX_INDEX_DURATION.as_secs() < room);
+    assert!(POSTER_SOURCE_DEADLINE.as_secs() + JOB_TIMEOUT.as_secs() + 2 < room);
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeStatus {
@@ -255,17 +263,14 @@ impl Catalog {
         Ok(self.inspect_purge(principal, subject_id).await?.1)
     }
 
-    /// Deletes what a pending purge still has in storage, ignoring cleanup backoff.
-    /// Safe to repeat: keys are never reused.
+    /// Deletes what a purge still has in storage, ignoring cleanup backoff, including
+    /// copies uploaded after completion. Safe to repeat: keys are never reused.
     pub async fn retry_purge(
         &self,
         principal: &Principal,
         subject_id: Uuid,
     ) -> Result<PurgeRecord, ModerationError> {
-        let (digest, record) = self.inspect_purge(principal, subject_id).await?;
-        if record.status == PurgeStatus::Complete {
-            return Ok(record);
-        }
+        let (digest, _) = self.inspect_purge(principal, subject_id).await?;
         self.destroy(digest).await?;
         self.purge_status(principal, subject_id).await
     }
@@ -296,42 +301,39 @@ impl Catalog {
         Ok((digest, record))
     }
 
-    /// Takes over the delete token of each remaining generation of a pending purge, then
-    /// deletes outside SQL locks. Storage failures leave the generation for a later retry.
+    /// Takes over the delete token of each remaining generation of a purged digest, then
+    /// deletes outside SQL locks. A pending purge takes them all. A completed one takes
+    /// only unattached copies, and unfinished uploads only while the digest is blocked.
     async fn destroy(&self, digest: [u8; 32]) -> Result<(), ModerationError> {
         let mut tx = self.pool.begin().await?;
         lock_digest_mod(&mut tx, digest).await?;
-        if !has_pending_purge_tx(&mut tx, digest).await? {
-            return Ok(());
-        }
+        let pending = has_pending_purge_tx(&mut tx, digest).await?;
         lock_generations_tx(&mut tx, digest).await?;
         let claims: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
-            "UPDATE fhost.generations SET state = 'deleting', delete_token = gen_random_uuid(),
+            "UPDATE fhost.generations g SET state = 'deleting', delete_token = gen_random_uuid(),
                  lease_until = clock_timestamp() + $2::bigint * interval '1 second'
-             WHERE digest = $1 AND state <> 'absent'
-               AND (hold_until IS NULL OR hold_until <= clock_timestamp())
-               AND (operation_until IS NULL OR operation_until <= clock_timestamp())
-             RETURNING generation, storage_key, delete_token",
+             FROM fhost.payloads p
+             WHERE p.digest = $1 AND g.digest = p.digest AND g.state <> 'absent'
+               AND (g.hold_until IS NULL OR g.hold_until <= clock_timestamp())
+               AND (g.operation_until IS NULL OR g.operation_until <= clock_timestamp())
+               AND ($3 OR (p.generation IS DISTINCT FROM g.generation
+                    AND (g.state = 'deleting' OR p.blocked)))
+             RETURNING g.generation, g.storage_key, g.delete_token",
         )
         .bind(digest.as_slice())
         .bind(DELETE_LEASE_SECONDS)
+        .bind(pending)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
 
         for (generation, key, token) in claims {
-            let claim = DeleteClaim {
+            self.delete_claimed(DeleteClaim {
                 generation,
                 key,
                 token,
-            };
-            if self.remove(&claim).await.is_err() {
-                tracing::warn!("purge deletion failed; purge remains pending");
-                self.retry(&claim).await?;
-            } else {
-                // A stale claim means another worker took over; status reconciles either way.
-                let _ = self.finalize(claim).await;
-            }
+            })
+            .await?;
         }
         Ok(())
     }

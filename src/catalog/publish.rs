@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{
     Catalog, Error, Staged,
     attribution::{self, UploadContext},
+    cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
     facts::{FileFacts, encode_facts, verify_generation_facts},
 };
 use crate::{
@@ -267,13 +268,23 @@ impl Catalog {
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
-        if lease.is_none_or(|lease| lease <= now) {
+        let stale = lease.is_none_or(|lease| lease <= now);
+        if blocked {
+            // Blocked bytes must not stay behind, whichever way the upload is refused.
+            self.discard_refused(tx, staged, now).await;
+            return Err(if stale {
+                Error::Stale
+            } else {
+                Error::Restricted
+            });
+        }
+        if stale {
             return Err(Error::Stale);
         }
         if let Some(expected) = expected_facts {
             verify_generation_facts(&mut tx, staged.generation, expected).await?;
         }
-        if blocked || restricted {
+        if restricted {
             return Err(Error::Restricted);
         }
         if saved_size.is_some_and(|saved_size| saved_size != size) {
@@ -364,6 +375,50 @@ impl Catalog {
             extension: name.extension.clone(),
             expires_ms,
         })
+    }
+
+    /// Claims the refused staged generation under the digest lock, then deletes it outside
+    /// SQL. Best effort: the refusal stands, and the generation stays claimable.
+    async fn discard_refused(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        staged: &Staged,
+        now: DateTime<Utc>,
+    ) {
+        let claimed = async {
+            let token = Uuid::new_v4();
+            let key: Option<String> = sqlx::query_scalar(
+                "UPDATE fhost.generations SET state = 'deleting', delete_token = $4,
+                     lease_until = $5 + $6::bigint * interval '1 second'
+                 WHERE generation = $1 AND owner_token = $2 AND digest = $3
+                   AND state IN ('verified', 'deleting')
+                 RETURNING storage_key",
+            )
+            .bind(staged.generation)
+            .bind(staged.owner_token)
+            .bind(staged.digest.as_slice())
+            .bind(token)
+            .bind(now)
+            .bind(DELETE_LEASE_SECONDS)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(key.map(|key| DeleteClaim {
+                generation: staged.generation,
+                key,
+                token,
+            }))
+        }
+        .await;
+        match claimed {
+            Ok(Some(claim)) => {
+                if self.delete_claimed(claim).await.is_err() {
+                    tracing::warn!("refused upload was not released; its claim will lapse");
+                }
+            }
+            Ok(None) => {}
+            Err(_) => tracing::warn!("refused upload was not claimed for deletion"),
+        }
     }
 
     async fn verify_for_publish(
