@@ -7,6 +7,9 @@ use zero_host::{
     storage::Store,
 };
 
+#[allow(dead_code)]
+pub mod replica;
+
 pub const WAIT: Duration = Duration::from_secs(10);
 
 #[allow(dead_code)]

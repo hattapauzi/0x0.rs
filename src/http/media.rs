@@ -8,11 +8,13 @@ use axum::{
 use futures_util::TryStreamExt;
 use zero_host::{
     catalog::Resolved,
+    limits::RateKey,
     media::{self, MediaError},
 };
 
 use super::{
     PublicState,
+    client::ClientIp,
     errors::{PublicError, Surface},
     files,
     headers::{self, RangeError},
@@ -41,28 +43,21 @@ pub async fn serve_raw(
     }
 
     if headers::if_none_match(req_headers.get(header::IF_NONE_MATCH), &etag) {
-        return not_modified(etag, RAW_CSP);
+        return files::not_modified_with_csp(etag, RAW_CSP);
     }
 
-    let requested_range = match req_headers.get(header::RANGE) {
-        Some(range_header)
-            if headers::if_range_matches(req_headers.get(header::IF_RANGE), &etag) =>
-        {
-            match headers::single_range(range_header.as_bytes(), resolved.size) {
-                Ok(range) => range,
-                Err(RangeError::Unsatisfiable) => {
-                    return files::error_response(
-                        PublicError::RangeNotSatisfiable {
-                            size: resolved.size,
-                        },
-                        accept,
-                        Surface::Raw,
-                        is_head,
-                    );
-                }
-            }
+    let requested_range = match headers::evaluate_range(req_headers, &etag, resolved.size) {
+        Ok(range) => range,
+        Err(RangeError::Unsatisfiable) => {
+            return files::error_response(
+                PublicError::RangeNotSatisfiable {
+                    size: resolved.size,
+                },
+                accept,
+                Surface::Raw,
+                is_head,
+            );
         }
-        _ => None,
     };
 
     let (status, content_len, content_range) = match &requested_range {
@@ -86,6 +81,8 @@ pub async fn serve_raw(
             Ok(opened) => opened,
             Err(err) => return files::map_catalog_error(err, accept, Surface::Raw, false),
         };
+        // No locks are held while streaming; once headers and body bytes have been
+        // sent to the client, already-transmitted bytes cannot be recalled.
         let stream = opened.stream.map_err(|_| io::Error::other("stream failed"));
         Body::from_stream(stream)
     };
@@ -114,6 +111,7 @@ pub async fn serve_raw(
 }
 
 pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> Response {
+    let client_ip = head.extensions.get::<ClientIp>().copied();
     let method = head.method;
     let req_headers = head.headers;
     let accept = req_headers.get(header::ACCEPT);
@@ -152,24 +150,44 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
         return files::map_catalog_error(err, accept, Surface::Poster, is_head);
     }
 
-    let jpeg = match media::poster_with(
+    let Some(ClientIp(ip)) = client_ip else {
+        return files::error_response(PublicError::Integrity, accept, Surface::Poster, is_head);
+    };
+
+    let jpeg = match media::poster_with_limiter(
         &resolved,
         &state.catalog,
         &state.media_config,
         &state.poster_cache,
         state.settings.scratch_dir(),
+        Some((&state.limiter, RateKey::client(ip))),
     )
     .await
     {
         Ok(bytes) => bytes,
         Err(err) => {
+            if !matches!(
+                err,
+                MediaError::Restricted | MediaError::NotFound | MediaError::Integrity
+            ) && let Err(auth_err) = state.catalog.verify_resolved(&resolved).await
+            {
+                return files::map_catalog_error(auth_err, accept, Surface::Poster, is_head);
+            }
             let public_err = match err {
-                MediaError::Busy | MediaError::SandboxUnavailable | MediaError::Unavailable => {
-                    PublicError::Unavailable(
-                        "poster service temporarily unavailable",
-                        BUSY_RETRY_AFTER_SECS,
-                    )
+                MediaError::RateLimited(retry_after) => {
+                    PublicError::RateLimited("too many requests", retry_after)
                 }
+                MediaError::Saturated(retry_after) => {
+                    PublicError::Unavailable("poster service temporarily unavailable", retry_after)
+                }
+                MediaError::Busy | MediaError::SandboxUnavailable => PublicError::Unavailable(
+                    "poster service temporarily unavailable",
+                    BUSY_RETRY_AFTER_SECS,
+                ),
+                MediaError::Unavailable => PublicError::Unavailable(
+                    "service temporarily unavailable",
+                    files::RETRY_AFTER_SECS,
+                ),
                 MediaError::Restricted => PublicError::Restricted,
                 MediaError::Integrity => PublicError::Integrity,
                 MediaError::NotFound
@@ -184,7 +202,7 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
 
     let etag = headers::etag(&resolved.cache_version, Surface::Poster, "poster-jpg");
     if headers::if_none_match(req_headers.get(header::IF_NONE_MATCH), &etag) {
-        return not_modified(etag, RAW_CSP);
+        return files::not_modified_with_csp(etag, RAW_CSP);
     }
 
     let len = jpeg.len();
@@ -216,17 +234,4 @@ fn inline_disposition(filename: &str) -> HeaderValue {
         .map(|rest| format!("inline{rest}"))
         .unwrap_or_else(|| "inline".to_owned());
     HeaderValue::from_str(&inline).unwrap_or_else(|_| HeaderValue::from_static("inline"))
-}
-
-fn not_modified(etag: HeaderValue, csp: &'static str) -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::ETAG, etag)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, csp)
-        .header("referrer-policy", "no-referrer")
-        .header("x-robots-tag", "noindex")
-        .body(Body::empty())
-        .expect("valid 304 response")
 }

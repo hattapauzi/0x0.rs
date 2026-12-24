@@ -1,3 +1,4 @@
+mod client;
 mod errors;
 mod files;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod home;
 mod home_tests;
 mod media;
 mod multipart;
+mod staff;
 mod upload;
 #[cfg(test)]
 mod upload_tests;
@@ -15,36 +17,49 @@ mod upload_tests;
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Extension, Router,
+    Router,
     extract::{DefaultBodyLimit, Request, State},
     http::{Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use ipnet::IpNet;
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use zero_host::{
     catalog::Catalog,
     csv::CsvCache,
+    limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
+    staff::Staff,
 };
 
-use crate::{config::PublicSettings, db};
+use crate::{
+    config::{AccessSettings, PublicSettings},
+    db,
+};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a replica rechecks which cached derivatives it may still hold.
+const DERIVATIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct PublicState {
     pub catalog: Catalog,
     pub settings: Arc<PublicSettings>,
+    pub access: Arc<AccessSettings>,
     pub media_config: Arc<SandboxConfig>,
+    pub csv_cache: Arc<CsvCache>,
     pub poster_cache: PosterCache,
+    pub limiter: Limiter,
 }
 
 #[cfg(test)]
 impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
+        let access = AccessSettings::default();
+        let limiter = Limiter::new(catalog.pool().clone(), access.limit_config());
         Self {
             catalog,
             media_config: Arc::new(SandboxConfig::with_socket_and_scratch(
@@ -52,14 +67,30 @@ impl PublicState {
                 settings.max_bytes,
                 settings.scratch_dir().to_path_buf(),
             )),
+            csv_cache: Arc::new(CsvCache::new(settings.scratch_dir().to_path_buf())),
             settings,
+            access: Arc::new(access),
             poster_cache: PosterCache::default(),
+            limiter,
         }
     }
 }
 
+/// Peer injected by router tests that bypass the listener.
+#[cfg(test)]
+pub(crate) const TEST_PEER: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)),
+    50000,
+);
+
+/// The public router with the socket identity a real listener would provide.
+#[cfg(test)]
+pub(crate) fn public_for_test(state: PublicState) -> Router {
+    public(state).layer(axum::extract::connect_info::MockConnectInfo(TEST_PEER))
+}
+
 pub fn public(state: PublicState) -> Router {
-    let csv_cache = Arc::new(CsvCache::new(state.settings.scratch_dir().to_path_buf()));
+    let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
     Router::new()
         .route(
             "/",
@@ -79,9 +110,9 @@ pub fn public(state: PublicState) -> Router {
         )
         .route("/assets/grid.js", get(grid_js))
         .fallback(public_dispatch)
-        .layer(Extension(csv_cache))
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(trusted, client::layer))
 }
 
 async fn grid_js() -> Response {
@@ -111,6 +142,9 @@ fn classify_public_path(raw_path: &str) -> Option<(errors::Surface, &str)> {
     } else if let Some(rest) = raw_path.strip_prefix('/')
         && !rest.is_empty()
         && !matches!(rest, "healthz" | "readyz" | "metrics" | "admin")
+        && rest != "api"
+        && !rest.starts_with("api/")
+        && !rest.starts_with("admin/")
     {
         Some((errors::Surface::Canonical, rest))
     } else {
@@ -141,11 +175,7 @@ async fn enforce_uri_length(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn public_dispatch(
-    State(state): State<PublicState>,
-    Extension(csv_cache): Extension<Arc<CsvCache>>,
-    req: Request,
-) -> Response {
+async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Response {
     // Drop the request body immediately before awaiting catalog/storage I/O.
     let (head, _body) = req.into_parts();
     let Some((surface, rest)) = classify_public_path(head.uri.path()) else {
@@ -160,16 +190,28 @@ async fn public_dispatch(
     };
     let rest = rest.to_owned();
     if surface == errors::Surface::Csv {
-        return files::csv::serve(&state, &csv_cache, &rest, head).await;
+        return files::csv::serve(&state, &state.csv_cache, &rest, head).await;
     }
     files::serve_file(&state, &rest, surface, head).await
 }
 
+#[cfg(test)]
 pub fn internal(pool: PgPool) -> Router {
-    Router::new()
+    internal_with_staff(pool, None)
+}
+
+pub fn internal_with_staff(pool: PgPool, staff_state: Option<staff::StaffState>) -> Router {
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(pool)
+        .with_state(pool);
+    if let Some(staff_state) = staff_state {
+        let trusted = staff_state.trusted_proxies.clone();
+        let api = staff::router(staff_state)
+            .layer(axum::middleware::from_fn_with_state(trusted, client::layer));
+        router = router.nest("/api/v1", api);
+    }
+    router
 }
 
 pub async fn serve(
@@ -177,6 +219,7 @@ pub async fn serve(
     admin_bind: SocketAddr,
     pool: PgPool,
     state: PublicState,
+    staff_service: Staff,
 ) -> io::Result<()> {
     if state.settings.validate().is_err() {
         tracing::error!("invalid public settings");
@@ -185,6 +228,42 @@ pub async fn serve(
             "invalid public settings",
         ));
     }
+    if state.access.validate(&state.settings.origin).is_err()
+        || state
+            .access
+            .validate_upload_budget(state.settings.max_bytes)
+            .is_err()
+    {
+        tracing::error!("invalid access settings");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid access settings",
+        ));
+    }
+
+    let staff_state = match state.access.staff_origin.as_deref() {
+        Some(origin) => {
+            let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
+            let built = staff::StaffState::new(
+                staff_service,
+                state.catalog.clone(),
+                state.limiter.clone(),
+                staff::Derivatives {
+                    csv: state.csv_cache.clone(),
+                    posters: state.poster_cache.clone(),
+                },
+                trusted,
+                origin,
+                state.access.attribution_days,
+            )
+            .map_err(|_| {
+                tracing::error!("invalid staff_origin");
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
+            })?;
+            Some(built)
+        }
+        None => None,
+    };
 
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
@@ -222,19 +301,40 @@ pub async fn serve(
     let (stop, _) = watch::channel(false);
     let mut servers = JoinSet::new();
 
+    let (catalog, csv, posters) = (
+        state.catalog.clone(),
+        state.csv_cache.clone(),
+        state.poster_cache.clone(),
+    );
+    let mut sweeper = JoinSet::new();
+    sweeper.spawn(async move {
+        let mut tick = tokio::time::interval(DERIVATIVE_SWEEP_INTERVAL);
+        loop {
+            tick.tick().await;
+            catalog.retire_derivatives(&csv, &posters).await;
+        }
+    });
+
     let public_stop = stop.subscribe();
     servers.spawn(async move {
-        axum::serve(public_listener, public(state))
-            .with_graceful_shutdown(wait_for_stop(public_stop))
-            .await
+        axum::serve(
+            public_listener,
+            public(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_stop(public_stop))
+        .await
     });
 
     let admin_stop = stop.subscribe();
     let admin_pool = pool.clone();
     servers.spawn(async move {
-        axum::serve(admin_listener, internal(admin_pool))
-            .with_graceful_shutdown(wait_for_stop(admin_stop))
-            .await
+        axum::serve(
+            admin_listener,
+            internal_with_staff(admin_pool, staff_state)
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_stop(admin_stop))
+        .await
     });
 
     supervise(servers, stop, shutdown, pool).await
@@ -422,7 +522,7 @@ mod tests {
         let (state, _dir) = test_public_state(&pool);
         for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
             assert_eq!(
-                status(public(state.clone()), path).await,
+                status(public_for_test(state.clone()), path).await,
                 StatusCode::NOT_FOUND
             );
         }
@@ -446,6 +546,244 @@ mod tests {
         }
     }
 
+    fn trusting(mut state: PublicState, nets: &[&str]) -> PublicState {
+        state.access = Arc::new(AccessSettings {
+            trusted_proxies: nets.iter().map(|net| net.parse().unwrap()).collect(),
+            ..AccessSettings::default()
+        });
+        state
+    }
+
+    async fn get_with_xff(app: Router, xff: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .uri("/assets/public.css")
+                .header("x-forwarded-for", xff)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_layer_records_resolved_address() {
+        use axum::{Extension, extract::connect_info::MockConnectInfo, routing::get};
+
+        async fn echo(Extension(client::ClientIp(ip)): Extension<client::ClientIp>) -> String {
+            ip.to_string()
+        }
+        let trusted: Arc<[IpNet]> = ["10.0.0.0/8".parse().unwrap()].as_slice().into();
+        let app = |peer: &str| {
+            Router::new()
+                .route("/assets/public.css", get(echo))
+                .layer(axum::middleware::from_fn_with_state(
+                    trusted.clone(),
+                    client::layer,
+                ))
+                .layer(MockConnectInfo(SocketAddr::new(
+                    peer.parse().unwrap(),
+                    4000,
+                )))
+        };
+        let body = |response: Response| async {
+            String::from_utf8(to_bytes(response.into_body(), 64).await.unwrap().to_vec()).unwrap()
+        };
+        let forwarded = get_with_xff(app("10.0.0.2"), "192.0.2.9, 198.51.100.4, 10.0.0.1").await;
+        assert_eq!(body(forwarded).await, "198.51.100.4");
+        let spoofed = get_with_xff(app("198.51.100.77"), "192.0.2.9").await;
+        assert_eq!(body(spoofed).await, "198.51.100.77");
+        let mapped = get_with_xff(app("::ffff:10.0.0.2"), "192.0.2.9").await;
+        assert_eq!(body(mapped).await, "192.0.2.9");
+    }
+
+    #[sqlx::test]
+    async fn public_requests_require_socket_identity(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let response = get_response(public(state.clone()), "/assets/public.css").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let response = get_response(public_for_test(state), "/assets/public.css").await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn malformed_forwarding_only_matters_from_trusted_peers(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let trusted = trusting(state.clone(), &["203.0.113.0/24"]);
+        let untrusted = trusting(state, &["192.0.2.0/24"]);
+        for xff in ["garbage", ",", "192.0.2.1,,10.0.0.1"] {
+            let rejected = get_with_xff(public_for_test(trusted.clone()), xff).await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{xff}");
+            assert_eq!(rejected.headers()[header::CACHE_CONTROL], "no-store");
+            let ignored = get_with_xff(public_for_test(untrusted.clone()), xff).await;
+            assert_eq!(ignored.status(), StatusCode::OK, "{xff}");
+        }
+        let oversized = "192.0.2.1, ".repeat(client::MAX_HOPS + 1);
+        let rejected = get_with_xff(public_for_test(trusted), &oversized).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test]
+    async fn internal_probes_need_no_client_resolution(pool: PgPool) {
+        // No ConnectInfo and a malformed forwarding header: probes never consult either.
+        let response = internal(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(status(internal(pool), "/readyz").await, StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn internal_staff_subrouter_uses_client_layer_independently_of_probes(pool: PgPool) {
+        use axum::extract::connect_info::MockConnectInfo;
+
+        let staff_service = Staff::new(pool.clone());
+        let access = AccessSettings {
+            trusted_proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            staff_origin: Some("https://staff.example.test".into()),
+            ..AccessSettings::default()
+        };
+        let limiter = Limiter::new(pool.clone(), access.limit_config());
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(
+            pool.clone(),
+            zero_host::storage::Store::local(root.path()).unwrap(),
+            zero_host::catalog::Limits::default(),
+        )
+        .unwrap();
+        let staff_state = staff::StaffState::new(
+            staff_service,
+            catalog,
+            limiter,
+            staff::Derivatives {
+                csv: Arc::new(CsvCache::new(root.path().to_path_buf())),
+                posters: PosterCache::default(),
+            },
+            access.trusted_proxies.as_slice().into(),
+            access.staff_origin.as_deref().unwrap(),
+            access.attribution_days,
+        )
+        .unwrap();
+
+        let app = internal_with_staff(pool, Some(staff_state));
+
+        // Probes stay outside client::layer (work with no ConnectInfo and malformed XFF).
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // /api/v1/* requires ConnectInfo via client::layer.
+        let no_peer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("host", "staff.example.test")
+                    .header("origin", "https://staff.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_peer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(no_peer.headers()[header::CACHE_CONTROL], "no-store");
+
+        // With MockConnectInfo from a trusted proxy, malformed XFF fails with 400.
+        let with_peer = app.layer(MockConnectInfo(SocketAddr::new(
+            "10.0.0.2".parse().unwrap(),
+            4000,
+        )));
+        let bad_xff = with_peer
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("host", "staff.example.test")
+                    .header("origin", "https://staff.example.test")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_xff.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_xff.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    async fn raw_get(addr: SocketAddr, path: &str, extra: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+            return String::new();
+        };
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    }
+
+    #[sqlx::test]
+    async fn real_sockets_resolve_peers_on_both_listeners(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let state = trusting(state, &["127.0.0.0/8"]);
+        let public_addr = free_addr().await;
+        let admin_addr = free_addr().await;
+        let staff_service = Staff::new(pool.clone());
+        let server = tokio::spawn(serve(public_addr, admin_addr, pool, state, staff_service));
+        let mut ready = String::new();
+        for _ in 0..100 {
+            ready = raw_get(admin_addr, "/healthz", "").await;
+            if ready.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        // The loopback peer is trusted, so its malformed chain is rejected on the public port...
+        let rejected = raw_get(
+            public_addr,
+            "/assets/public.css",
+            "X-Forwarded-For: bogus\r\n",
+        )
+        .await;
+        assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+        let accepted = raw_get(
+            public_addr,
+            "/assets/public.css",
+            "X-Forwarded-For: 198.51.100.4\r\n",
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        // ...while the private probes and the readiness check ignore forwarding entirely.
+        let probe = raw_get(admin_addr, "/readyz", "X-Forwarded-For: bogus\r\n").await;
+        assert!(probe.starts_with("HTTP/1.1 200"), "{probe}");
+        server.abort();
+    }
+
     #[sqlx::test]
     async fn invalid_settings_fail_before_bind(pool: PgPool) {
         let (mut state, _dir) = test_public_state(&pool);
@@ -454,9 +792,10 @@ mod tests {
         state.settings = Arc::new(bad);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
+        let staff_service = Staff::new(pool.clone());
         let err = timeout(
             Duration::from_secs(5),
-            serve(public_addr, admin_addr, pool, state),
+            serve(public_addr, admin_addr, pool, state, staff_service),
         )
         .await
         .unwrap()
@@ -471,10 +810,11 @@ mod tests {
         let (state, _dir) = test_public_state(&empty_pool);
         let public_addr = free_addr().await;
         let admin_addr = free_addr().await;
+        let staff_service = Staff::new(empty_pool.clone());
         assert!(
             timeout(
                 Duration::from_secs(5),
-                serve(public_addr, admin_addr, empty_pool, state),
+                serve(public_addr, admin_addr, empty_pool, state, staff_service),
             )
             .await
             .unwrap()
@@ -489,9 +829,10 @@ mod tests {
         let guard = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let busy_addr = guard.local_addr().unwrap();
         let public_addr = free_addr().await;
+        let staff_service = Staff::new(pool.clone());
         let error = timeout(
             Duration::from_secs(5),
-            serve(public_addr, busy_addr, pool, state),
+            serve(public_addr, busy_addr, pool, state, staff_service),
         )
         .await
         .unwrap()

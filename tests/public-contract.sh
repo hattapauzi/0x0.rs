@@ -383,7 +383,7 @@ run_backend() {
 
     # 1. Health separation
     [[ $(curl -q --silent --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$adm/readyz") == 200 ]]
-    for p in /readyz /healthz /metrics /admin; do
+    for p in /readyz /healthz /metrics /admin /api/v1/me /api/v1/files /api/v1/audit; do
         code=$(curl -q --silent --noproxy '*' -o /dev/null -w '%{http_code}' "$origin$p")
         [[ $code == 404 ]] || { echo "FAIL: public $p returned $code (expected 404)" >&2; exit 1; }
     done

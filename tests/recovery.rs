@@ -10,8 +10,12 @@ use tokio::{
 };
 use uuid::Uuid;
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, Staged},
+    catalog::{
+        Action, ByteKind, CanonicalName, Catalog, Error, HoldDeadline, Limits, Link, Staged,
+    },
+    limits::{LimitConfig, Limiter},
     retention::Retention,
+    staff::{AuditReason, Secret, Staff},
 };
 
 async fn stage(catalog: &Catalog) -> Staged {
@@ -533,4 +537,114 @@ async fn interrupted_after_physical_delete(pool: PgPool) {
     assert!(catalog.reconcile_one().await.unwrap());
     assert!(!catalog.reconcile_one().await.unwrap());
     assert_eq!(current(&pool).await, None);
+}
+
+#[sqlx::test]
+async fn cleanup_fences_with_moderation_hold_and_restrictions(pool: PgPool) {
+    let (root, catalog) = catalog(&pool, Limits::default());
+    let staff = Staff::new(pool.clone());
+    staff
+        .bootstrap("admin", Secret::new("admin-secret-123".into()))
+        .await
+        .unwrap();
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    let admin = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "admin",
+            Secret::new("admin-secret-123".into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+
+    let link = publish(&catalog, stage(&catalog).await, "fenced").await;
+    let payload_sub: Uuid = sqlx::query_scalar(
+        "SELECT p.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = $1",
+    )
+    .bind(&link.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let link_sub: Uuid = sqlx::query_scalar("SELECT subject_id FROM fhost.links WHERE id = $1")
+        .bind(&link.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let gen_id = current(&pool).await.unwrap();
+
+    // Remove link and quarantine digest with an investigation hold.
+    catalog
+        .apply_action(
+            &admin,
+            Action::RemoveLink {
+                subject_id: link_sub,
+                reason: AuditReason::Abuse,
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .apply_action(
+            &admin,
+            Action::Quarantine {
+                subject_id: payload_sub,
+                reason: AuditReason::Investigation,
+                hold: Some(HoldDeadline::DurationSeconds(3600)),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Even after the link expires, the explicit hold protects the generation from cleanup.
+    expire(&pool, &link).await;
+    assert!(!catalog.reconcile_one().await.unwrap());
+    assert_eq!(current(&pool).await, Some(gen_id));
+    assert!(root.path().join(format!("private/{gen_id}")).is_file());
+
+    // Once hold_until passes, cleanup detaches and deletes the generation while preserving
+    // all durable restrictions and summary denial flags.
+    sqlx::query(
+        "UPDATE fhost.generations SET hold_until = clock_timestamp() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(catalog.reconcile_one().await.unwrap());
+    assert!(!catalog.reconcile_one().await.unwrap());
+    assert_eq!(current(&pool).await, None);
+    assert!(!root.path().join(format!("private/{gen_id}")).exists());
+
+    let (link_state, link_restricted): (String, bool) =
+        sqlx::query_as("SELECT state, restricted FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(link_state, "expired");
+    assert!(link_restricted);
+
+    let payload_blocked: bool =
+        sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE subject_id = $1")
+            .bind(payload_sub)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(payload_blocked);
+
+    let active_restrictions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fhost.restrictions WHERE lifted_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active_restrictions, 2);
+
+    assert_eq!(
+        catalog
+            .open(&format!("{}{}", link.id, link.extension), None)
+            .await
+            .err(),
+        Some(Error::Restricted)
+    );
 }

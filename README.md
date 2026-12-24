@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.3).** Do **not** deploy v0.3 to the public internet yet. Moderation workflows, authentication, shared rate limiting, scheduled cleanup/reconciliation (v0.5), ClamAV malware scanning, and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land.
+> **Warning — NOT production-ready (v0.4).** Do **not** deploy v0.4 to the public internet yet. Scheduled cleanup/reconciliation (v0.5), ClamAV malware scanning and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land. See [v0.4 limits](#v04-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -41,7 +41,8 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `415` | Unsupported content/media type |
 | `416` | Unsatisfiable `Range` header |
 | `422` | Empty uploaded file |
-| `451` | Restricted alias (takes precedence even when expired or conditional headers are present) |
+| `429` | Client over its upload budget or concurrency limit (`Retry-After` set) |
+| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of banned or restricted content, or upload from a banned network |
 | `500` | Storage integrity mismatch |
 | `503` | Storage/database unavailable or sandbox busy (`Retry-After` set) |
 
@@ -105,9 +106,12 @@ location / {
     proxy_read_timeout 960s;
     proxy_send_timeout 960s;
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_pass http://127.0.0.1:8081;
 }
 ```
+
+The app sees only the proxy unless you list it in `ACCESS_TRUSTED_PROXIES` (the address the app sees it connect from). Without that, every visitor shares one identity: rate limits, network bans and attribution hit everyone at once. That one setting covers both the public and the staff listener, so **every** proxy it trusts must set `X-Forwarded-For` itself, as above; nginx otherwise passes a client's own header through, and an uploader could forge their address.
 
 Do **not** expose `127.0.0.1:8082` (the private admin listener) through a public reverse proxy.
 
@@ -121,9 +125,146 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 0x0 serve     # Serve public traffic and private health endpoints
 ```
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--access-*`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `ACCESS_*`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
+
+## Client Addresses and Access Settings
+
+Every public request is tied to its TCP peer. `X-Forwarded-For` is honoured **only** when the peer is listed in `trusted_proxies`; the chain is then validated in full (at most 16 entries and 1 KiB in total, bare IPs or `ip:port`, no empty entries) and read right to left, so the client is the first entry not appended by a trusted hop. If every entry is trusted, the leftmost one is used. A malformed or oversized chain from a trusted peer gets `400`; headers from any other peer are ignored. IPv4-mapped IPv6 addresses are treated as IPv4, and only throttling groups IPv6 clients by `/64`. Forwarded `Host` and scheme headers are never trusted: terminate TLS on the private reverse proxy and have it set `X-Forwarded-For` itself (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+
+The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in upper case) holds:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `trusted_proxies` | none | Comma-separated (TOML: array) IPs or CIDRs of proxies allowed to set `X-Forwarded-For`; CIDRs with host bits (`10.0.0.1/8`) are rejected. |
+| `staff_origin` | unset | Origin of the private staff API. Needs its own hostname (not just another port, even on loopback: `127.0.0.1` vs `localhost`), no credentials or path, and HTTPS unless `development` is true and the host is loopback. |
+| `development` | `false` | Allows an HTTP loopback `staff_origin`. |
+| `attribution_days` | `7` | Days to keep upload attribution; `0` disables it (maximum `3650`). |
+| `login_attempts`, `login_window_minutes`, `account_login_attempts` | `10`, `15`, `10` | Failed staff sign-ins allowed per client and per account in each window. Successful sign-ins do not count. |
+| `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
+| `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
+| `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
+
+Compose passes these settings (except `development`) through when they are set in the shell or `.env`. Leave one unset to keep its default; a number set to an empty value is rejected at startup.
+
+## Staff API and CLI
+
+Named staff inspect and restrict uploads through a private API on the internal listener, and `0x0 staff` is its client. The API stays disabled until `staff_origin` is set; restrictions already in place are enforced either way.
+
+### Host separation, TLS and proxy trust
+
+- Give the staff origin its own hostname, never the public one, and reach it only over a private network or VPN.
+- Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API rejects any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
+- Never route the public hostname to the admin port.
+- Keep the proxy's access log: the app does not record failed sign-ins, so this is where password guessing shows (`POST /api/v1/sessions` answered `401` or `429`).
+- The `log_format` below covers only the access log: nginx's error log still records full request lines, link IDs included.
+
+```nginx
+# Goes in the http context, outside server {}. $uri has no query string, so no link IDs.
+log_format staff '$remote_addr [$time_local] $request_method $uri $status';
+
+server {
+    listen 443 ssl;
+    server_name staff.internal.example;
+    ssl_certificate /etc/nginx/staff.pem;
+    ssl_certificate_key /etc/nginx/staff.key;
+    access_log /var/log/nginx/staff.access.log staff;
+    location /api/v1/ {
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:8082;
+    }
+}
+```
+
+```bash
+export ACCESS_STAFF_ORIGIN=https://staff.internal.example
+export ACCESS_TRUSTED_PROXIES=172.18.0.1   # the address the app sees the proxy connect from
+docker compose up -d
+```
+
+### Bootstrap the first administrator
+
+Bootstrap is the only staff command that talks to the database. It works once, on an installation with no accounts; there is no default password.
+
+```bash
+docker compose run --rm -T app staff bootstrap --name admin --password-stdin < admin-password
+# natively: DATABASE_URL_FILE=/path/to/url 0x0 staff bootstrap --name admin --password-stdin
+```
+
+### Using the CLI
+
+The CLI needs no server configuration or database. Set the origin and account with `--endpoint`/`STAFF_ENDPOINT` and `--login`/`STAFF_LOGIN`, and add `--ca-cert`/`STAFF_CA_CERT` for a private certificate authority. It accepts `https://` only, verifies certificates, follows no redirects and ignores proxy environment variables. It prompts for passwords without echo, or reads them from standard input with `--password-stdin` (one per line: yours, then a new account password, then any confirmation). No password or token is ever an argument, and none is stored. Each invocation signs in, runs one command and ends its session. Only failed sign-ins count against the login limits: with the defaults, 10 failures in 15 minutes from one client address or for one account get `429`, even with the right password, until the window ends. An attempt counts while it is being checked, so more than 10 sign-ins at the same instant are also refused.
+
+```bash
+export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
+0x0 staff account create alice --role moderator
+0x0 staff account list
+0x0 staff account update <id> --enabled false        # or --role, --reset-password
+0x0 staff token issue backup --output-file ./token   # new 0600 file; a terminal also works
+0x0 staff token list
+0x0 staff token revoke <id>
+0x0 staff file list
+0x0 staff file find https://files.example/<id><ext>  # or just <id><ext>
+0x0 staff file inspect <subject>
+0x0 staff action preview quarantine --reason abuse --subject <subject>
+0x0 staff action apply ban --reason malware --subject <subject> --subject <subject>
+0x0 staff action apply restore --reason false_positive --restriction <id>
+0x0 staff network block 203.0.113.0/24 --duration-seconds 86400
+0x0 staff network list
+0x0 staff network links <id>
+0x0 staff action preview quarantine --reason spam --network <id>
+0x0 staff network unblock <id>
+0x0 staff audit --limit 50
+0x0 staff action apply purge --reason copyright --subject <subject>
+0x0 staff purge status <subject>
+0x0 staff purge retry <subject>
+```
+
+`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
+
+Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+
+A hold keeps stored bytes from cleanup and purge until its deadline, and `set_hold` can only extend it. To undo a mistyped one, an Admin ends it early:
+
+```bash
+0x0 staff action apply release_hold --reason operator_request --subject <uuid>
+```
+
+It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once (a purge is still refused while an operation on the bytes is in progress), and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
+
+### Roles and revocation
+
+| Role | May |
+| --- | --- |
+| Admin | Everything, including accounts, fetch tokens, purge and releasing holds |
+| Moderator | Find, list and inspect files, preview and apply actions other than purge and releasing holds (and not lifting the ban on purged content), manage network bans, read audit |
+
+Disabling an account, changing its role or password, or `token revoke` takes effect on every replica at once; sessions also expire after 8 hours. The last enabled administrator cannot be disabled or demoted. Fetch tokens are only for later fetch features and are never accepted as staff credentials.
+
+### Limit defaults, rotation and restarts
+
+The defaults in the table under [access settings](#client-addresses-and-access-settings) are proposals; tune them to your deployment. Also fixed: 8-hour sessions, 24-hour rotation of the keys used to group clients for throttling, 64 concurrent uploads and 8 concurrent costly jobs across all replicas. Rate state lives in unlogged PostgreSQL tables shared by all replicas. Restarting a replica does not reset it, and a crashed replica's concurrency slots free up when their 60-second lease expires. A PostgreSQL crash (not a clean restart) empties these tables, so every budget starts over.
+
+### Attribution privacy and retention
+
+After `attribution_days` (default 7) an upload's client address is no longer disclosed to anyone. That cutoff does not delete the row: physical removal happens only when you run the scrub, so schedule it externally (cron, systemd timer) until v0.5, with the same `attribution_days` as the server.
+
+```bash
+docker compose run --rm scrub-attribution
+# natively: DATABASE_URL_FILE=/path/to/url 0x0 maintenance scrub-attribution
+```
+
+It needs database credentials only, so it is limited to whoever holds them. Scrubbing cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
+
+### v0.4 limits
+
+- A purge takes at least 15 minutes to complete and, until v0.5, advances only when someone runs apply, `purge status` or `purge retry`. Downloads are refused from the moment it is applied.
+- An interrupted upload of purged bytes can leave a private copy, even after the purge reports `complete`; `purge retry` removes it.
+- An upload interrupted before its digest is recorded waits for v0.5 cleanup.
+- An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
+- Network bulk previews cover at most 100 links at a time.
 
 ## Storage, Permissions, and Media Isolation
 

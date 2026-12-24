@@ -7,6 +7,7 @@ use axum::{
 use zero_host::{
     catalog::Resolved,
     csv::{CsvCache, CsvError, CsvIndex, CsvQuery},
+    limits::{Class, LimitError, RateKey},
 };
 
 use super::{
@@ -15,6 +16,7 @@ use super::{
 };
 use crate::http::{
     PublicState,
+    client::ClientIp,
     errors::{PublicError, Surface},
     headers,
 };
@@ -145,35 +147,95 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
 
     let etag = headers::etag(&resolved.cache_version, Surface::Csv, &query.etag_variant());
 
-    // Step 4: Look up opaque generation/revision cache; on miss acquire one of
-    // the 2 per-worker indexer permits before reading object bytes.
-    let index = match cache.get(&resolved.cache_version, resolved.facts.revision) {
+    // Step 4: Look up opaque generation/revision cache; only on cache miss reserve
+    // a shared ExpensiveWork permit and acquire a per-worker indexer permit.
+    let index = match cache.get(resolved.generation(), resolved.facts.revision) {
         Some(index) => index,
         None => {
-            let Some(_permit) = cache.try_acquire_indexer() else {
-                return error_response(
-                    PublicError::Unavailable("csv indexer busy", BUSY_RETRY_AFTER_SECS),
-                    accept,
-                    Surface::Csv,
-                    is_head,
-                );
+            let Some(&ClientIp(ip)) = head.extensions.get::<ClientIp>() else {
+                return error_response(PublicError::Integrity, accept, Surface::Csv, is_head);
             };
-            let opened = match state.catalog.open_resolved(&resolved, None).await {
-                Ok(opened) => opened,
-                Err(err) => return map_catalog_error(err, accept, Surface::Csv, is_head),
-            };
-            let built = match CsvIndex::build(
-                opened.stream,
-                cache.scratch_root(),
-                state.settings.max_bytes,
-            )
-            .await
+            let work_permit = match state
+                .limiter
+                .reserve(RateKey::client(ip), Class::ExpensiveWork)
+                .await
             {
-                Ok(built) => std::sync::Arc::new(built),
-                Err(err) => return map_csv_error(err, accept, is_head),
+                Ok(permit) => permit,
+                Err(LimitError::ClientRateLimited { retry_after_secs }) => {
+                    return error_response(
+                        PublicError::RateLimited("too many requests", retry_after_secs),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
+                Err(LimitError::GlobalSaturated { retry_after_secs }) => {
+                    return error_response(
+                        PublicError::Unavailable("csv indexer busy", retry_after_secs),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
+                Err(LimitError::Unavailable) => {
+                    return error_response(
+                        PublicError::Unavailable(
+                            "service temporarily unavailable",
+                            BUSY_RETRY_AFTER_SECS,
+                        ),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    );
+                }
             };
+
+            let built_res = async {
+                let Some(_permit) = cache.try_acquire_indexer() else {
+                    return Err(error_response(
+                        PublicError::Unavailable("csv indexer busy", BUSY_RETRY_AFTER_SECS),
+                        accept,
+                        Surface::Csv,
+                        is_head,
+                    ));
+                };
+                let opened = match state.catalog.open_resolved(&resolved, None).await {
+                    Ok(opened) => opened,
+                    Err(err) => return Err(map_catalog_error(err, accept, Surface::Csv, is_head)),
+                };
+                match CsvIndex::build(
+                    opened.stream,
+                    cache.scratch_root(),
+                    state.settings.max_bytes,
+                )
+                .await
+                {
+                    Ok(built) => Ok(std::sync::Arc::new(built)),
+                    Err(err) => {
+                        if !matches!(
+                            err,
+                            CsvError::Restricted | CsvError::NotFound | CsvError::Integrity
+                        ) && let Err(auth_err) = state.catalog.verify_resolved(&resolved).await
+                        {
+                            return Err(map_catalog_error(auth_err, accept, Surface::Csv, is_head));
+                        }
+                        Err(map_csv_error(err, accept, is_head))
+                    }
+                }
+            }
+            .await;
+
+            let _ = work_permit.release().await;
+            let built = match built_res {
+                Ok(built) => built,
+                Err(resp) => return resp,
+            };
+            // Reauthorize after indexing and permit release before inserting into cache.
+            if let Err(err) = state.catalog.verify_resolved(&resolved).await {
+                return map_catalog_error(err, accept, Surface::Csv, is_head);
+            }
             cache.insert(
-                resolved.cache_version.clone(),
+                resolved.generation(),
                 resolved.facts.revision,
                 std::sync::Arc::clone(&built),
             );
@@ -185,6 +247,7 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
     // index validity, and backing object existence/size check.
     if headers::if_none_match(headers.get(header::IF_NONE_MATCH), &etag) {
         if let Err(err) = state.catalog.verify_resolved(&resolved).await {
+            cache.remove(resolved.generation(), resolved.facts.revision);
             return map_catalog_error(err, accept, Surface::Csv, is_head);
         }
         return not_modified(etag);
@@ -193,7 +256,15 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
     // Step 6: Seek directly to target row(s) span and encode bounded JSON.
     let json = match index.read(query, &resolved, &state.catalog).await {
         Ok(json) => json,
-        Err(err) => return map_csv_error(err, accept, is_head),
+        Err(err) => {
+            if matches!(
+                err,
+                CsvError::Restricted | CsvError::NotFound | CsvError::Integrity
+            ) {
+                cache.remove(resolved.generation(), resolved.facts.revision);
+            }
+            return map_csv_error(err, accept, is_head);
+        }
     };
 
     let content_len = json.len();
@@ -227,7 +298,7 @@ fn map_csv_error(error: CsvError, accept: Option<&HeaderValue>, is_head: bool) -
         CsvError::Restricted => PublicError::Restricted,
         CsvError::NotFound => PublicError::NotFound,
         CsvError::Unavailable => {
-            PublicError::Unavailable("service temporarily unavailable", BUSY_RETRY_AFTER_SECS)
+            PublicError::Unavailable("service temporarily unavailable", super::RETRY_AFTER_SECS)
         }
         CsvError::Integrity => PublicError::Integrity,
     };

@@ -23,7 +23,7 @@ use zero_host::{
 
 use crate::{
     config::{PublicSettings, StorageSettings},
-    http::{PublicState, files::csv, public},
+    http::{PublicState, files::csv, public_for_test},
 };
 
 fn test_settings(root: std::path::PathBuf, scratch: std::path::PathBuf) -> Arc<PublicSettings> {
@@ -95,7 +95,7 @@ fn extract_csp_nonce(csp: &str) -> String {
 #[sqlx::test]
 async fn csv_http_grid_csp_and_isolation_from_text_markdown(pool: PgPool) {
     let (_dir, catalog, settings) = setup(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     let csv_link = publish_with_facts(
         &catalog,
@@ -217,7 +217,7 @@ async fn csv_http_grid_csp_and_isolation_from_text_markdown(pool: PgPool) {
 async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPool) {
     let (_dir, catalog, settings) = setup(&pool).await;
     let state = PublicState::for_test(catalog.clone(), settings.clone());
-    let app = public(state.clone());
+    let app = public_for_test(state.clone());
 
     let csv_link = publish_with_facts(
         &catalog,
@@ -439,7 +439,10 @@ async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPo
         ))
         .body(Body::empty())
         .unwrap();
-    let (busy_parts, _) = busy_req.into_parts();
+    let (mut busy_parts, _) = busy_req.into_parts();
+    busy_parts
+        .extensions
+        .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
     let busy_resp = csv::serve(
         &state,
         &busy_cache,
@@ -459,7 +462,10 @@ async fn csv_http_errors_etag_head_and_auth_before_cache_or_semaphore(pool: PgPo
         .uri(&tile_uri)
         .body(Body::empty())
         .unwrap();
-    let (rev_busy_parts, _) = rev_busy_req.into_parts();
+    let (mut rev_busy_parts, _) = rev_busy_req.into_parts();
+    rev_busy_parts
+        .extensions
+        .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
     let rev_busy_resp = csv::serve(
         &state,
         &busy_cache,
@@ -642,7 +648,7 @@ async fn csv_http_cache_replacement_on_generation_change_and_mock_s3(pool: PgPoo
     let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     // Publish initial generation and warm cache.
     let mut csv_v1 = Vec::new();
@@ -720,7 +726,7 @@ async fn csv_http_cache_replacement_on_generation_change_and_mock_s3(pool: PgPoo
 #[sqlx::test]
 async fn csv_html_shell_verifies_backing_object(pool: PgPool) {
     let (dir, catalog, settings) = setup(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     let link = publish_with_facts(
         &catalog,
@@ -922,7 +928,7 @@ async fn csv_read_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
         .unwrap();
         let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
         let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
-        let app = public(PublicState::for_test(catalog, settings));
+        let app = public_for_test(PublicState::for_test(catalog, settings));
 
         let generation = uuid::Uuid::new_v4();
         let mut id = uuid::Uuid::new_v4().simple().to_string();
@@ -1048,4 +1054,281 @@ async fn csv_read_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
         );
         s3_server.abort();
     }
+}
+
+#[sqlx::test]
+async fn denial_matrix_csv_cache_reauth_and_304_eviction(pool: PgPool) {
+    use sqlx::postgres::PgPoolOptions;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    let payload = b"colA,colB\nsecret_csv_val,2\n";
+    let mid_stream = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let pause_get = Arc::new(AtomicBool::new(false));
+    let head_entered = Arc::new(Notify::new());
+    let head_resume = Arc::new(Notify::new());
+    let pause_head = Arc::new(AtomicBool::new(false));
+
+    let mid_srv = Arc::clone(&mid_stream);
+    let res_srv = Arc::clone(&resume);
+    let pget_srv = Arc::clone(&pause_get);
+    let hent_srv = Arc::clone(&head_entered);
+    let hres_srv = Arc::clone(&head_resume);
+    let phead_srv = Arc::clone(&pause_head);
+
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", s3_listener.local_addr().unwrap());
+    let s3_server = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |req: Request<Body>| {
+            let mid = Arc::clone(&mid_srv);
+            let res = Arc::clone(&res_srv);
+            let pget = Arc::clone(&pget_srv);
+            let hent = Arc::clone(&hent_srv);
+            let hres = Arc::clone(&hres_srv);
+            let phead = Arc::clone(&phead_srv);
+            async move {
+                if req.method() == Method::HEAD {
+                    if phead.swap(false, Ordering::SeqCst) {
+                        hent.notify_one();
+                        hres.notified().await;
+                    }
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                let content_range = format!("bytes 0-{}/{}", payload.len() - 1, payload.len());
+                if !pget.swap(false, Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(header::CONTENT_RANGE, content_range)
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(payload.to_vec()))
+                        .unwrap();
+                }
+                let split = payload.len() / 2;
+                let body = stream::unfold(0u8, move |step| {
+                    let mid = Arc::clone(&mid);
+                    let res = Arc::clone(&res);
+                    async move {
+                        match step {
+                            0 => Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from_static(&payload[..split])),
+                                1,
+                            )),
+                            1 => {
+                                mid.notify_one();
+                                res.notified().await;
+                                Some((
+                                    Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                                        &payload[split..],
+                                    )),
+                                    2,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_LENGTH, payload.len().to_string())
+                    .header(header::CONTENT_RANGE, content_range)
+                    .header(header::ETAG, "\"mock-etag\"")
+                    .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }
+        }));
+        axum::serve(s3_listener, app).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::s3(
+        AmazonS3Builder::new()
+            .with_endpoint(&endpoint)
+            .with_bucket_name("test-bucket")
+            .with_disable_bulk_delete(true)
+            .with_region("us-east-1")
+            .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(5)))
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            }),
+    )
+    .unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
+    let state = PublicState::for_test(catalog, settings.clone());
+    let other_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let generation = uuid::Uuid::new_v4();
+    let mut id = uuid::Uuid::new_v4().simple().to_string();
+    id.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    let mut digest32 = [0u8; 32];
+    digest32[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    digest32[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    sqlx::query("INSERT INTO fhost.payloads (digest, size, kind) VALUES ($1, $2, 'text')")
+        .bind(digest32.as_slice())
+        .bind(payload.len() as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generations (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+         VALUES ($1, 'private/' || $1::text, 'ordinary', 'present', $4, clock_timestamp() + interval '1 hour', $2, $3)",
+    )
+    .bind(generation)
+    .bind(digest32.as_slice())
+    .bind(payload.len() as i64)
+    .bind(uuid::Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE fhost.payloads SET generation = $1 WHERE digest = $2")
+        .bind(generation)
+        .bind(digest32.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts (generation, revision, byte_kind, byte_class)
+         VALUES ($1, 1, 'text', 'text')",
+    )
+    .bind(generation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.links (id, extension, digest, canonical_name, state)
+         VALUES ($1, '.csv', $2, 'data.csv', 'active')",
+    )
+    .bind(&id)
+    .bind(digest32.as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let cache = CsvCache::new(settings.scratch_dir().to_path_buf());
+    let path = format!("{id}.csv");
+
+    // 1. Cold cache miss restricted mid-build must return 451 AND NOT insert into CsvCache!
+    pause_get.store(true, Ordering::SeqCst);
+    let state_clone = state.clone();
+    let cache_ref = Arc::new(cache);
+    let cache_task = Arc::clone(&cache_ref);
+    let path_task = path.clone();
+    let miss_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/csv/{path_task}?rb=0&cb=0"))
+            .body(Body::empty())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        parts
+            .extensions
+            .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
+        csv::serve(&state_clone, &cache_task, &path_task, parts).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), mid_stream.notified())
+        .await
+        .expect("csv build stream never paused");
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    resume.notify_one();
+
+    let miss_resp = miss_task.await.unwrap();
+    assert_eq!(
+        miss_resp.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert_eq!(
+        cache_ref.entry_count(),
+        0,
+        "restricted link must NOT be inserted into CsvCache"
+    );
+
+    // Restore link and warm cache, capturing ETag.
+    sqlx::query("UPDATE fhost.links SET restricted = false WHERE id = $1")
+        .bind(&id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/csv/{path}?rb=0&cb=0"))
+        .body(Body::empty())
+        .unwrap();
+    let (mut parts, _) = req.into_parts();
+    parts
+        .extensions
+        .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
+    let warm_resp = csv::serve(&state, &cache_ref, &path, parts).await;
+    assert_eq!(warm_resp.status(), StatusCode::OK);
+    assert_eq!(cache_ref.entry_count(), 1);
+    let etag = warm_resp.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Warm cache hit with If-None-Match restricted during HEAD verify_resolved
+    // MUST return 451 AND evict the cached CsvIndex!
+    pause_head.store(true, Ordering::SeqCst);
+    let state_clone2 = state.clone();
+    let cache_task2 = Arc::clone(&cache_ref);
+    let path_task2 = path.clone();
+    let etag_task = etag.clone();
+    let inm_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/csv/{path_task2}?rb=0&cb=0"))
+            .header(header::IF_NONE_MATCH, etag_task)
+            .body(Body::empty())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        parts
+            .extensions
+            .insert(crate::http::client::ClientIp(crate::http::TEST_PEER.ip()));
+        csv::serve(&state_clone2, &cache_task2, &path_task2, parts).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), head_entered.notified())
+        .await
+        .expect("csv 304 HEAD never paused");
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    head_resume.notify_one();
+
+    let inm_resp = inm_task.await.unwrap();
+    assert_eq!(inm_resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert!(inm_resp.headers().get(header::ETAG).is_none());
+    assert_eq!(
+        cache_ref.entry_count(),
+        0,
+        "stale CsvIndex must be evicted when verification fails on 304"
+    );
+
+    s3_server.abort();
 }

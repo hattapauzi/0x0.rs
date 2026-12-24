@@ -88,6 +88,10 @@ export async function spawnServer(extraEnv: Record<string, string> = {}): Promis
 
   const env: NodeJS.ProcessEnv = {
     DATABASE_URL: databaseUrl,
+    // Hourly upload counters persist in the shared database, so the default
+    // limits would make reruns within the hour fail with 429.
+    ACCESS_UPLOAD_STARTS_PER_HOUR: '1000000',
+    ACCESS_UPLOAD_BYTES_PER_HOUR: String(1024 ** 4),
     ...extraEnv,
   };
 

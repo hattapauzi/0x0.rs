@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use axum::http::HeaderValue;
+use axum::http::{HeaderMap, HeaderValue, header};
 use sha2::{Digest, Sha256};
 
 use super::errors::Surface;
@@ -167,6 +167,21 @@ pub fn if_none_match(header: Option<&HeaderValue>, target: &HeaderValue) -> bool
     }
     let target_tag = strip_weak(target_str);
     split_etags(trimmed).any(|candidate| strip_weak(candidate) == target_tag)
+}
+
+/// Evaluate `Range` gated by strong `If-Range` comparison against `etag`.
+pub fn evaluate_range(
+    headers: &HeaderMap,
+    etag: &HeaderValue,
+    size: u64,
+) -> Result<Option<Range<u64>>, RangeError> {
+    let Some(range_header) = headers.get(header::RANGE) else {
+        return Ok(None);
+    };
+    if !if_range_matches(headers.get(header::IF_RANGE), etag) {
+        return Ok(None);
+    }
+    single_range(range_header.as_bytes(), size)
 }
 
 /// Strong comparison per RFC 9110 §13.1.5 for `If-Range`.

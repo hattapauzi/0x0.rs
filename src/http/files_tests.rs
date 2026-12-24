@@ -28,7 +28,7 @@ use crate::{
         PublicState,
         errors::{PublicError, Surface},
         headers::{self, RangeError},
-        public,
+        public_for_test,
     },
 };
 
@@ -355,7 +355,7 @@ async fn stream_failure_after_headers_terminates_without_error_body(pool: PgPool
         },
     };
     let state = PublicState::for_test(catalog, Arc::new(settings));
-    let app = public(state);
+    let app = public_for_test(state);
 
     // First call succeeds cleanly.
     let ok = app
@@ -439,7 +439,7 @@ async fn canonical_ignores_range_and_health_paths_stay_404_all_methods(pool: PgP
             scratch: dir.path().join("scratch"),
         },
     };
-    let app = public(PublicState::for_test(catalog, Arc::new(settings)));
+    let app = public_for_test(PublicState::for_test(catalog, Arc::new(settings)));
 
     // Canonical surface emits Accept-Ranges: none and serves full 200.
     let resp = app
@@ -478,4 +478,1465 @@ async fn canonical_ignores_range_and_health_paths_stay_404_all_methods(pool: PgP
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {path}");
         }
     }
+}
+
+#[sqlx::test]
+async fn denial_matrix(pool: PgPool) {
+    Box::pin(denial_matrix_impl(pool)).await;
+}
+
+async fn denial_matrix_impl(pool: PgPool) {
+    use std::{collections::HashMap, process::Command, sync::Mutex, time::Duration};
+
+    use axum::{extract::State, http::HeaderMap, routing::get};
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use sqlx::postgres::PgPoolOptions;
+    use tokio::sync::Notify;
+    use zero_host::{
+        catalog::{Action, ByteClass, FileFacts, Link, MediaFacts},
+        limits::{LimitConfig, Limiter},
+        media::{self, sandbox::SandboxConfig},
+        staff::{AuditReason, Role, Secret, Staff},
+    };
+
+    #[derive(Default)]
+    struct Barrier {
+        armed: std::sync::atomic::AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl Barrier {
+        fn arm(&self) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        async fn wait_and_pause(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockBarrierS3 {
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        head_barrier: Arc<Barrier>,
+        get_barrier: Arc<Barrier>,
+    }
+
+    async fn handle_obj(
+        State(mock): State<MockBarrierS3>,
+        method: Method,
+        headers: HeaderMap,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                mock.head_barrier.wait_and_pause().await;
+                match mock.objects.lock().unwrap().get(&key) {
+                    Some(d) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, d.len().to_string())
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap(),
+                    None => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap(),
+                }
+            }
+            Method::GET => {
+                mock.get_barrier.wait_and_pause().await;
+                let objs = mock.objects.lock().unwrap();
+                let Some(d) = objs.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                if let Some(spec) = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                {
+                    let (a, b) = spec.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = if b.is_empty() {
+                        d.len() - 1
+                    } else {
+                        b.parse::<usize>().unwrap().min(d.len() - 1)
+                    };
+                    let slice = d[start..=end].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", d.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(slice))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, d.len().to_string())
+                        .header(header::ETAG, "\"mock-etag\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(d.clone()))
+                        .unwrap()
+                }
+            }
+            Method::PUT => {
+                mock.objects.lock().unwrap().insert(key, body.to_vec());
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, "\"mock-etag\"")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            Method::DELETE => {
+                mock.objects.lock().unwrap().remove(&key);
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    async fn handle_mp(
+        State(mock): State<MockBarrierS3>,
+        method: Method,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        body: Bytes,
+    ) -> Response {
+        let q = query.unwrap_or_default();
+        if method == Method::POST && q.contains("uploads") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::POST && q.contains("uploadId=") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><ETag>\"mock-etag\"</ETag></CompleteMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::PUT && q.contains("partNumber=") {
+            mock.objects
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .extend_from_slice(&body);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ETAG, "\"mock-etag\"")
+                .body(Body::empty())
+                .unwrap();
+        }
+        handle_obj(
+            State(mock),
+            method,
+            HeaderMap::new(),
+            axum::extract::Path(key),
+            body,
+        )
+        .await
+    }
+
+    fn build_store(endpoint: &str) -> Store {
+        Store::s3(
+            AmazonS3Builder::new()
+                .with_endpoint(endpoint)
+                .with_bucket_name("b")
+                .with_disable_bulk_delete(true)
+                .with_region("us-east-1")
+                .with_client_options(ClientOptions::new().with_timeout(Duration::from_secs(5)))
+                .with_allow_http(true)
+                .with_skip_signature(true)
+                .with_retry(RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                }),
+        )
+        .unwrap()
+    }
+
+    async fn publish_facts(
+        catalog: &Catalog,
+        bytes: Vec<u8>,
+        filename: &str,
+        ext: &str,
+        facts: FileFacts,
+    ) -> Link {
+        let staged = catalog
+            .stage(stream::iter([Ok(Bytes::from(bytes))]).boxed())
+            .await
+            .unwrap();
+        catalog.save_staged_facts(&staged, &facts).await.unwrap();
+        catalog
+            .publish_inspected(
+                staged,
+                CanonicalName::new(filename, ext),
+                facts,
+                Retention::Fixed { days: 7 },
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_451(
+        resp: Response,
+        is_head: bool,
+        file_size: Option<usize>,
+        markers: &[&str],
+        label: &str,
+    ) {
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "expected 451 for {label}, got {}",
+            resp.status()
+        );
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{label}");
+        assert!(resp.headers().get(header::ETAG).is_none(), "{label}");
+        assert!(
+            resp.headers().get(header::CONTENT_RANGE).is_none(),
+            "{label}"
+        );
+        assert!(
+            resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
+            "{label}"
+        );
+        if let Some(sz) = file_size {
+            assert_ne!(
+                resp.headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()),
+                Some(sz.to_string().as_str()),
+                "leaked file size in Content-Length for {label}"
+            );
+        }
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        if is_head {
+            assert!(body.is_empty(), "HEAD 451 must have empty body for {label}");
+        } else {
+            let text = String::from_utf8_lossy(&body);
+            for marker in markers {
+                assert!(
+                    !text.contains(marker),
+                    "leaked marker {marker:?} in 451 body for {label}: {text}"
+                );
+            }
+            if let Some(sz) = file_size {
+                assert!(
+                    !text.contains(&sz.to_string()),
+                    "leaked file size {sz} in 451 body for {label}: {text}"
+                );
+            }
+        }
+    }
+
+    async fn assert_404(resp: Response, is_head: bool, label: &str) {
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{label}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{label}");
+        assert!(resp.headers().get(header::ETAG).is_none(), "{label}");
+        assert!(
+            resp.headers().get(header::CONTENT_RANGE).is_none(),
+            "{label}"
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        if is_head {
+            assert!(body.is_empty(), "{label}");
+        }
+    }
+
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for &(k, v) in extra_headers {
+            builder = builder.header(k, v);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    let mock = MockBarrierS3::default();
+    let s3_router = Router::new()
+        .route(
+            "/{*key}",
+            get(handle_obj)
+                .head(handle_obj)
+                .delete(handle_obj)
+                .put(handle_mp)
+                .post(handle_mp),
+        )
+        .fallback(any(|| async { StatusCode::NOT_FOUND }))
+        .with_state(mock.clone());
+    let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", s3_listener.local_addr().unwrap());
+    let s3_task = tokio::spawn(async move { axum::serve(s3_listener, s3_router).await.unwrap() });
+
+    let other_pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let replica_b_pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let scratch_a = dir_a.path().join("scratch");
+    let scratch_b = dir_b.path().join("scratch");
+    std::fs::create_dir_all(&scratch_a).unwrap();
+    std::fs::create_dir_all(&scratch_b).unwrap();
+
+    let catalog_a = Catalog::new(pool.clone(), build_store(&endpoint), Limits::default()).unwrap();
+    let catalog_b = Catalog::new(
+        replica_b_pool.clone(),
+        build_store(&endpoint),
+        Limits::default(),
+    )
+    .unwrap();
+    let mod_catalog = Catalog::new(
+        other_pool.clone(),
+        build_store(&endpoint),
+        Limits::default(),
+    )
+    .unwrap();
+
+    let settings_a = Arc::new(PublicSettings {
+        origin: "http://replica-a.test".into(),
+        ui: true,
+        max_bytes: 536_870_912,
+        retention: Retention::default(),
+        storage: StorageSettings::Local {
+            root: dir_a.path().join("data"),
+            scratch: scratch_a.clone(),
+        },
+    });
+    let settings_b = Arc::new(PublicSettings {
+        origin: "http://replica-b.test".into(),
+        ui: true,
+        max_bytes: 536_870_912,
+        retention: Retention::default(),
+        storage: StorageSettings::Local {
+            root: dir_b.path().join("data"),
+            scratch: scratch_b.clone(),
+        },
+    });
+    std::fs::create_dir_all(dir_a.path().join("data")).unwrap();
+    std::fs::create_dir_all(dir_b.path().join("data")).unwrap();
+
+    let app_a = public_for_test(PublicState::for_test(catalog_a.clone(), settings_a));
+    let app_b = public_for_test(PublicState::for_test(catalog_b.clone(), settings_b));
+
+    // Bootstrap staff moderator on other_pool.
+    let staff = Staff::new(other_pool.clone());
+    staff
+        .bootstrap("admin", Secret::new("admin-secret-123".into()))
+        .await
+        .unwrap();
+    let limiter = Limiter::new(other_pool.clone(), LimitConfig::default());
+    let admin_login = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "admin",
+            Secret::new("admin-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    staff
+        .create_account(
+            &admin_login.principal,
+            "mod1",
+            Role::Moderator,
+            Secret::new("mod-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    let mod_login = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "mod1",
+            Secret::new("mod-secret-123".into()),
+        )
+        .await
+        .unwrap();
+    let moderator = mod_login.principal;
+
+    let text_facts = FileFacts {
+        kind: ByteKind::Text,
+        class: ByteClass::Text,
+        revision: Some(1),
+        media: None,
+    };
+
+    // Publish all representations (every payload >= 256 bytes so error lengths never collide).
+    let txt_bytes = format!("SECRET_TXT_MARKER_{}\n", "x".repeat(260)).into_bytes();
+    let txt_len = txt_bytes.len();
+    let txt_link = publish_facts(
+        &catalog_a,
+        txt_bytes,
+        "secret_note.txt",
+        ".txt",
+        text_facts.clone(),
+    )
+    .await;
+
+    let md_bytes = format!("# SECRET_MD_MARKER\n\n{}\n", "m".repeat(260)).into_bytes();
+    let md_len = md_bytes.len();
+    let md_link = publish_facts(
+        &catalog_a,
+        md_bytes,
+        "secret_doc.md",
+        ".md",
+        text_facts.clone(),
+    )
+    .await;
+
+    let mmd_bytes = format!(
+        "flowchart TD\nSECRET_MMD_NODE-->DONE\n%% {}\n",
+        "d".repeat(260)
+    )
+    .into_bytes();
+    let mmd_len = mmd_bytes.len();
+    let mmd_link = publish_facts(
+        &catalog_a,
+        mmd_bytes,
+        "secret_diag.mmd",
+        ".mmd",
+        text_facts.clone(),
+    )
+    .await;
+
+    let bin_bytes = format!("SECRET_BIN_MARKER_{}", "b".repeat(280)).into_bytes();
+    let bin_len = bin_bytes.len();
+    let bin_link = publish_facts(
+        &catalog_a,
+        bin_bytes.clone(),
+        "secret_archive.bin",
+        ".bin",
+        FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Binary,
+            revision: Some(1),
+            media: None,
+        },
+    )
+    .await;
+    let bin_alias = publish_facts(
+        &catalog_a,
+        bin_bytes,
+        "other_alias_name.bin",
+        ".bin",
+        FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Binary,
+            revision: Some(1),
+            media: None,
+        },
+    )
+    .await;
+
+    let png_bytes = {
+        let img = RgbaImage::from_fn(48, 48, |x, y| Rgba([x as u8, y as u8, 200, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    };
+    let png_len = png_bytes.len();
+    assert!(png_len > 256);
+    let png_link = publish_facts(
+        &catalog_a,
+        png_bytes,
+        "secret_pic.png",
+        ".png",
+        FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Format("png".into()),
+            revision: Some(1),
+            media: Some(MediaFacts::Image {
+                width: 48,
+                height: 48,
+            }),
+        },
+    )
+    .await;
+
+    let mp4_bytes = {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("sample.mp4");
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x48:rate=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&out)
+            .status()
+            .expect("host ffmpeg required");
+        assert!(status.success());
+        std::fs::read(&out).unwrap()
+    };
+    let mp4_len = mp4_bytes.len();
+    assert!(mp4_len > 256);
+    let mp4_staged = catalog_a
+        .stage(stream::iter([Ok(Bytes::from(mp4_bytes.clone()))]).boxed())
+        .await
+        .unwrap();
+    let mut mp4_scratch = zero_host::storage::Scratch::materialize(
+        &scratch_a,
+        stream::iter([Ok(Bytes::from(mp4_bytes))]).boxed(),
+        64 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let mp4_media = media::validate_with(
+        &mut mp4_scratch,
+        &FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Format("mp4".into()),
+            revision: Some(1),
+            media: None,
+        },
+        &SandboxConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mp4_facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("mp4".into()),
+        revision: Some(1),
+        media: Some(mp4_media),
+    };
+    catalog_a
+        .save_staged_facts(&mp4_staged, &mp4_facts)
+        .await
+        .unwrap();
+    let mp4_link = catalog_a
+        .publish_inspected(
+            mp4_staged,
+            CanonicalName::new("secret_clip.mp4", ".mp4"),
+            mp4_facts,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap();
+
+    let csv_bytes = format!("colA,colB\nSECRET_CSV_CELL,{}\n", "c".repeat(260)).into_bytes();
+    let csv_len = csv_bytes.len();
+    let csv_link =
+        publish_facts(&catalog_a, csv_bytes, "secret_grid.csv", ".csv", text_facts).await;
+
+    // Helper to prime both replicas and return captured ETags.
+    struct Primed {
+        bin_dl_etag: String,
+        bin_canon_etag: String,
+        raw_png_etag: String,
+        raw_mp4_etag: String,
+        poster_bare_etag: String,
+        poster_jpg_etag: String,
+        poster_len: usize,
+        csv_tile_etag: String,
+        csv_cell_etag: String,
+    }
+
+    struct TestLinks<'a> {
+        txt: &'a Link,
+        md: &'a Link,
+        mmd: &'a Link,
+        bin: &'a Link,
+        png: &'a Link,
+        mp4: &'a Link,
+        csv: &'a Link,
+    }
+
+    async fn prime_all(app_a: &Router, app_b: &Router, links: &TestLinks<'_>) -> Primed {
+        let mut etags = HashMap::new();
+        let mut poster_len = 0;
+        for (idx, app) in [app_a, app_b].iter().enumerate() {
+            for path in [
+                format!("/{}{}", links.txt.id, links.txt.extension),
+                format!("/{}{}", links.md.id, links.md.extension),
+                format!("/{}{}", links.mmd.id, links.mmd.extension),
+                format!("/{}{}", links.png.id, links.png.extension),
+                format!("/{}{}", links.mp4.id, links.mp4.extension),
+                format!("/{}{}", links.csv.id, links.csv.extension),
+            ] {
+                let r = send(app, Method::GET, &path, &[("Accept", "text/html")]).await;
+                assert_eq!(r.status(), StatusCode::OK, "replica {idx} prime {path}");
+            }
+            for (k, path) in [
+                (
+                    "bin_dl",
+                    format!("/download/{}{}", links.bin.id, links.bin.extension),
+                ),
+                (
+                    "bin_canon",
+                    format!("/{}{}", links.bin.id, links.bin.extension),
+                ),
+                (
+                    "raw_png",
+                    format!("/raw/{}{}", links.png.id, links.png.extension),
+                ),
+                (
+                    "raw_mp4",
+                    format!("/raw/{}{}", links.mp4.id, links.mp4.extension),
+                ),
+                (
+                    "poster_bare",
+                    format!("/thumb/{}{}", links.mp4.id, links.mp4.extension),
+                ),
+                (
+                    "poster_jpg",
+                    format!("/thumb/{}{}/poster.jpg", links.mp4.id, links.mp4.extension),
+                ),
+                (
+                    "csv_tile",
+                    format!("/csv/{}{}?rb=0&cb=0", links.csv.id, links.csv.extension),
+                ),
+                (
+                    "csv_cell",
+                    format!("/csv/{}{}?r=0&c=0", links.csv.id, links.csv.extension),
+                ),
+            ] {
+                let r = send(app, Method::GET, &path, &[]).await;
+                assert_eq!(r.status(), StatusCode::OK, "replica {idx} prime {path}");
+                let etag = r.headers()[header::ETAG].to_str().unwrap().to_owned();
+                let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+                if k == "poster_jpg" {
+                    poster_len = body.len();
+                }
+                etags.insert(k, etag);
+            }
+        }
+        Primed {
+            bin_dl_etag: etags["bin_dl"].clone(),
+            bin_canon_etag: etags["bin_canon"].clone(),
+            raw_png_etag: etags["raw_png"].clone(),
+            raw_mp4_etag: etags["raw_mp4"].clone(),
+            poster_bare_etag: etags["poster_bare"].clone(),
+            poster_jpg_etag: etags["poster_jpg"].clone(),
+            poster_len,
+            csv_tile_etag: etags["csv_tile"].clone(),
+            csv_cell_etag: etags["csv_cell"].clone(),
+        }
+    }
+
+    let links = TestLinks {
+        txt: &txt_link,
+        md: &md_link,
+        mmd: &mmd_link,
+        bin: &bin_link,
+        png: &png_link,
+        mp4: &mp4_link,
+        csv: &csv_link,
+    };
+    let primed = prime_all(&app_a, &app_b, &links).await;
+
+    type BarrierCase<'a> = (
+        &'a str,
+        &'a Link,
+        Method,
+        String,
+        Vec<(&'a str, &'a str)>,
+        Option<usize>,
+        &'a [&'a str],
+    );
+
+    async fn link_subject(pool: &PgPool, link: &Link) -> uuid::Uuid {
+        sqlx::query_scalar("SELECT subject_id FROM fhost.links WHERE id = $1 AND extension = $2")
+            .bind(&link.id)
+            .bind(&link.extension)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    // Phase 2: Deterministic barriers between initial resolve and response via other_pool!
+    Box::pin(async {
+        // 2a) HEAD barrier inside verify_resolved across HEAD, 304, 416, media/csv shells, warm poster, warm CSV 304.
+        let head_barrier_cases: Vec<BarrierCase<'_>> = vec![
+            (
+                "bin_head_barrier",
+                &bin_link,
+                Method::HEAD,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", "secret_archive.bin"],
+            ),
+            (
+                "bin_304_barrier",
+                &bin_link,
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("If-None-Match", primed.bin_dl_etag.as_str())],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", "secret_archive.bin"],
+            ),
+            (
+                "bin_416_barrier",
+                &bin_link,
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("Range", "bytes=999999-")],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", "secret_archive.bin"],
+            ),
+            (
+                "raw_head_barrier",
+                &png_link,
+                Method::HEAD,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_304_barrier",
+                &png_link,
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![("If-None-Match", primed.raw_png_etag.as_str())],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_416_barrier",
+                &png_link,
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![("Range", "bytes=999999-")],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "canon_png_shell_barrier",
+                &png_link,
+                Method::GET,
+                format!("/{}{}", png_link.id, png_link.extension),
+                vec![("Accept", "text/html")],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "canon_csv_shell_barrier",
+                &csv_link,
+                Method::GET,
+                format!("/{}{}", csv_link.id, csv_link.extension),
+                vec![("Accept", "text/html")],
+                Some(csv_len),
+                &["secret_grid.csv"],
+            ),
+            (
+                "poster_bare_warm_get_barrier",
+                &mp4_link,
+                Method::GET,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_jpg_warm_304_barrier",
+                &mp4_link,
+                Method::GET,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.poster_jpg_etag.as_str())],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "csv_tile_warm_304_barrier",
+                &csv_link,
+                Method::GET,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_tile_etag.as_str())],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+            (
+                "csv_cell_warm_304_barrier",
+                &csv_link,
+                Method::GET,
+                format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_cell_etag.as_str())],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+        ];
+
+        for (label, link, method, uri, hdrs, size, markers) in head_barrier_cases {
+            let is_head = method == Method::HEAD;
+            let sub = link_subject(&other_pool, link).await;
+            mock.head_barrier.arm();
+            let app_clone = app_a.clone();
+            let uri_clone = uri.clone();
+            let hdrs_owned: Vec<(String, String)> = hdrs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let req_task = tokio::spawn(async move {
+                let refs: Vec<(&str, &str)> = hdrs_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                send(&app_clone, method, &uri_clone, &refs).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), mock.head_barrier.entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("head_barrier never triggered for {label}"));
+
+            let out = mod_catalog
+                .apply_action(
+                    &moderator,
+                    Action::RemoveLink {
+                        subject_id: sub,
+                        reason: AuditReason::Abuse,
+                    },
+                )
+                .await
+                .unwrap();
+            mock.head_barrier.release.notify_one();
+            let resp = req_task.await.unwrap();
+            assert_451(resp, is_head, size, markers, label).await;
+
+            mod_catalog
+                .apply_action(
+                    &moderator,
+                    Action::Restore {
+                        restriction_id: out.restriction_id.unwrap(),
+                        reason: AuditReason::FalsePositive,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+
+    // Re-prime poster & csv caches after eviction from the barrier tests above.
+    let _ = prime_all(&app_a, &app_b, &links).await;
+
+    // 2b) GET barrier inside open_resolved for attachment, raw, and range requests.
+    Box::pin(async {
+        let get_barrier_cases: Vec<BarrierCase<'_>> = vec![
+            (
+                "bin_get_open_barrier",
+                &bin_link,
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "bin_range_open_barrier",
+                &bin_link,
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![
+                    ("Range", "bytes=0-15"),
+                    ("If-Range", primed.bin_dl_etag.as_str()),
+                ],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "raw_get_open_barrier",
+                &png_link,
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+                Some(png_len),
+                &["PNG", "IHDR"],
+            ),
+            (
+                "raw_range_open_barrier",
+                &png_link,
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![
+                    ("Range", "bytes=0-7"),
+                    ("If-Range", primed.raw_png_etag.as_str()),
+                ],
+                Some(png_len),
+                &["PNG", "IHDR"],
+            ),
+        ];
+
+        for (label, link, method, uri, hdrs, size, markers) in get_barrier_cases {
+            let sub = link_subject(&other_pool, link).await;
+            mock.get_barrier.arm();
+            let app_clone = app_a.clone();
+            let hdrs_owned: Vec<(String, String)> = hdrs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let req_task = tokio::spawn(async move {
+                let refs: Vec<(&str, &str)> = hdrs_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                send(&app_clone, method, &uri, &refs).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), mock.get_barrier.entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("get_barrier never triggered for {label}"));
+
+            let out = mod_catalog
+                .apply_action(
+                    &moderator,
+                    Action::RemoveLink {
+                        subject_id: sub,
+                        reason: AuditReason::Abuse,
+                    },
+                )
+                .await
+                .unwrap();
+            mock.get_barrier.release.notify_one();
+            let resp = req_task.await.unwrap();
+            assert_451(resp, false, size, markers, label).await;
+
+            mod_catalog
+                .apply_action(
+                    &moderator,
+                    Action::Restore {
+                        restriction_id: out.restriction_id.unwrap(),
+                        reason: AuditReason::FalsePositive,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+
+    // Phase 3: Warm two-replica denial matrix (link-removed + digest-banned + wrong suffix).
+    let primed = prime_all(&app_a, &app_b, &links).await;
+
+    let mut restrictions = Vec::new();
+    for link in [
+        &txt_link, &md_link, &mmd_link, &png_link, &mp4_link, &csv_link,
+    ] {
+        let sub = link_subject(&other_pool, link).await;
+        let out = mod_catalog
+            .apply_action(
+                &moderator,
+                Action::RemoveLink {
+                    subject_id: sub,
+                    reason: AuditReason::Abuse,
+                },
+            )
+            .await
+            .unwrap();
+        restrictions.push(out.restriction_id.unwrap());
+    }
+    // Digest-ban bin_link so BOTH bin_link and bin_alias are blocked.
+    let bin_sub = link_subject(&other_pool, &bin_link).await;
+    let bin_ban = mod_catalog
+        .apply_action(
+            &moderator,
+            Action::Ban {
+                subject_id: bin_sub,
+                reason: AuditReason::PolicyViolation,
+            },
+        )
+        .await
+        .unwrap();
+    restrictions.push(bin_ban.restriction_id.unwrap());
+
+    for (r_name, app) in [("replica_a", &app_a), ("replica_b", &app_b)] {
+        for (label, method, uri, hdrs, size, markers) in [
+            (
+                "canon_txt_get",
+                Method::GET,
+                format!("/{}{}", txt_link.id, txt_link.extension),
+                vec![("Accept", "text/html")],
+                Some(txt_len),
+                &["SECRET_TXT_MARKER", "secret_note.txt"][..],
+            ),
+            (
+                "canon_txt_head",
+                Method::HEAD,
+                format!("/{}{}", txt_link.id, txt_link.extension),
+                vec![("Accept", "text/html")],
+                Some(txt_len),
+                &["SECRET_TXT_MARKER"],
+            ),
+            (
+                "canon_md_get",
+                Method::GET,
+                format!("/{}{}", md_link.id, md_link.extension),
+                vec![("Accept", "text/html")],
+                Some(md_len),
+                &["SECRET_MD_MARKER"],
+            ),
+            (
+                "canon_mmd_get",
+                Method::GET,
+                format!("/{}{}", mmd_link.id, mmd_link.extension),
+                vec![("Accept", "text/html")],
+                Some(mmd_len),
+                &["SECRET_MMD_NODE"],
+            ),
+            (
+                "canon_bin_get",
+                Method::GET,
+                format!("/{}{}", bin_link.id, bin_link.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", &bin_alias.id],
+            ),
+            (
+                "canon_bin_inm",
+                Method::GET,
+                format!("/{}{}", bin_link.id, bin_link.extension),
+                vec![("If-None-Match", primed.bin_canon_etag.as_str())],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "dl_bin_get",
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", &bin_alias.id],
+            ),
+            (
+                "dl_bin_head",
+                Method::HEAD,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "dl_bin_range",
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![
+                    ("Range", "bytes=0-3"),
+                    ("If-Range", primed.bin_dl_etag.as_str()),
+                ],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "dl_bin_416",
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("Range", "bytes=999999-")],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "dl_bin_inm",
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("If-None-Match", primed.bin_dl_etag.as_str())],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER"],
+            ),
+            (
+                "dl_alias_blocked",
+                Method::GET,
+                format!("/download/{}{}", bin_alias.id, bin_alias.extension),
+                vec![],
+                Some(bin_len),
+                &["SECRET_BIN_MARKER", &bin_link.id],
+            ),
+            (
+                "raw_png_get",
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_png_head",
+                Method::HEAD,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_png_range",
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![
+                    ("Range", "bytes=0-7"),
+                    ("If-Range", primed.raw_png_etag.as_str()),
+                ],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_png_416",
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![("Range", "bytes=999999-")],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_png_inm",
+                Method::GET,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![("If-None-Match", primed.raw_png_etag.as_str())],
+                Some(png_len),
+                &["secret_pic.png"],
+            ),
+            (
+                "raw_mp4_inm",
+                Method::GET,
+                format!("/raw/{}{}", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.raw_mp4_etag.as_str())],
+                Some(mp4_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_bare_get",
+                Method::GET,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_bare_head",
+                Method::HEAD,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_bare_inm",
+                Method::GET,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.poster_bare_etag.as_str())],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_jpg_get",
+                Method::GET,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_jpg_head",
+                Method::HEAD,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "poster_jpg_inm",
+                Method::GET,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.poster_jpg_etag.as_str())],
+                Some(primed.poster_len),
+                &["secret_clip.mp4"],
+            ),
+            (
+                "csv_shell_get",
+                Method::GET,
+                format!("/{}{}", csv_link.id, csv_link.extension),
+                vec![("Accept", "text/html")],
+                Some(csv_len),
+                &["secret_grid.csv"],
+            ),
+            (
+                "csv_tile_get",
+                Method::GET,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+            (
+                "csv_tile_head",
+                Method::HEAD,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+            (
+                "csv_tile_inm",
+                Method::GET,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_tile_etag.as_str())],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+            (
+                "csv_cell_get",
+                Method::GET,
+                format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+                vec![],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+            (
+                "csv_cell_inm",
+                Method::GET,
+                format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_cell_etag.as_str())],
+                Some(csv_len),
+                &["SECRET_CSV_CELL"],
+            ),
+        ] {
+            let is_head = method == Method::HEAD;
+            let resp = send(app, method, &uri, &hdrs).await;
+            assert_451(resp, is_head, size, markers, &format!("{r_name}:{label}")).await;
+        }
+
+        // Wrong suffix remains 404 even when restricted.
+        for wrong in [
+            format!("/{}.TXT", txt_link.id),
+            format!("/download/{}.BIN", bin_link.id),
+            format!("/raw/{}.PNG", png_link.id),
+            format!("/thumb/{}.MP4", mp4_link.id),
+            format!("/thumb/{}.MP4/poster.jpg", mp4_link.id),
+            format!("/csv/{}.CSV?rb=0&cb=0", csv_link.id),
+        ] {
+            let resp = send(app, Method::GET, &wrong, &[]).await;
+            assert_404(resp, false, &format!("{r_name}:wrong:{wrong}")).await;
+        }
+    }
+
+    // Phase 4: Restored case -> both replicas serve 200 / 304 again.
+    for rid in restrictions {
+        mod_catalog
+            .apply_action(
+                &moderator,
+                Action::Restore {
+                    restriction_id: rid,
+                    reason: AuditReason::FalsePositive,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let primed = prime_all(&app_a, &app_b, &links).await;
+    for (r_name, app) in [("replica_a", &app_a), ("replica_b", &app_b)] {
+        let dl_304 = send(
+            app,
+            Method::GET,
+            &format!("/download/{}{}", bin_link.id, bin_link.extension),
+            &[("If-None-Match", &primed.bin_dl_etag)],
+        )
+        .await;
+        assert_eq!(
+            dl_304.status(),
+            StatusCode::NOT_MODIFIED,
+            "{r_name}:restore_304"
+        );
+        let csv_ok = send(
+            app,
+            Method::GET,
+            &format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+            &[],
+        )
+        .await;
+        assert_eq!(csv_ok.status(), StatusCode::OK, "{r_name}:restore_csv");
+    }
+
+    // Phase 5: Expired case -> warm caches + matching validators return 404 (no-store) on both replicas.
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second' WHERE id = ANY($1)",
+    )
+    .bind(&[
+        txt_link.id.clone(),
+        bin_link.id.clone(),
+        png_link.id.clone(),
+        mp4_link.id.clone(),
+        csv_link.id.clone(),
+    ])
+    .execute(&other_pool)
+    .await
+    .unwrap();
+
+    for (r_name, app) in [("replica_a", &app_a), ("replica_b", &app_b)] {
+        for (method, uri, hdrs) in [
+            (
+                Method::GET,
+                format!("/{}{}", txt_link.id, txt_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("If-None-Match", primed.bin_dl_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("Range", "bytes=999999-")],
+            ),
+            (
+                Method::HEAD,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.poster_bare_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_tile_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+                vec![],
+            ),
+        ] {
+            let is_head = method == Method::HEAD;
+            let resp = send(app, method, &uri, &hdrs).await;
+            assert_404(resp, is_head, &format!("{r_name}:expired:{uri}")).await;
+        }
+    }
+
+    // Phase 6: Missing backing object case on active links -> warm caches + validators return 404 (no-store).
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() + interval '1 day' WHERE id = ANY($1)",
+    )
+    .bind(&[
+        txt_link.id.clone(),
+        bin_link.id.clone(),
+        png_link.id.clone(),
+        mp4_link.id.clone(),
+        csv_link.id.clone(),
+    ])
+    .execute(&other_pool)
+    .await
+    .unwrap();
+    let primed = prime_all(&app_a, &app_b, &links).await;
+
+    mock.objects.lock().unwrap().clear();
+
+    for (r_name, app) in [("replica_a", &app_a), ("replica_b", &app_b)] {
+        for (method, uri, hdrs) in [
+            (
+                Method::GET,
+                format!("/{}{}", txt_link.id, txt_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/{}{}", png_link.id, png_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/{}{}", csv_link.id, csv_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("If-None-Match", primed.bin_dl_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/download/{}{}", bin_link.id, bin_link.extension),
+                vec![("Range", "bytes=999999-")],
+            ),
+            (
+                Method::HEAD,
+                format!("/raw/{}{}", png_link.id, png_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/thumb/{}{}", mp4_link.id, mp4_link.extension),
+                vec![("If-None-Match", primed.poster_bare_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/thumb/{}{}/poster.jpg", mp4_link.id, mp4_link.extension),
+                vec![],
+            ),
+            (
+                Method::GET,
+                format!("/csv/{}{}?rb=0&cb=0", csv_link.id, csv_link.extension),
+                vec![("If-None-Match", primed.csv_tile_etag.as_str())],
+            ),
+            (
+                Method::GET,
+                format!("/csv/{}{}?r=0&c=0", csv_link.id, csv_link.extension),
+                vec![],
+            ),
+        ] {
+            let is_head = method == Method::HEAD;
+            let resp = send(app, method, &uri, &hdrs).await;
+            assert_404(resp, is_head, &format!("{r_name}:missing:{uri}")).await;
+        }
+    }
+
+    s3_task.abort();
 }

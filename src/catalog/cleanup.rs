@@ -8,14 +8,14 @@ use super::{Catalog, Error, publish::lock_digest};
 use crate::storage::key;
 
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
-const DELETE_LEASE_SECONDS: i64 = 60;
+pub(super) const DELETE_LEASE_SECONDS: i64 = 60;
 const SECOND_SWEEP_MIN_MS: i64 = 15 * 60 * 1000;
 const INDETERMINATE_SWEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
-struct DeleteClaim {
-    generation: Uuid,
-    key: String,
-    token: Uuid,
+pub(super) struct DeleteClaim {
+    pub(super) generation: Uuid,
+    pub(super) key: String,
+    pub(super) token: Uuid,
 }
 
 impl Catalog {
@@ -124,6 +124,18 @@ impl Catalog {
                 token,
             }));
         }
+    }
+
+    /// Deletes an already committed claim outside SQL locks. A storage failure releases
+    /// the claim, leaving the generation for a later attempt.
+    pub(super) async fn delete_claimed(&self, claim: DeleteClaim) -> Result<(), Error> {
+        if self.remove(&claim).await.is_err() {
+            tracing::warn!("generation deletion failed; it remains claimable");
+            return self.retry(&claim).await;
+        }
+        // A stale claim means another worker took over and will finalize.
+        let _ = self.finalize(claim).await;
+        Ok(())
     }
 
     async fn remove(&self, claim: &DeleteClaim) -> Result<(), Error> {

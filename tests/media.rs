@@ -18,16 +18,19 @@ use tokio::{
     time::sleep,
 };
 use zero_host::{
-    catalog::{ByteClass, ByteKind, CanonicalName, FileFacts, Limits, Link, MediaFacts},
+    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     media::{
         self, MediaError, PosterCache,
         sandbox::{self, SandboxConfig, VideoFormat},
     },
     retention::Retention,
-    storage::Scratch,
+    storage::{Scratch, Store},
 };
 
 mod support;
+
+/// Raster decodes share process-wide slots, and one test takes them all.
+static RASTER_SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct ServerGuard {
     child: Child,
@@ -584,6 +587,7 @@ async fn raw_matrix(pool: PgPool) {
 
 #[tokio::test]
 async fn huge_raster_frame_rejected_before_allocation() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     // 8000 x 6000 = 48_000_000 pixels > 40 MP limit!
     let huge_png = make_oversized_png_header(8000, 6000);
@@ -1006,6 +1010,7 @@ fn landlock_restricts_unrelated_paths_and_sockets() {
 
 #[tokio::test]
 async fn raster_decode_valid_formats_and_busy_limit() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_dir = dir.path().join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
@@ -1079,6 +1084,7 @@ async fn raster_decode_valid_formats_and_busy_limit() {
 
 #[tokio::test]
 async fn raster_decode_timeout_kills_worker() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_dir = dir.path().join("scratch");
     fs::create_dir_all(&scratch_dir).unwrap();
@@ -1224,6 +1230,7 @@ async fn crafted_mp4_valid_metadata_corrupt_mdat_rejected() {
 
 #[tokio::test]
 async fn native_bwrap_and_raster_use_config_scratch_dir() {
+    let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let scratch_parent = dir.path().join("custom-scratch");
     fs::create_dir_all(&scratch_parent).unwrap();
@@ -1281,4 +1288,462 @@ async fn native_bwrap_and_raster_use_config_scratch_dir() {
             height: 12
         })
     );
+}
+
+#[sqlx::test]
+async fn denial_matrix_poster_and_raw(pool: PgPool) {
+    Box::pin(denial_matrix_poster_and_raw_impl(pool)).await;
+}
+
+#[inline(never)]
+async fn start_media_barrier_s3() -> (
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    zero_host::storage::Store,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{
+        Router,
+        body::Body,
+        extract::State,
+        http::{HeaderMap, Method, StatusCode},
+        response::Response,
+        routing::{any, get},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Default)]
+    struct MockS3 {
+        objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        head_armed: Arc<AtomicBool>,
+        head_entered: Arc<Notify>,
+        head_release: Arc<Notify>,
+    }
+
+    async fn handle_obj(
+        State(mock): State<MockS3>,
+        method: Method,
+        headers: HeaderMap,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        body: Bytes,
+    ) -> Response {
+        match method {
+            Method::HEAD => {
+                if mock.head_armed.swap(false, Ordering::SeqCst) {
+                    mock.head_entered.notify_one();
+                    mock.head_release.notified().await;
+                }
+                match mock.objects.lock().unwrap().get(&key) {
+                    Some(d) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::empty())
+                        .unwrap(),
+                    None => Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap(),
+                }
+            }
+            Method::GET => {
+                let objs = mock.objects.lock().unwrap();
+                let Some(d) = objs.get(&key) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                };
+                if let Some(spec) = headers
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                {
+                    let (a, b) = spec.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = if b.is_empty() {
+                        d.len() - 1
+                    } else {
+                        b.parse::<usize>().unwrap().min(d.len() - 1)
+                    };
+                    let slice = d[start..=end].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-range", format!("bytes {start}-{end}/{}", d.len()))
+                        .header("content-length", slice.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(slice))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", d.len().to_string())
+                        .header("etag", "\"mock-etag\"")
+                        .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                        .body(Body::from(d.clone()))
+                        .unwrap()
+                }
+            }
+            Method::PUT => {
+                mock.objects.lock().unwrap().insert(key, body.to_vec());
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("etag", "\"mock-etag\"")
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    async fn handle_mp(
+        State(mock): State<MockS3>,
+        method: Method,
+        axum::extract::Path(key): axum::extract::Path<String>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        body: Bytes,
+    ) -> Response {
+        let q = query.unwrap_or_default();
+        if method == Method::POST && q.contains("uploads") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::POST && q.contains("uploadId=") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(format!(
+                    "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key><ETag>\"mock-etag\"</ETag></CompleteMultipartUploadResult>"
+                )))
+                .unwrap();
+        }
+        if method == Method::PUT && q.contains("partNumber=") {
+            mock.objects
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .extend_from_slice(&body);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("etag", "\"mock-etag\"")
+                .body(Body::empty())
+                .unwrap();
+        }
+        handle_obj(
+            State(mock),
+            method,
+            HeaderMap::new(),
+            axum::extract::Path(key),
+            body,
+        )
+        .await
+    }
+
+    let mock = MockS3::default();
+    let router = Router::new()
+        .route(
+            "/{*key}",
+            get(handle_obj)
+                .head(handle_obj)
+                .put(handle_mp)
+                .post(handle_mp),
+        )
+        .fallback(any(|| async { StatusCode::NOT_FOUND }))
+        .with_state(mock.clone());
+    let (store, handle) = support::s3_endpoint(router).await;
+    (
+        mock.objects,
+        mock.head_entered,
+        mock.head_release,
+        mock.head_armed,
+        store,
+        handle,
+    )
+}
+
+async fn denial_matrix_poster_and_raw_impl(pool: PgPool) {
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::Ordering;
+    use zero_host::catalog::Catalog;
+
+    let (objects, head_entered, head_release, head_armed, store, s3_task) =
+        Box::pin(start_media_barrier_s3()).await;
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let other_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch_root = dir.path().join("scratch");
+    fs::create_dir_all(&scratch_root).unwrap();
+
+    let mp4 = make_video_bytes("mp4");
+    let mut scratch = scratch_from(&mp4, &scratch_root).await;
+    let cfg = SandboxConfig::default();
+    let facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("mp4".into()),
+        revision: Some(1),
+        media: Some(
+            Box::pin(media::validate_with(
+                &mut scratch,
+                &format_facts("mp4"),
+                &cfg,
+            ))
+            .await
+            .unwrap(),
+        ),
+    };
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from(mp4))]).boxed())
+        .await
+        .unwrap();
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    let link = catalog
+        .publish_inspected(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            facts,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap();
+    let resolved = catalog
+        .resolve(&format!("{}{}", link.id, link.extension))
+        .await
+        .unwrap();
+
+    // Two independent poster caches (simulating two replicas).
+    let cache_a = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let cache_b = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let p_a = Box::pin(media::poster_with(
+        &resolved,
+        &catalog,
+        &cfg,
+        &cache_a,
+        &scratch_root,
+    ))
+    .await
+    .unwrap();
+    let p_b = Box::pin(media::poster_with(
+        &resolved,
+        &catalog,
+        &cfg,
+        &cache_b,
+        &scratch_root,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(p_a, p_b);
+
+    // Pause HEAD inside verify_resolved during a warm PosterCache hit; restrict via other_pool.
+    head_armed.store(true, Ordering::SeqCst);
+    let res_clone = resolved.clone();
+    let cat_clone = catalog.clone();
+    let cfg_clone = cfg.clone();
+    let cache_a_clone = cache_a.clone();
+    let sr_clone = scratch_root.clone();
+    let task = tokio::spawn(async move {
+        media::poster_with(
+            &res_clone,
+            &cat_clone,
+            &cfg_clone,
+            &cache_a_clone,
+            &sr_clone,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), head_entered.notified())
+        .await
+        .expect("poster verify_resolved HEAD never paused");
+
+    sqlx::query("UPDATE fhost.links SET restricted = true WHERE id = $1")
+        .bind(&link.id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    head_release.notify_one();
+
+    assert_eq!(task.await.unwrap(), Err(MediaError::Restricted));
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::Restricted)
+    );
+
+    // Restore -> works again; expire -> NotFound; remove object -> NotFound.
+    sqlx::query("UPDATE fhost.links SET restricted = false WHERE id = $1")
+        .bind(&link.id)
+        .execute(&other_pool)
+        .await
+        .unwrap();
+    assert!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root)
+            .await
+            .is_ok()
+    );
+
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&other_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::NotFound)
+    );
+
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() + interval '1 day' WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&other_pool)
+    .await
+    .unwrap();
+    assert!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root)
+            .await
+            .is_ok()
+    );
+    objects.lock().unwrap().clear();
+    assert_eq!(
+        media::poster_with(&resolved, &catalog, &cfg, &cache_b, &scratch_root).await,
+        Err(MediaError::NotFound)
+    );
+
+    s3_task.abort();
+}
+
+/// A source that stops sending must not keep a scratch copy alive indefinitely.
+#[sqlx::test]
+async fn stalled_poster_source_times_out_and_drops_its_copy(pool: PgPool) {
+    use axum::{Router, body::Body, http::StatusCode, routing::get};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let catalog = Catalog::new(
+        pool.clone(),
+        Store::local(dir.path()).unwrap(),
+        Limits::default(),
+    )
+    .unwrap();
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"video"))]).boxed())
+        .await
+        .unwrap();
+    let link = catalog
+        .publish(
+            staged,
+            CanonicalName::new("clip.mp4", ".mp4"),
+            ByteKind::Binary,
+            Retention::Fixed { days: 1 },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts
+         (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms)
+         SELECT generation, 1, 'binary', 'mp4', 'video', 640, 360, 1000 FROM fhost.payloads",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let headers = [
+        ("content-length", "5"),
+        ("content-range", "bytes 0-4/5"),
+        ("etag", "\"stall\""),
+        ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
+    ];
+    let router = Router::new().route(
+        "/test-bucket/private/{id}",
+        get(move || async move {
+            let body = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"v"))])
+                .chain(stream::pending());
+            (
+                StatusCode::PARTIAL_CONTENT,
+                headers,
+                Body::from_stream(body),
+            )
+        })
+        .head(move || async move { (StatusCode::OK, [headers[0], headers[2], headers[3]]) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // No client timeout: the poster path itself has to give up.
+    let store = Store::s3(
+        object_store::aws::AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_client_options(object_store::ClientOptions::new().with_timeout_disabled())
+            .with_allow_http(true)
+            .with_skip_signature(true),
+    )
+    .unwrap();
+    let stalled = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let resolved = stalled.resolve(&format!("{}.mp4", link.id)).await.unwrap();
+
+    let cache = PosterCache::new(1, 8, 1024).with_source_deadline(Duration::from_millis(200));
+    let config = SandboxConfig::with_socket_and_scratch(None, 1024, scratch.clone());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        media::poster_with(&resolved, &stalled, &config, &cache, &scratch),
+    )
+    .await
+    .expect("stalled source was never abandoned");
+    assert_eq!(result, Err(MediaError::Unavailable));
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert!(cache.acquire_test_permit().is_ok(), "poster slot released");
+    server.abort();
+}
+
+#[sqlx::test]
+async fn deduplicated_upload_restores_the_media_preview(pool: PgPool) {
+    let data_dir = tempfile::tempdir().unwrap();
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(&pool, data_dir.path(), scratch_dir.path(), &[]).await;
+
+    // Either order: the .txt name skips media validation, the .png name passes it.
+    for (side, names) in [(1, ["a.txt", "a.png"]), (2, ["b.png", "b.txt"])] {
+        let png = make_raster_bytes(ImageFormat::Png, side, side);
+        let mut png_path = String::new();
+        for name in names {
+            let url = upload_multipart(server.addr, name, "image/png", &png).await;
+            if name.ends_with(".png") {
+                png_path = path_of(&url);
+            }
+        }
+        let raw = send_raw(
+            server.addr,
+            format!("GET /raw{png_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(raw.status, 200, "{names:?}");
+        assert_eq!(raw.body, png);
+    }
 }

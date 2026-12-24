@@ -31,7 +31,7 @@ use zero_host::{
 use super::{
     PublicState,
     multipart::{self, MultipartLimits},
-    public,
+    public_for_test,
     upload::UploadError,
 };
 
@@ -313,7 +313,7 @@ async fn filename_bytes_and_rfc5987_and_header_rejections(pool: PgPool) {
     );
 
     // End-to-end POST / rejects non-UTF-8 filename with 400 and leaks no raw bytes.
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -612,7 +612,7 @@ async fn cancel_while_db_lock_held_does_not_publish(pool: PgPool) {
         .unwrap();
 
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-    let app = public(state);
+    let app = public_for_test(state);
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_clone = Arc::clone(&cancelled);
 
@@ -674,7 +674,7 @@ async fn cancel_while_db_lock_held_does_not_publish(pool: PgPool) {
 async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
     let (state, _dir) = test_state(&pool, 1024, Retention::default());
 
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -695,7 +695,7 @@ async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
 
     // Public router still exposes none of the internal routes.
     for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -735,7 +735,7 @@ async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
         ("payload.class", mp4_bytes),
         ("payload.exe", mp4_bytes),
     ] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -773,7 +773,7 @@ async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
 
     // Mismatched extension: valid PNG bytes named payload.txt must upload as attachment
     // WITHOUT decoding/persisting MediaFacts.
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -798,4 +798,229 @@ async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
         media_facts_count, 0,
         "mismatched extension (.txt for PNG bytes) must skip media validation"
     );
+}
+
+#[sqlx::test]
+async fn rate_limit_429_vs_global_503_and_db_loss(pool: PgPool) {
+    use axum::extract::connect_info::MockConnectInfo;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use zero_host::limits::{Class, LimitConfig, Limiter, RateKey};
+
+    let (mut state, _dir) = test_state(&pool, 1024, Retention::default());
+    state.limiter = Limiter::new(
+        pool.clone(),
+        LimitConfig {
+            uploads_per_client: 1,
+            uploads_global: 2,
+            upload_starts_per_hour: 10,
+            upload_bytes_per_hour: 2048,
+            ..LimitConfig::default()
+        },
+    );
+
+    // 1. Hold 1 upload permit for TEST_PEER -> next upload from TEST_PEER gets 429 + Retry-After.
+    let held_client = state
+        .limiter
+        .reserve(RateKey::client(super::TEST_PEER.ip()), Class::Upload)
+        .await
+        .unwrap();
+    let resp_429 = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("a.txt", b"hello")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp_429.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(resp_429.headers().contains_key(header::RETRY_AFTER));
+
+    // Oversized Content-Length still takes 413 precedence even while rate-limited!
+    let resp_413 = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .header(header::CONTENT_LENGTH, (1024 + 1024 * 1024 + 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Hold second global slot from another IP -> TEST_PEER was already held (1) + other (1) = 2 global.
+    //    A third distinct IP hits global saturation -> 503 + Retry-After.
+    let held_other = state
+        .limiter
+        .reserve(
+            RateKey::client(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))),
+            Class::Upload,
+        )
+        .await
+        .unwrap();
+    let third_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88)), 50000);
+    let resp_503 = super::public(state.clone())
+        .layer(MockConnectInfo(third_peer))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("b.txt", b"hello")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp_503.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(resp_503.headers().contains_key(header::RETRY_AFTER));
+
+    held_other.release().await.unwrap();
+    held_client.release().await.unwrap();
+
+    // 3. Normal upload succeeds once slots are released, and DB loss returns 503.
+    let ok = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("ok.txt", b"hello")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    pool.close().await;
+    let db_lost = public_for_test(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("lost.txt", b"hello")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(db_lost.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(db_lost.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[sqlx::test]
+async fn cached_csv_skips_admission_while_miss_gates_expensive_work(pool: PgPool) {
+    use zero_host::limits::{Class, LimitConfig, Limiter, RateKey};
+
+    let (mut state, _dir) = test_state(&pool, 4096, Retention::default());
+    state.limiter = Limiter::new(
+        pool.clone(),
+        LimitConfig {
+            costly_jobs_per_client: 1,
+            costly_jobs_global: 2,
+            ..LimitConfig::default()
+        },
+    );
+
+    // Upload a tiny valid CSV file.
+    let upload_resp = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("data.csv", b"a,b\n1,2\n")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let url = String::from_utf8(
+        to_bytes(upload_resp.into_body(), 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let csv_name = url.trim().rsplit('/').next().unwrap();
+
+    // First tile request warms CsvCache (cache miss -> uses ExpensiveWork, releases).
+    let app = public_for_test(state.clone());
+    let warm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/csv/{csv_name}?rb=0&cb=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm.status(), StatusCode::OK);
+
+    // Hold the sole ExpensiveWork slot for TEST_PEER.
+    let held = state
+        .limiter
+        .reserve(RateKey::client(super::TEST_PEER.ip()), Class::ExpensiveWork)
+        .await
+        .unwrap();
+
+    // Cached CSV tile GET MUST succeed without touching ExpensiveWork or writing rate rows!
+    let cached_hit = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/csv/{csv_name}?rb=0&cb=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_hit.status(), StatusCode::OK);
+
+    // Fresh router with empty CsvCache triggers a cache miss -> 429 + Retry-After!
+    let mut fresh = state.clone();
+    fresh.csv_cache = std::sync::Arc::new(zero_host::csv::CsvCache::new(
+        state.settings.scratch_dir().to_path_buf(),
+    ));
+    let fresh_app = public_for_test(fresh);
+    let cache_miss = fresh_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/csv/{csv_name}?rb=0&cb=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cache_miss.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(cache_miss.headers().contains_key(header::RETRY_AFTER));
+
+    held.release().await.unwrap();
 }

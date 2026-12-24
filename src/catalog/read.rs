@@ -31,6 +31,14 @@ pub struct Resolved {
     generation: Uuid,
 }
 
+impl Resolved {
+    /// Keys process-local derivatives so that retiring a generation can drop them.
+    /// Never shown to clients.
+    pub fn generation(&self) -> Uuid {
+        self.generation
+    }
+}
+
 impl fmt::Debug for Resolved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolved")
@@ -123,13 +131,13 @@ impl Catalog {
     }
 
     /// Re-authorize a resolved handle and verify backing object existence and size via HEAD.
+    /// Re-checks database authorization after storage I/O so restrictions, expiry, or
+    /// generation replacement landing during HEAD never leak cached or conditional success.
     pub async fn verify_resolved(&self, file: &Resolved) -> Result<(), Error> {
         let current = self.check_current(file).await?;
-        let actual_size = self
-            .store
-            .head_size(current.generation)
-            .await
-            .map_err(map_authorized_store_error)?;
+        let head_res = self.store.head_size(current.generation).await;
+        let _ = self.check_current(file).await?;
+        let actual_size = head_res.map_err(map_authorized_store_error)?;
         if actual_size != current.size {
             return Err(Error::Integrity);
         }
@@ -211,11 +219,13 @@ impl Catalog {
         if span.is_empty() || span.end > current.size {
             return Err(Error::Unsatisfiable { size: current.size });
         }
-        let stream = self
-            .store
-            .range(current.generation, span)
-            .await
-            .map_err(map_authorized_store_error)?;
+        // No database or cache locks are held across storage I/O or while streaming.
+        // Re-check database authorization after opening the range and before returning
+        // `Opened` (so headers are not emitted on restriction); once response bytes
+        // are streamed to the client, bytes already sent cannot be recalled.
+        let range_res = self.store.range(current.generation, span).await;
+        let _ = self.check_current(&current).await?;
+        let stream = range_res.map_err(map_authorized_store_error)?;
         Ok(Opened {
             link: current.link,
             size: current.size,
@@ -227,7 +237,17 @@ impl Catalog {
         // One database snapshot authorizes the path and pins its generation.
         // The read does not persist expiry or hold locks across storage I/O.
         let row = sqlx::query(
-            "SELECT l.restricted OR p.blocked AS restricted,
+            "SELECT (
+                        l.restricted
+                        OR l.purged
+                        OR p.blocked
+                        OR EXISTS (
+                            SELECT 1 FROM fhost.restrictions r
+                            WHERE r.lifted_at IS NULL
+                              AND ((r.scope = 'link' AND r.link_id = l.id)
+                                OR (r.scope = 'digest' AND r.digest = p.digest))
+                        )
+                    ) AS restricted,
                     l.state = 'active' AND (l.expires_at IS NULL OR l.expires_at > clock_timestamp()) AS active,
                     l.expires_at,
                     l.canonical_name,

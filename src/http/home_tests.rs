@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use zero_host::retention::Retention;
 
-use super::{PublicState, home, public};
+use super::{PublicState, home, public_for_test};
 use crate::config::{PublicSettings, StorageSettings};
 
 fn test_state(
@@ -101,7 +101,7 @@ async fn accept_matrix(pool: PgPool) {
         if let Some(value) = accept {
             builder = builder.header(header::ACCEPT, value);
         }
-        let resp = public(ui_on.clone())
+        let resp = public_for_test(ui_on.clone())
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -131,7 +131,7 @@ async fn accept_matrix(pool: PgPool) {
     }
 
     // With UI disabled, even explicit text/html returns plain text instructions.
-    let resp = public(ui_off)
+    let resp = public_for_test(ui_off)
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -180,7 +180,7 @@ async fn home_instructions_and_retention_modes(pool: PgPool) {
 
     for (retention, expected_mode, extra_a, extra_b) in cases {
         let (state, _dir) = test_state(&pool, "http://localhost:8080", true, 524_288, retention);
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -219,7 +219,7 @@ async fn home_instructions_and_retention_modes(pool: PgPool) {
         assert!(lower.contains(extra_b), "{text}");
 
         // HTML also reflects the retention description and curl commands.
-        let html_resp = public(state)
+        let html_resp = public_for_test(state)
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -258,7 +258,7 @@ async fn home_html_escapes_origin_and_has_accessible_form(pool: PgPool) {
     let mut settings = (*state.settings).clone();
     settings.origin = evil_origin.into();
     state.settings = Arc::new(settings);
-    let resp = public(state)
+    let resp = public_for_test(state)
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -307,7 +307,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
         Retention::Permanent,
     );
 
-    let get_resp = public(state.clone())
+    let get_resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method(Method::GET)
@@ -318,7 +318,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
         )
         .await
         .unwrap();
-    let head_resp = public(state.clone())
+    let head_resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method(Method::HEAD)
@@ -349,7 +349,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
     let head_body = to_bytes(head_resp.into_body(), usize::MAX).await.unwrap();
     assert!(head_body.is_empty());
 
-    let opt_resp = public(state.clone())
+    let opt_resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method(Method::OPTIONS)
@@ -374,7 +374,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
         ("/assets/public.css", "text/css; charset=utf-8"),
         ("/assets/upload.js", "text/javascript; charset=utf-8"),
     ] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -398,7 +398,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
         "/assets/%2e%2e/Cargo.toml",
         "/assets/",
     ] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -413,7 +413,7 @@ async fn home_head_options_and_embedded_assets(pool: PgPool) {
 
     // Internal routes remain 404 on public listener.
     for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -438,7 +438,7 @@ async fn root_method_not_allowed_headers_and_negotiation(pool: PgPool) {
     );
 
     for method in [Method::DELETE, Method::PUT, Method::PATCH] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method(method.clone())
@@ -465,7 +465,7 @@ async fn root_method_not_allowed_headers_and_negotiation(pool: PgPool) {
         );
     }
 
-    let html_405 = public(state)
+    let html_405 = public_for_test(state)
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)

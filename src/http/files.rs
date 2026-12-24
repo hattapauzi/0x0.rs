@@ -33,7 +33,7 @@ pub const MAX_URI_BYTES: usize = 4096;
 
 const ALLOW_FILE_METHODS: &str = "GET, HEAD, OPTIONS";
 const FILE_CSP: &str = "sandbox; default-src 'none'";
-const RETRY_AFTER_SECS: u32 = 30;
+pub(crate) const RETRY_AFTER_SECS: u32 = 30;
 
 pub async fn serve_file(
     state: &PublicState,
@@ -156,25 +156,18 @@ pub async fn serve_file(
 
     // Step 7: Evaluate Range / If-Range on rangeable surfaces.
     let requested_range = if rangeable {
-        match headers.get(header::RANGE) {
-            Some(range_header)
-                if headers::if_range_matches(headers.get(header::IF_RANGE), &etag) =>
-            {
-                match headers::single_range(range_header.as_bytes(), resolved.size) {
-                    Ok(range) => range,
-                    Err(RangeError::Unsatisfiable) => {
-                        return error_response(
-                            PublicError::RangeNotSatisfiable {
-                                size: resolved.size,
-                            },
-                            accept,
-                            surface,
-                            is_head,
-                        );
-                    }
-                }
+        match headers::evaluate_range(&headers, &etag, resolved.size) {
+            Ok(range) => range,
+            Err(RangeError::Unsatisfiable) => {
+                return error_response(
+                    PublicError::RangeNotSatisfiable {
+                        size: resolved.size,
+                    },
+                    accept,
+                    surface,
+                    is_head,
+                );
             }
-            _ => None,
         }
     } else {
         None
@@ -209,7 +202,9 @@ pub async fn serve_file(
             Err(err) => return map_catalog_error(err, accept, surface, false),
         };
         // Propagate stream errors cleanly so Hyper terminates/resets the connection
-        // instead of appending an error body.
+        // instead of appending an error body. No database or cache locks are held
+        // while streaming; once response bytes have been transmitted, bytes already
+        // sent cannot be recalled if a restriction lands mid-stream.
         let stream = opened.stream.map_err(|_| io::Error::other("stream failed"));
         Body::from_stream(stream)
     };
@@ -254,12 +249,16 @@ pub(crate) fn options_response() -> Response {
 }
 
 pub(crate) fn not_modified(etag: HeaderValue) -> Response {
+    not_modified_with_csp(etag, FILE_CSP)
+}
+
+pub(crate) fn not_modified_with_csp(etag: HeaderValue, csp: &'static str) -> Response {
     Response::builder()
         .status(StatusCode::NOT_MODIFIED)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ETAG, etag)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, FILE_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, csp)
         .header("referrer-policy", "no-referrer")
         .header("x-robots-tag", "noindex")
         .body(Body::empty())

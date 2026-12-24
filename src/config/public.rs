@@ -97,19 +97,19 @@ pub(super) struct StorageFileConfig {
     region: Option<String>,
 }
 
-struct ParsedOrigin {
-    origin: String,
-    host: HostKind,
-    is_https: bool,
+pub(super) struct ParsedOrigin {
+    pub(super) origin: String,
+    pub(super) host: HostKind,
+    pub(super) is_https: bool,
 }
 
-enum HostKind {
+pub(super) enum HostKind {
     Ip(IpAddr),
     Name(String),
 }
 
 impl ParsedOrigin {
-    fn is_loopback(&self) -> bool {
+    pub(super) fn is_loopback(&self) -> bool {
         match &self.host {
             HostKind::Ip(ip) => ip.is_loopback(),
             HostKind::Name(name) => name == "localhost",
@@ -645,7 +645,7 @@ fn validate_retention(retention: Retention, max_bytes: u64) -> Result<(), Config
     Ok(())
 }
 
-fn parse_origin(raw: &str, guidance: &'static str) -> Result<ParsedOrigin, ConfigError> {
+pub(super) fn parse_origin(raw: &str, guidance: &'static str) -> Result<ParsedOrigin, ConfigError> {
     if raw.is_empty()
         || raw
             .chars()
@@ -742,7 +742,7 @@ fn parse_port(raw: &str, guidance: &'static str) -> Result<u16, ConfigError> {
     Ok(port)
 }
 
-fn parse_bool(raw: &str, guidance: &'static str) -> Result<bool, ConfigError> {
+pub(super) fn parse_bool(raw: &str, guidance: &'static str) -> Result<bool, ConfigError> {
     match raw {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -750,14 +750,14 @@ fn parse_bool(raw: &str, guidance: &'static str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_u64(raw: &str, guidance: &'static str) -> Result<u64, ConfigError> {
+pub(super) fn parse_u64(raw: &str, guidance: &'static str) -> Result<u64, ConfigError> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ConfigError(guidance));
     }
     raw.parse().map_err(|_| ConfigError(guidance))
 }
 
-fn parse_u32(raw: &str, guidance: &'static str) -> Result<u32, ConfigError> {
+pub(super) fn parse_u32(raw: &str, guidance: &'static str) -> Result<u32, ConfigError> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ConfigError(guidance));
     }

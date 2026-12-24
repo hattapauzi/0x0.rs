@@ -1,0 +1,375 @@
+//! Spawned `0x0 serve` replicas and a raw-HTTP staff client shared by staff API tests.
+
+use std::{
+    net::SocketAddr,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+use zero_host::{
+    catalog::{ByteKind, CanonicalName, Catalog, Limits, Link},
+    retention::Retention,
+    staff::{Role, Secret, Staff},
+    storage::Store,
+};
+
+pub const WAIT: Duration = Duration::from_secs(15);
+pub const ORIGIN: &str = "https://staff.example.test";
+pub const HOST: &str = "staff.example.test";
+pub const PASSWORD: &str = "staff-secret-password";
+
+pub struct Replica {
+    child: Child,
+    pub public: SocketAddr,
+    pub admin: SocketAddr,
+}
+
+impl Drop for Replica {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Shared storage and catalog so test-published bytes are visible to every replica.
+pub struct Site {
+    pub dir: tempfile::TempDir,
+    pub catalog: Catalog,
+    pub pool: PgPool,
+}
+
+impl Site {
+    pub async fn new(pool: &PgPool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        let store = Store::local(&dir.path().join("data")).unwrap();
+        let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+        let staff = Staff::new(pool.clone());
+        staff
+            .bootstrap("admin", Secret::new(PASSWORD.into()))
+            .await
+            .unwrap();
+        Self {
+            dir,
+            catalog,
+            pool: pool.clone(),
+        }
+    }
+
+    pub async fn replica(&self) -> Replica {
+        self.replica_with_scratch(&self.dir.path().join("scratch"))
+            .await
+    }
+
+    pub async fn replica_with_scratch(&self, scratch: &Path) -> Replica {
+        self.replica_with(scratch, ORIGIN, &[]).await
+    }
+
+    /// A replica whose private staff API expects `staff_origin`, with extra settings.
+    pub async fn replica_with(
+        &self,
+        scratch: &Path,
+        staff_origin: &str,
+        settings: &[(&str, &str)],
+    ) -> Replica {
+        let db: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        let base = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let (prefix, rest) = base.split_once("://").unwrap();
+        let (authority, tail) = rest.split_once('/').unwrap();
+        let query = tail
+            .split_once('?')
+            .map(|(_, q)| format!("?{q}"))
+            .unwrap_or_default();
+        let public = free_addr().await;
+        let admin = free_addr().await;
+        let child = Command::new(env!("CARGO_BIN_EXE_0x0"))
+            .args([
+                "serve",
+                "--public-bind",
+                &public.to_string(),
+                "--admin-bind",
+                &admin.to_string(),
+                "--public-origin",
+                "http://127.0.0.1:8080",
+                "--storage-backend",
+                "local",
+                "--storage-root",
+                self.dir.path().join("data").to_str().unwrap(),
+                "--storage-scratch",
+                scratch.to_str().unwrap(),
+                "--access-staff-origin",
+                staff_origin,
+            ])
+            .env_clear()
+            .envs(settings.iter().copied())
+            .env(
+                "DATABASE_URL",
+                format!("{prefix}://{authority}/{db}{query}"),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn 0x0 serve");
+        let replica = Replica {
+            child,
+            public,
+            admin,
+        };
+        timeout(WAIT, async {
+            loop {
+                if TcpStream::connect(admin).await.is_ok() {
+                    let (status, _) = raw(admin, "GET", "/readyz", &[], "").await;
+                    if status == 200 {
+                        return;
+                    }
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("replica did not become ready");
+        replica
+    }
+
+    pub async fn publish(&self, bytes: &'static [u8], name: &str) -> Link {
+        let staged = self
+            .catalog
+            .stage(stream::iter([Ok(Bytes::from_static(bytes))]).boxed())
+            .await
+            .unwrap();
+        self.catalog
+            .publish(
+                staged,
+                CanonicalName::new(name, ".txt"),
+                ByteKind::Text,
+                Retention::Fixed { days: 7 },
+            )
+            .await
+            .unwrap()
+    }
+
+    pub async fn link_subject(&self, link: &Link) -> String {
+        sqlx::query_scalar("SELECT subject_id::text FROM fhost.links WHERE id = $1")
+            .bind(&link.id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    pub async fn content_subject(&self, link: &Link) -> String {
+        sqlx::query_scalar(
+            "SELECT p.subject_id::text FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = $1",
+        )
+        .bind(&link.id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Replaces a link's attribution; `age_days` places creation in the past (7 day window).
+    pub async fn attribute(&self, link_id: &str, age_days: i32) {
+        sqlx::query("DELETE FROM fhost.link_attribution WHERE link_id = $1")
+            .bind(link_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.link_attribution (link_id, client_ip, created_at, disclosure_until)
+             VALUES ($1, '198.51.100.7'::inet,
+                     clock_timestamp() - make_interval(days => $2),
+                     clock_timestamp() - make_interval(days => $2) + interval '7 days')",
+        )
+        .bind(link_id)
+        .bind(age_days)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    pub async fn restricted_links(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM fhost.links WHERE restricted")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    pub async fn blocked_payloads(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM fhost.payloads WHERE blocked")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+pub async fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+pub async fn raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(k, _)| *k == "Host") {
+        request.push_str("Host: internal\r\n");
+    }
+    for (key, value) in headers {
+        request.push_str(&format!("{key}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    timeout(WAIT, stream.read_to_end(&mut response))
+        .await
+        .expect("http read timed out")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = text.split_once("\r\n\r\n").unwrap().1.to_owned();
+    (status, body)
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub cookie: String,
+    pub csrf: String,
+}
+
+pub async fn login(addr: SocketAddr, name: &str) -> Session {
+    let body = json!({ "name": name, "password": PASSWORD }).to_string();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST /api/v1/sessions HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(WAIT, stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let cookie = response
+        .split_once("__Host-0x0=")
+        .expect("session cookie")
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let json: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    Session {
+        cookie: format!("__Host-0x0={cookie}"),
+        csrf: json["csrf_token"].as_str().unwrap().to_owned(),
+    }
+}
+
+pub async fn get(addr: SocketAddr, session: &Session, path: &str) -> (u16, Value) {
+    let (status, body) = raw(
+        addr,
+        "GET",
+        path,
+        &[("Host", HOST), ("Cookie", &session.cookie)],
+        "",
+    )
+    .await;
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+pub async fn send(
+    addr: SocketAddr,
+    session: &Session,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let (status, body) = raw(
+        addr,
+        method,
+        path,
+        &[
+            ("Host", HOST),
+            ("Origin", ORIGIN),
+            ("Content-Type", "application/json"),
+            ("Cookie", &session.cookie),
+            ("x-csrf-token", &session.csrf),
+        ],
+        &body.to_string(),
+    )
+    .await;
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+pub async fn preview(
+    addr: SocketAddr,
+    session: &Session,
+    action: &Value,
+    reason: &str,
+) -> (u16, Value) {
+    let body = json!({ "action": action, "reason": reason });
+    send(addr, session, "POST", "/api/v1/actions/preview", &body).await
+}
+
+pub async fn previewed(addr: SocketAddr, session: &Session, action: &Value) -> Value {
+    let (status, impact) = preview(addr, session, action, "abuse").await;
+    assert_eq!(status, 200, "preview failed: {impact}");
+    impact
+}
+
+pub async fn apply(
+    addr: SocketAddr,
+    session: &Session,
+    action: &Value,
+    reason: &str,
+    impact: &Value,
+    consent: bool,
+) -> (u16, Value) {
+    let mut body = json!({
+        "action": action,
+        "reason": reason,
+        "confirmation": impact["confirmation"],
+    });
+    if consent {
+        body["confirm_bulk"] = json!(true);
+    }
+    send(addr, session, "POST", "/api/v1/actions/apply", &body).await
+}
+
+pub async fn create_moderator(addr: SocketAddr, admin: &Session, name: &str) -> String {
+    let (status, account) = send(
+        addr,
+        admin,
+        "POST",
+        "/api/v1/accounts",
+        &json!({ "name": name, "role": Role::Moderator.as_str(), "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(status, 201, "{account}");
+    account["id"].as_str().unwrap().to_owned()
+}

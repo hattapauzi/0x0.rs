@@ -46,6 +46,20 @@ fn is_valid_suffix_label(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Whether `name` is the exact `<id><ext>` of a public link: 64 lowercase hex digits and, at
+/// most, a short alphanumeric extension. Nothing is decoded or normalized.
+pub fn is_link_name(name: &str) -> bool {
+    let Some((id, extension)) = name.split_at_checked(64) else {
+        return false;
+    };
+    id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && (extension.is_empty() || extension.starts_with('.'))
+        && extension.len() <= MAX_EXTENSION_BYTES
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
 /// Returns `true` if the final dot-separated suffix is prohibited
 /// (`.exe`, `.class`, or `.jar`, matched case-insensitively).
 pub(crate) fn is_prohibited_extension(extension: &str) -> bool {

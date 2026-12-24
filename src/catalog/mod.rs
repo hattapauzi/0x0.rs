@@ -1,13 +1,22 @@
+pub mod attribution;
 mod cleanup;
 mod facts;
 mod ingest;
 mod inspect;
+pub mod moderation;
 mod publish;
+pub mod purge;
 mod read;
 
+pub use attribution::{
+    Attribution, MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink,
+    NetworkBan, NetworkBanPage, NetworkError, NetworkExpiry, UploadContext,
+};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
+pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
 pub use publish::{ByteKind, CanonicalName, Link};
+pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub use read::{Opened, Resolved};
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
@@ -69,6 +78,10 @@ impl Catalog {
     pub fn with_scratch(mut self, root: PathBuf) -> Self {
         self.scratch_dir = Some(root);
         self
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 }
 

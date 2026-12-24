@@ -7,6 +7,7 @@ use support::catalog;
 use zero_host::{
     catalog::{
         ByteClass, ByteKind, CanonicalName, Catalog, Error, FileFacts, InspectError, Limits,
+        MediaFacts,
     },
     names::{NameError, canonicalize},
     retention::Retention,
@@ -719,4 +720,99 @@ async fn zip_inspection_uses_configured_scratch_dir(pool: PgPool) {
     let facts = good_catalog.inspect(&staged).await.unwrap();
     assert_eq!(facts.class, ByteClass::Format("zip".into()));
     assert_eq!(facts.kind, ByteKind::Binary);
+}
+
+/// Stages `bytes`, records inspected facts with `media`, and returns both unpublished.
+async fn staged_with_media(
+    catalog: &Catalog,
+    bytes: &[u8],
+    media: Option<MediaFacts>,
+) -> (zero_host::catalog::Staged, FileFacts) {
+    let staged = stage_bytes(catalog, bytes).await;
+    let mut facts = catalog.inspect(&staged).await.unwrap();
+    facts.media = media;
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    (staged, facts)
+}
+
+#[sqlx::test]
+async fn dedup_only_fills_a_missing_media_result(pool: PgPool) {
+    let (_root, catalog) = catalog(&pool, Limits::default());
+    let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+    let image = |side| {
+        Some(MediaFacts::Image {
+            width: side,
+            height: side,
+        })
+    };
+    let name = || CanonicalName::new("a", ".png");
+    let winner_width = || async {
+        sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT f.media_width FROM fhost.generation_facts f
+             JOIN fhost.payloads p USING (generation)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let exec = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+    };
+
+    let (first, facts) = staged_with_media(&catalog, &png, None).await;
+    catalog
+        .publish_inspected(first, name(), facts, FIXED)
+        .await
+        .unwrap();
+
+    // Refused uploads carry a media result and change nothing.
+    for (refuse, restore, error) in [
+        (
+            "UPDATE fhost.links SET restricted = true",
+            "UPDATE fhost.links SET restricted = false",
+            Error::Restricted,
+        ),
+        (
+            "UPDATE fhost.payloads SET blocked = true",
+            "UPDATE fhost.payloads SET blocked = false",
+            Error::Restricted,
+        ),
+        (
+            "UPDATE fhost.generations SET lease_until = clock_timestamp() WHERE state = 'verified'",
+            "SELECT 1",
+            Error::Stale,
+        ),
+    ] {
+        let (staged, facts) = staged_with_media(&catalog, &png, image(1)).await;
+        exec(refuse).await;
+        let result = catalog
+            .publish_inspected(staged, name(), facts, FIXED)
+            .await;
+        assert_eq!(result.err(), Some(error), "{refuse}");
+        exec(restore).await;
+        assert_eq!(winner_width().await, None, "{refuse}");
+    }
+
+    // A winner inspected under another revision is left alone.
+    let (staged, facts) = staged_with_media(&catalog, &png, image(1)).await;
+    exec("UPDATE fhost.generation_facts f SET revision = 2 FROM fhost.payloads p WHERE f.generation = p.generation").await;
+    catalog
+        .publish_inspected(staged, name(), facts, FIXED)
+        .await
+        .unwrap();
+    assert_eq!(winner_width().await, None);
+    exec("UPDATE fhost.generation_facts f SET revision = 1 FROM fhost.payloads p WHERE f.generation = p.generation").await;
+
+    // The missing result is filled once, then never overwritten or cleared.
+    for (media, width) in [(image(1), 1), (image(2), 1), (None, 1)] {
+        let (staged, facts) = staged_with_media(&catalog, &png, media).await;
+        catalog
+            .publish_inspected(staged, name(), facts, FIXED)
+            .await
+            .unwrap();
+        assert_eq!(winner_width().await, Some(width));
+    }
 }

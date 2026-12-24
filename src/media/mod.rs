@@ -7,15 +7,20 @@ use std::{
     io::{BufReader, Seek},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use image::{ImageFormat, ImageReader, Limits as ImageLimits};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use crate::{
-    catalog::{ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved},
+    catalog::{
+        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved,
+        purge::DERIVATIVE_TTL,
+    },
+    limits::{Class, LimitError, Limiter, RateKey},
     storage::Scratch,
 };
 use sandbox::{SandboxConfig, VideoFormat};
@@ -42,6 +47,8 @@ pub const POSTER_CONCURRENCY: usize = 2;
 pub const POSTER_CACHE_MAX_ENTRIES: usize = 64;
 /// Maximum total bytes kept in the bounded poster cache.
 pub const POSTER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Wall-clock deadline for fetching a source video into scratch.
+pub const POSTER_SOURCE_DEADLINE: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaError {
@@ -50,6 +57,8 @@ pub enum MediaError {
     TooLarge,
     Timeout,
     Busy,
+    RateLimited(u32),
+    Saturated(u32),
     SandboxUnavailable,
     Restricted,
     NotFound,
@@ -65,6 +74,8 @@ impl fmt::Display for MediaError {
             Self::TooLarge => "media exceeds resource limits",
             Self::Timeout => "media job timed out",
             Self::Busy => "media worker busy",
+            Self::RateLimited(_) => "media rate limit exceeded",
+            Self::Saturated(_) => "media capacity saturated",
             Self::SandboxUnavailable => "media sandbox unavailable",
             Self::Restricted => "media restricted",
             Self::NotFound => "media not found",
@@ -81,8 +92,16 @@ impl From<CatalogError> for MediaError {
         match err {
             CatalogError::Restricted => Self::Restricted,
             CatalogError::NotFound | CatalogError::Absent => Self::NotFound,
-            CatalogError::Integrity => Self::Integrity,
-            _ => Self::Unavailable,
+            CatalogError::Unavailable
+            | CatalogError::Conflict
+            | CatalogError::Stale
+            | CatalogError::Timeout => Self::Unavailable,
+            CatalogError::Integrity
+            | CatalogError::Unsatisfiable { .. }
+            | CatalogError::Empty
+            | CatalogError::TooLarge
+            | CatalogError::Input
+            | CatalogError::InvalidPolicy => Self::Integrity,
         }
     }
 }
@@ -284,10 +303,10 @@ fn map_image_error(err: image::ImageError) -> MediaError {
     }
 }
 
-type CacheKey = (String, Option<u32>);
+type CacheKey = (Uuid, Option<u32>);
 
 struct CacheInner {
-    entries: VecDeque<(CacheKey, Bytes)>,
+    entries: VecDeque<(CacheKey, Bytes, Instant)>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -297,19 +316,19 @@ impl CacheInner {
     fn get(&self, key: &CacheKey) -> Option<Bytes> {
         self.entries
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+            .find(|(k, _, expires)| k == key && *expires > Instant::now())
+            .map(|(_, v, _)| v.clone())
     }
 
     fn remove(&mut self, key: &CacheKey) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key)
-            && let Some((_, removed)) = self.entries.remove(pos)
+        if let Some(pos) = self.entries.iter().position(|(k, ..)| k == key)
+            && let Some((_, removed, _)) = self.entries.remove(pos)
         {
             self.total_bytes = self.total_bytes.saturating_sub(removed.len());
         }
     }
 
-    fn insert(&mut self, key: CacheKey, value: Bytes) {
+    fn insert(&mut self, key: CacheKey, value: Bytes, expires: Instant) {
         if value.len() > self.max_bytes || self.max_entries == 0 {
             return;
         }
@@ -317,14 +336,19 @@ impl CacheInner {
         while self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(value.len()) > self.max_bytes
         {
-            if let Some((_, oldest)) = self.entries.pop_front() {
+            if let Some((_, oldest, _)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
             } else {
                 break;
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(value.len());
-        self.entries.push_back((key, value));
+        self.entries.push_back((key, value, expires));
+    }
+
+    fn retain(&mut self, keep: impl Fn(&CacheKey, Instant) -> bool) {
+        self.entries.retain(|(key, _, expires)| keep(key, *expires));
+        self.total_bytes = self.entries.iter().map(|(_, v, _)| v.len()).sum();
     }
 }
 
@@ -334,6 +358,7 @@ impl CacheInner {
 pub struct PosterCache {
     inner: Arc<Mutex<CacheInner>>,
     slots: Arc<Semaphore>,
+    source_deadline: Duration,
 }
 
 impl Default for PosterCache {
@@ -356,7 +381,31 @@ impl PosterCache {
                 max_bytes,
             })),
             slots: Arc::new(Semaphore::new(concurrency.max(1))),
+            source_deadline: POSTER_SOURCE_DEADLINE,
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drops every poster derived from a generation.
+    pub fn invalidate(&self, generation: Uuid) {
+        self.lock().retain(|key, _| key.0 != generation);
+    }
+
+    /// Drops expired posters and returns the generations still cached.
+    pub fn sweep(&self) -> Vec<Uuid> {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.retain(|_, expires| expires > now);
+        inner.entries.iter().map(|(key, ..)| key.0).collect()
+    }
+
+    /// Shortens how long fetching a video into scratch may take.
+    pub fn with_source_deadline(mut self, deadline: Duration) -> Self {
+        self.source_deadline = deadline.min(POSTER_SOURCE_DEADLINE);
+        self
     }
 
     /// Expose a permit acquisition helper for concurrency/busy-slot tests.
@@ -393,6 +442,18 @@ pub async fn poster_with(
     cache: &PosterCache,
     scratch_root: &Path,
 ) -> Result<Bytes, MediaError> {
+    poster_with_limiter(file, catalog, config, cache, scratch_root, None).await
+}
+
+/// Extract or return a cached JPEG poster, gating only cache misses with `admission`.
+pub async fn poster_with_limiter(
+    file: &Resolved,
+    catalog: &Catalog,
+    config: &SandboxConfig,
+    cache: &PosterCache,
+    scratch_root: &Path,
+    admission: Option<(&Limiter, RateKey)>,
+) -> Result<Bytes, MediaError> {
     if !is_validated_video(file) {
         return Err(MediaError::Unsupported);
     }
@@ -400,9 +461,10 @@ pub async fn poster_with(
         return Err(MediaError::Unsupported);
     };
     let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
-    let key: CacheKey = (file.cache_version.clone(), file.facts.revision);
+    let key: CacheKey = (file.generation(), file.facts.revision);
 
     // Check cache FIRST, then re-verify authorization + backing object existence on EVERY hit.
+    // Cache hits never write rate rows.
     let cached = cache
         .inner
         .lock()
@@ -422,30 +484,199 @@ pub async fn poster_with(
         }
     }
 
-    // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
-    let _permit = Arc::clone(&cache.slots)
-        .try_acquire_owned()
-        .map_err(|_| MediaError::Busy)?;
+    let work_permit = if let Some((limiter, rate_key)) = admission {
+        Some(
+            limiter
+                .reserve(rate_key, Class::ExpensiveWork)
+                .await
+                .map_err(|err| match err {
+                    LimitError::ClientRateLimited { retry_after_secs } => {
+                        MediaError::RateLimited(retry_after_secs)
+                    }
+                    LimitError::GlobalSaturated { retry_after_secs } => {
+                        MediaError::Saturated(retry_after_secs)
+                    }
+                    LimitError::Unavailable => MediaError::Unavailable,
+                })?,
+        )
+    } else {
+        None
+    };
 
-    let opened = catalog.open_resolved(file, None).await?;
-    let mut scratch = Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
-        .await
-        .map_err(|err| match err {
-            crate::storage::StoreError::TooLarge => MediaError::TooLarge,
-            crate::storage::StoreError::Absent => MediaError::NotFound,
-            crate::storage::StoreError::Integrity => MediaError::Integrity,
-            _ => MediaError::Unavailable,
-        })?;
+    let result = extract_poster_uncached(file, catalog, config, cache, scratch_root, format).await;
+    if let Some(permit) = work_permit {
+        let _ = permit.release().await;
+    }
+    let jpeg = result?;
 
-    let jpeg = sandbox::extract_poster(&mut scratch, format, config).await?;
-
-    // Re-authorize before caching/returning so revocation during extraction never leaks bytes.
+    // Re-authorize after extraction and permit release before caching/returning
+    // so revocation during extraction or permit settlement never leaks or caches bytes.
     catalog.verify_resolved(file).await?;
 
     cache
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, jpeg.clone());
+        .insert(key, jpeg.clone(), Instant::now() + DERIVATIVE_TTL);
     Ok(jpeg)
+}
+
+async fn extract_poster_uncached(
+    file: &Resolved,
+    catalog: &Catalog,
+    config: &SandboxConfig,
+    cache: &PosterCache,
+    scratch_root: &Path,
+    format: VideoFormat,
+) -> Result<Bytes, MediaError> {
+    // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
+    let _permit = Arc::clone(&cache.slots)
+        .try_acquire_owned()
+        .map_err(|_| MediaError::Busy)?;
+
+    // Dropping the copy on timeout removes it, so no full copy outlives a purge.
+    let mut scratch = tokio::time::timeout(cache.source_deadline, async {
+        let opened = catalog.open_resolved(file, None).await?;
+        Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
+            .await
+            .map_err(|err| match err {
+                crate::storage::StoreError::TooLarge => MediaError::TooLarge,
+                crate::storage::StoreError::Absent => MediaError::NotFound,
+                crate::storage::StoreError::Integrity => MediaError::Integrity,
+                _ => MediaError::Unavailable,
+            })
+    })
+    .await
+    .map_err(|_| MediaError::Unavailable)??;
+
+    sandbox::extract_poster(&mut scratch, format, config).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use futures_util::{StreamExt, stream};
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::{
+        catalog::{ByteKind, CanonicalName, Limits},
+        limits::LimitConfig,
+        retention::Retention,
+        storage::Store,
+    };
+
+    #[sqlx::test]
+    async fn poster_cache_hit_skips_limiter_and_miss_gates_on_expensive_work(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = Store::local(&data).unwrap();
+        let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+        let staged = catalog
+            .stage(stream::iter([Ok(Bytes::from_static(b"video-bytes"))]).boxed())
+            .await
+            .unwrap();
+        let link = catalog
+            .publish(
+                staged,
+                CanonicalName::new("clip.mp4", ".mp4"),
+                ByteKind::Binary,
+                Retention::Fixed { days: 10 },
+            )
+            .await
+            .unwrap();
+
+        // Mark generation_facts as a validated mp4 video so is_validated_video passes.
+        sqlx::query(
+            "INSERT INTO fhost.generation_facts
+             (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms)
+             SELECT generation, 1, 'binary', 'mp4', 'video', 640, 360, 1000
+             FROM fhost.payloads WHERE digest = (SELECT digest FROM fhost.links WHERE id = $1)",
+        )
+        .bind(&link.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let resolved = catalog.resolve(&format!("{}.mp4", link.id)).await.unwrap();
+        let cfg = SandboxConfig::with_socket_and_scratch(
+            Some(dir.path().join("missing-sandbox.sock")),
+            1024,
+            dir.path().join("scratch"),
+        );
+        let cache = PosterCache::default();
+        let limiter = Limiter::new(
+            pool.clone(),
+            LimitConfig {
+                costly_jobs_per_client: 1,
+                costly_jobs_global: 2,
+                ..LimitConfig::default()
+            },
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
+
+        // Populate cache directly, then occupy the client's sole ExpensiveWork slot.
+        let key: CacheKey = (resolved.generation(), resolved.facts.revision);
+        let sentinel = Bytes::from_static(b"\xff\xd8\xff\xd9");
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .insert(key, sentinel.clone(), Instant::now() + DERIVATIVE_TTL);
+        let held = limiter
+            .reserve(RateKey::client(ip), Class::ExpensiveWork)
+            .await
+            .unwrap();
+
+        // Cache hit must succeed WITHOUT writing rate rows or checking ExpensiveWork admission.
+        let hit = poster_with_limiter(
+            &resolved,
+            &catalog,
+            &cfg,
+            &cache,
+            dir.path(),
+            Some((&limiter, RateKey::client(ip))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hit, sentinel);
+
+        // Cache miss while slot is held must fail with RateLimited (429), not hit sandbox.
+        cache.inner.lock().unwrap().remove(&key);
+        let miss = poster_with_limiter(
+            &resolved,
+            &catalog,
+            &cfg,
+            &cache,
+            dir.path(),
+            Some((&limiter, RateKey::client(ip))),
+        )
+        .await;
+        assert!(matches!(miss, Err(MediaError::RateLimited(_))), "{miss:?}");
+
+        held.release().await.unwrap();
+    }
+
+    #[test]
+    fn posters_retire_by_generation_and_age() {
+        let [kept, dropped] = [1, 2].map(Uuid::from_u128);
+        let cache = PosterCache::default();
+        let jpeg = Bytes::from_static(b"poster");
+        let expires = Instant::now() + DERIVATIVE_TTL;
+        cache.lock().insert((kept, Some(1)), jpeg.clone(), expires);
+        cache
+            .lock()
+            .insert((dropped, Some(1)), jpeg.clone(), expires);
+
+        cache.invalidate(dropped);
+        assert_eq!(cache.sweep(), vec![kept]);
+        assert_eq!(cache.lock().total_bytes, jpeg.len());
+
+        cache.lock().insert((kept, Some(1)), jpeg, Instant::now());
+        assert!(cache.lock().get(&(kept, Some(1))).is_none());
+        assert!(cache.sweep().is_empty());
+        assert_eq!(cache.lock().total_bytes, 0);
+    }
 }

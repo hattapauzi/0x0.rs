@@ -5,12 +5,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
+use uuid::Uuid;
 
+mod access;
 mod public;
 
+pub use access::AccessSettings;
 pub use public::PublicSettings;
 #[cfg(test)]
 pub use public::StorageSettings;
@@ -20,6 +23,8 @@ pub use public::StorageSettings;
 pub struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    database_max_connections: Option<u32>,
     #[arg(long, global = true)]
     public_bind: Option<String>,
     #[arg(long, global = true)]
@@ -52,6 +57,32 @@ pub struct Cli {
     storage_region: Option<String>,
     #[arg(long, global = true)]
     media_sandbox_socket: Option<String>,
+    #[arg(long, global = true)]
+    access_trusted_proxies: Option<String>,
+    #[arg(long, global = true)]
+    access_staff_origin: Option<String>,
+    #[arg(long, global = true)]
+    access_development: Option<bool>,
+    #[arg(long, global = true)]
+    access_attribution_days: Option<u32>,
+    #[arg(long, global = true)]
+    access_login_attempts: Option<u32>,
+    #[arg(long, global = true)]
+    access_login_window_minutes: Option<u32>,
+    #[arg(long, global = true)]
+    access_account_login_attempts: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_starts_per_hour: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_bytes_per_hour: Option<u64>,
+    #[arg(long, global = true)]
+    access_uploads_per_client: Option<u32>,
+    #[arg(long, global = true)]
+    access_costly_jobs_per_client: Option<u32>,
+    #[arg(long, global = true)]
+    access_uploads_global: Option<u32>,
+    #[arg(long, global = true)]
+    access_costly_jobs_global: Option<u32>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -64,6 +95,18 @@ pub enum Command {
     Migrate,
     /// Serve public traffic and private health endpoints.
     Serve,
+    /// Staff account and moderation commands.
+    Staff {
+        #[command(flatten)]
+        remote: StaffRemote,
+        #[command(subcommand)]
+        command: StaffCommand,
+    },
+    /// Operator maintenance that needs only database credentials.
+    Maintenance {
+        #[command(subcommand)]
+        command: MaintenanceCommand,
+    },
     /// Run the isolated read-only, networkless, secretless media sidecar.
     MediaSandbox {
         #[arg(long)]
@@ -91,11 +134,251 @@ pub enum Command {
     },
 }
 
+/// How `staff` commands reach the private API. Passwords are never arguments.
+#[derive(Args)]
+pub struct StaffRemote {
+    /// Private staff origin, such as https://staff.example (or STAFF_ENDPOINT).
+    #[arg(long, global = true)]
+    pub endpoint: Option<String>,
+    /// Extra PEM trust anchor for a private TLS proxy (or STAFF_CA_CERT).
+    #[arg(long, global = true)]
+    pub ca_cert: Option<PathBuf>,
+    /// Staff account to sign in as (or STAFF_LOGIN).
+    #[arg(long, global = true)]
+    pub login: Option<String>,
+    /// Read passwords and confirmations from standard input, one per line.
+    #[arg(long, global = true)]
+    pub password_stdin: bool,
+}
+
+#[derive(Subcommand)]
+pub enum MaintenanceCommand {
+    /// Delete upload attribution that is past its disclosure window.
+    ScrubAttribution {
+        /// Rows deleted per transaction.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        batch: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum StaffCommand {
+    /// Provision the initial administrator account on an empty installation (needs the database).
+    Bootstrap {
+        /// Staff account username.
+        #[arg(long)]
+        name: String,
+    },
+    /// Manage staff accounts (Admin).
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    /// Manage scoped fetch tokens (Admin).
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// List and inspect files.
+    File {
+        #[command(subcommand)]
+        command: FileCommand,
+    },
+    /// Preview or apply moderation actions.
+    Action {
+        #[command(subcommand)]
+        command: ActionCommand,
+    },
+    /// Block, list and unblock client networks.
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+    /// Read the audit log.
+    Audit {
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        subject: Option<Uuid>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Follow and retry purges (Admin).
+    Purge {
+        #[command(subcommand)]
+        command: PurgeCommand,
+    },
+}
+
+#[derive(Args)]
+pub struct PageArgs {
+    /// Continue after this ID (`next_after` of the previous page).
+    #[arg(long)]
+    pub after: Option<Uuid>,
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Subcommand)]
+pub enum AccountCommand {
+    List(PageArgs),
+    /// The new account's password is prompted for, or read as the second input line.
+    Create {
+        username: String,
+        #[arg(long, value_parser = ["admin", "moderator"])]
+        role: String,
+    },
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
+    Update {
+        id: Uuid,
+        #[arg(long, group = "change", value_parser = ["admin", "moderator"])]
+        role: Option<String>,
+        #[arg(long, group = "change")]
+        enabled: Option<bool>,
+        #[arg(long, group = "change")]
+        reset_password: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TokenCommand {
+    List(PageArgs),
+    /// The token is shown once: on a terminal, or in a new private file.
+    Issue {
+        name: String,
+        /// Create this file with mode 0600 and write the token to it.
+        #[arg(long)]
+        output_file: Option<PathBuf>,
+    },
+    Revoke {
+        id: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum FileCommand {
+    List(PageArgs),
+    /// Find a link's subjects from its public URL or `<id><ext>`; the URL is never fetched.
+    Find {
+        link: String,
+    },
+    Inspect {
+        subject: Uuid,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ActionCommand {
+    /// Show what an action would change.
+    Preview(ActionArgs),
+    /// Show the impact, ask for confirmation and apply it.
+    Apply(ActionArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ActionType {
+    RemoveLink,
+    Quarantine,
+    Ban,
+    SetHold,
+    /// Admin only.
+    ReleaseHold,
+    Restore,
+    Purge,
+}
+
+impl ActionType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoveLink => "remove_link",
+            Self::Quarantine => "quarantine",
+            Self::Ban => "ban",
+            Self::SetHold => "set_hold",
+            Self::ReleaseHold => "release_hold",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct ActionArgs {
+    pub kind: ActionType,
+    /// abuse, spam, malware, nsfw, copyright, policy_violation, investigation, false_positive,
+    /// operator_request or administration.
+    #[arg(long)]
+    pub reason: String,
+    /// Link or content subject; repeatable.
+    #[arg(long)]
+    pub subject: Vec<Uuid>,
+    /// Select the links attributed to a blocked network.
+    #[arg(long)]
+    pub network: Option<Uuid>,
+    /// Restriction to lift (`restore`); repeatable.
+    #[arg(long)]
+    pub restriction: Vec<Uuid>,
+    #[arg(long)]
+    pub hold_seconds: Option<u64>,
+    /// RFC 3339 timestamp.
+    #[arg(long)]
+    pub hold_until: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum NetworkCommand {
+    Block {
+        /// IP address or CIDR network.
+        network: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, conflicts_with = "expires_at")]
+        duration_seconds: Option<u64>,
+        /// RFC 3339 timestamp.
+        #[arg(long)]
+        expires_at: Option<String>,
+    },
+    List(PageArgs),
+    /// Links attributed to a blocked network (at most 100).
+    Links {
+        id: Uuid,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Unblock {
+        id: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PurgeCommand {
+    Status { subject: Uuid },
+    Retry { subject: Uuid },
+}
+
+pub struct DatabaseSettings {
+    pub database: PgConnectOptions,
+    pub database_max_connections: u32,
+}
+
+impl fmt::Debug for DatabaseSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseSettings")
+            .field("database", &"[REDACTED]")
+            .field("database_max_connections", &self.database_max_connections)
+            .finish()
+    }
+}
+
 pub struct Settings {
     pub public_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub database: PgConnectOptions,
+    pub database_max_connections: u32,
     pub public: PublicSettings,
+    pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
 }
 
@@ -129,6 +412,7 @@ struct FileConfig {
     public: public::PublicFileConfig,
     storage: public::StorageFileConfig,
     media: MediaFileConfig,
+    access: access::AccessFileConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -141,6 +425,7 @@ struct MediaFileConfig {
 #[serde(deny_unknown_fields)]
 struct DatabaseConfig {
     url: Option<String>,
+    max_connections: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -151,23 +436,55 @@ struct ServerConfig {
 }
 
 impl Settings {
-    pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    fn read_file_config(cli: &Cli) -> Result<FileConfig, ConfigError> {
         let path = cli.config.as_deref().unwrap_or(Path::new("config.toml"));
-        let file = match fs::read_to_string(path) {
+        match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], [storage], and [media] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], [media], and [access] fields",
                 )
-            })?,
+            }),
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
-                FileConfig::default()
+                Ok(FileConfig::default())
             }
-            Err(_) => {
-                return Err(ConfigError(
-                    "config: provide a readable UTF-8 config.toml or --config file",
-                ));
-            }
-        };
+            Err(_) => Err(ConfigError(
+                "config: provide a readable UTF-8 config.toml or --config file",
+            )),
+        }
+    }
+
+    pub fn load_database(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<DatabaseSettings, ConfigError> {
+        let file = Self::read_file_config(cli)?;
+        let database = load_database(
+            lookup("DATABASE_URL"),
+            lookup("DATABASE_URL_FILE"),
+            file.database.url,
+        )?;
+        let database_max_connections = load_max_connections(
+            cli.database_max_connections,
+            lookup("DATABASE_MAX_CONNECTIONS"),
+            file.database.max_connections,
+        )?;
+        Ok(DatabaseSettings {
+            database,
+            database_max_connections,
+        })
+    }
+
+    /// The attribution window alone, for maintenance that has no storage or public settings.
+    pub fn load_attribution_days(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<u32, ConfigError> {
+        let file = Self::read_file_config(cli)?;
+        access::load_attribution_days(cli, &file.access, &lookup)
+    }
+
+    pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let file = Self::read_file_config(cli)?;
 
         let public_bind = parse_bind(
             cli.public_bind
@@ -202,7 +519,14 @@ impl Settings {
             lookup("DATABASE_URL_FILE"),
             file.database.url,
         )?;
+        let database_max_connections = load_max_connections(
+            cli.database_max_connections,
+            lookup("DATABASE_MAX_CONNECTIONS"),
+            file.database.max_connections,
+        )?;
         let public = public::load_public(cli, file.public, file.storage, &lookup)?;
+        let access =
+            access::load_access(cli, file.access, &lookup, &public.origin, public.max_bytes)?;
         let media_sandbox_socket = cli
             .media_sandbox_socket
             .clone()
@@ -221,7 +545,9 @@ impl Settings {
             public_bind,
             admin_bind,
             database,
+            database_max_connections,
             public,
+            access,
             media_sandbox_socket,
         })
     }
@@ -283,6 +609,28 @@ fn load_database(
         return Err(INVALID_URI);
     }
     uri.parse().map_err(|_| INVALID_URI)
+}
+
+fn load_max_connections(
+    cli: Option<u32>,
+    env: Option<String>,
+    file: Option<u32>,
+) -> Result<u32, ConfigError> {
+    const GUIDANCE: &str = "database: max_connections must be between 1 and 4096";
+    let value = match (cli, env) {
+        (Some(v), _) => v,
+        (None, Some(raw)) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ConfigError(GUIDANCE));
+            }
+            raw.parse().map_err(|_| ConfigError(GUIDANCE))?
+        }
+        (None, None) => file.unwrap_or(crate::db::DEFAULT_MAX_CONNECTIONS),
+    };
+    if !(1..=4096).contains(&value) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(value)
 }
 
 fn parse_bind(value: &str, guidance: &'static str) -> Result<SocketAddr, ConfigError> {
@@ -877,6 +1225,52 @@ mod tests {
             assert!(
                 err.is_err(),
                 "should reject non-loopback HTTP {remote_http}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_max_connections_precedence_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let default = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(
+            default.database_max_connections,
+            crate::db::DEFAULT_MAX_CONNECTIONS
+        );
+        assert!(default.database_max_connections > 5);
+
+        fs::write(&path, "[database]\nmax_connections = 16\n").unwrap();
+        let from_toml = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(from_toml.database_max_connections, 16);
+
+        let from_env = load(&path, &["check"], |key| match key {
+            "DATABASE_MAX_CONNECTIONS" => Some("48".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(from_env.database_max_connections, 48);
+
+        let from_cli = load(
+            &path,
+            &["--database-max-connections", "64", "check"],
+            |key| match key {
+                "DATABASE_MAX_CONNECTIONS" => Some("invalid".into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.database_max_connections, 64);
+
+        for bad in ["0", "4097", "abc", ""] {
+            assert!(
+                load(&path, &["check"], |key| match key {
+                    "DATABASE_MAX_CONNECTIONS" => Some(bad.into()),
+                    _ => fixture_database(key),
+                })
+                .is_err(),
+                "expected error for {bad:?}"
             );
         }
     }
