@@ -104,11 +104,7 @@ impl AccessSettings {
                 ));
             }
         }
-        if self.attribution_days > MAX_ATTRIBUTION_DAYS {
-            return Err(ConfigError(
-                "access: attribution_days must be between 0 and 3650",
-            ));
-        }
+        check_attribution_days(self.attribution_days)?;
         if self.login_window_minutes == 0 || self.login_window_minutes > MAX_LOGIN_WINDOW_MINUTES {
             return Err(ConfigError(
                 "access: login_window_minutes must be between 1 and 1440",
@@ -163,6 +159,31 @@ impl AccessSettings {
     }
 }
 
+fn check_attribution_days(days: u32) -> Result<(), ConfigError> {
+    if days > MAX_ATTRIBUTION_DAYS {
+        return Err(ConfigError(
+            "access: attribution_days must be between 0 and 3650",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn load_attribution_days(
+    cli: &Cli,
+    file: &AccessFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<u32, ConfigError> {
+    let days = number(
+        cli.access_attribution_days,
+        lookup("ACCESS_ATTRIBUTION_DAYS"),
+        file.attribution_days,
+        DEFAULT_ATTRIBUTION_DAYS,
+        "access: attribution_days must be a non-negative integer",
+    )?;
+    check_attribution_days(days)?;
+    Ok(days)
+}
+
 pub(super) fn load_access(
     cli: &Cli,
     file: AccessFileConfig,
@@ -171,6 +192,7 @@ pub(super) fn load_access(
     max_upload_size: u64,
 ) -> Result<AccessSettings, ConfigError> {
     let defaults = AccessSettings::default();
+    let attribution_days = load_attribution_days(cli, &file, lookup)?;
     let raw_proxies = cli
         .access_trusted_proxies
         .clone()
@@ -196,13 +218,7 @@ pub(super) fn load_access(
         trusted_proxies: proxies,
         staff_origin,
         development,
-        attribution_days: number(
-            cli.access_attribution_days,
-            lookup("ACCESS_ATTRIBUTION_DAYS"),
-            file.attribution_days,
-            defaults.attribution_days,
-            "access: attribution_days must be a non-negative integer",
-        )?,
+        attribution_days,
         login_attempts: number(
             cli.access_login_attempts,
             lookup("ACCESS_LOGIN_ATTEMPTS"),

@@ -32,6 +32,24 @@ services:
     secrets:
       - database_url
 
+  # Physical removal of expired attribution. Schedule externally, for example daily:
+  #   docker compose run --rm scrub-attribution
+  scrub-attribution:
+    build:
+      context: .
+      target: runtime
+    command: ["maintenance", "scrub-attribution"]
+    profiles: ["maintenance"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      ACCESS_ATTRIBUTION_DAYS:
+    secrets:
+      - database_url
+
   media:
     build:
       context: .
@@ -81,6 +99,10 @@ services:
       STORAGE_ROOT: /var/lib/0x0/data
       STORAGE_SCRATCH: /var/lib/0x0/scratch
       MEDIA_SANDBOX_SOCKET: /run/0x0-media/sandbox.sock
+      # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
+      ACCESS_STAFF_ORIGIN:
+      ACCESS_TRUSTED_PROXIES:
+      ACCESS_ATTRIBUTION_DAYS:
     volumes:
       - appdata:/var/lib/0x0/data
       - media_ipc:/run/0x0-media

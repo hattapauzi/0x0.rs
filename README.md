@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.3).** Do **not** deploy v0.3 to the public internet yet. Moderation workflows, authentication, shared rate limiting, scheduled cleanup/reconciliation (v0.5), ClamAV malware scanning, and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land.
+> **Warning — NOT production-ready (v0.4).** Do **not** deploy v0.4 to the public internet yet. Scheduled cleanup/reconciliation (v0.5), ClamAV malware scanning and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land. See [v0.4 limits](#v04-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -141,6 +141,107 @@ The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in up
 | `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
 | `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
 | `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
+
+## Staff API and CLI
+
+Named staff inspect and restrict uploads through a private API on the internal listener, and `0x0 staff` is its client. The API stays disabled until `staff_origin` is set; restrictions already in place are enforced either way.
+
+### Host separation, TLS and proxy trust
+
+- Give the staff origin its own hostname, never the public one, and reach it only over a private network or VPN.
+- Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API rejects any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
+- Never route the public hostname to the admin port.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name staff.internal.example;
+    ssl_certificate /etc/nginx/staff.pem;
+    ssl_certificate_key /etc/nginx/staff.key;
+    location /api/v1/ {
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:8082;
+    }
+}
+```
+
+```bash
+export ACCESS_STAFF_ORIGIN=https://staff.internal.example
+export ACCESS_TRUSTED_PROXIES=172.18.0.1   # the address the app sees the proxy connect from
+docker compose up -d
+```
+
+### Bootstrap the first administrator
+
+Bootstrap is the only staff command that talks to the database. It works once, on an installation with no accounts; there is no default password.
+
+```bash
+docker compose run --rm -T app staff bootstrap --name admin --password-stdin < admin-password
+# natively: DATABASE_URL_FILE=/path/to/url 0x0 staff bootstrap --name admin --password-stdin
+```
+
+### Using the CLI
+
+The CLI needs no server configuration or database. Set the origin and account with `--endpoint`/`STAFF_ENDPOINT` and `--login`/`STAFF_LOGIN`, and add `--ca-cert`/`STAFF_CA_CERT` for a private certificate authority. It accepts `https://` only, verifies certificates, follows no redirects and ignores proxy environment variables. It prompts for passwords without echo, or reads them from standard input with `--password-stdin` (one per line: yours, then a new account password, then any confirmation). No password or token is ever an argument, and none is stored. Each invocation signs in, runs one command and ends its session, so every command counts against the login limits: with the defaults, one account or client address gets 10 commands per 15 minutes before `429`. Raise `login_attempts` and `account_login_attempts` if your staff need more.
+
+```bash
+export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
+0x0 staff account create alice --role moderator
+0x0 staff account list
+0x0 staff account update <id> --enabled false        # or --role, --reset-password
+0x0 staff token issue backup --output-file ./token   # new 0600 file; a terminal also works
+0x0 staff token list
+0x0 staff token revoke <id>
+0x0 staff file list
+0x0 staff file inspect <subject>
+0x0 staff action preview quarantine --reason abuse --subject <subject>
+0x0 staff action apply ban --reason malware --subject <subject> --subject <subject>
+0x0 staff action apply restore --reason false_positive --restriction <id>
+0x0 staff network block 203.0.113.0/24 --duration-seconds 86400
+0x0 staff network list
+0x0 staff network links <id>
+0x0 staff action preview quarantine --reason spam --network <id>
+0x0 staff network unblock <id>
+0x0 staff audit --limit 50
+0x0 staff action apply purge --reason copyright --subject <subject>
+0x0 staff purge status <subject>
+0x0 staff purge retry <subject>
+```
+
+Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+
+### Roles and revocation
+
+| Role | May |
+| --- | --- |
+| Admin | Everything, including accounts, fetch tokens and purge |
+| Moderator | List and inspect files, preview and apply non-purge actions, manage network bans, read audit |
+
+Disabling an account, changing its role or password, or `token revoke` takes effect on every replica at once; sessions also expire after 8 hours. The last enabled administrator cannot be disabled or demoted. Fetch tokens are only for later fetch features and are never accepted as staff credentials.
+
+### Limit defaults, rotation and restarts
+
+The defaults in the table under [access settings](#client-addresses-and-access-settings) are proposals; tune them to your deployment. Also fixed: 8-hour sessions, 24-hour rotation of the keys used to group clients for throttling, 64 concurrent uploads and 8 concurrent costly jobs across all replicas. Rate state lives in unlogged PostgreSQL tables shared by all replicas. Restarting a replica does not reset it, and a crashed replica's concurrency slots free up when their 60-second lease expires. A PostgreSQL crash (not a clean restart) empties these tables, so every budget starts over.
+
+### Attribution privacy and retention
+
+After `attribution_days` (default 7) an upload's client address is no longer disclosed to anyone. That cutoff does not delete the row: physical removal happens only when you run the scrub, so schedule it externally (cron, systemd timer) until v0.5, with the same `attribution_days` as the server.
+
+```bash
+docker compose run --rm scrub-attribution
+# natively: DATABASE_URL_FILE=/path/to/url 0x0 maintenance scrub-attribution
+```
+
+It needs database credentials only, so it is limited to whoever holds them. Scrubbing cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
+
+### v0.4 limits
+
+- A purge takes at least 15 minutes to complete and, until v0.5, advances only when someone runs apply, `purge status` or `purge retry`. Downloads are refused from the moment it is applied.
+- An interrupted upload of purged bytes can leave a private copy, even after the purge reports `complete`; `purge retry` removes it.
+- An upload interrupted before its digest is recorded waits for v0.5 cleanup.
+- The ban left by a purge can be lifted with `restore`, but the purged link stays `451`.
+- Network bulk previews cover at most 100 links at a time.
 
 ## Storage, Permissions, and Media Isolation
 

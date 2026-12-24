@@ -73,6 +73,16 @@ impl Site {
     }
 
     pub async fn replica_with_scratch(&self, scratch: &Path) -> Replica {
+        self.replica_with(scratch, ORIGIN, &[]).await
+    }
+
+    /// A replica whose private staff API expects `staff_origin`, with extra settings.
+    pub async fn replica_with(
+        &self,
+        scratch: &Path,
+        staff_origin: &str,
+        settings: &[(&str, &str)],
+    ) -> Replica {
         let db: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(&self.pool)
             .await
@@ -102,9 +112,10 @@ impl Site {
                 "--storage-scratch",
                 scratch.to_str().unwrap(),
                 "--access-staff-origin",
-                ORIGIN,
+                staff_origin,
             ])
             .env_clear()
+            .envs(settings.iter().copied())
             .env(
                 "DATABASE_URL",
                 format!("{prefix}://{authority}/{db}{query}"),

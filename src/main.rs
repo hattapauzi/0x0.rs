@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod http;
+mod staff_cli;
 
 use std::{
     env,
@@ -10,11 +11,14 @@ use std::{
 };
 
 use clap::Parser;
-use config::{Cli, Command, DatabaseSettings, Settings, StaffCommand};
+use config::{
+    Cli, Command, DatabaseSettings, MaintenanceCommand, Settings, StaffCommand, StaffRemote,
+};
 use http::PublicState;
 use zeroize::Zeroize;
 
 use zero_host::{
+    catalog::attribution,
     csv::CsvCache,
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
@@ -103,9 +107,10 @@ async fn async_main(cli: Cli) -> ExitCode {
                 }
             };
         }
-        Command::Staff { command } => {
-            return run_staff_command(&cli, command, lookup).await;
-        }
+        Command::Staff { .. } => return run_staff(cli, lookup).await,
+        Command::Maintenance {
+            command: MaintenanceCommand::ScrubAttribution { batch },
+        } => return run_scrub(&cli, *batch, lookup).await,
         Command::Check | Command::Serve => {}
         Command::MediaSandbox { .. }
         | Command::DecodeRaster { .. }
@@ -139,6 +144,7 @@ async fn async_main(cli: Cli) -> ExitCode {
         }
         Command::Migrate
         | Command::Staff { .. }
+        | Command::Maintenance { .. }
         | Command::MediaSandbox { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
@@ -156,73 +162,151 @@ async fn run_migrate(settings: DatabaseSettings) -> Result<(), &'static str> {
     result
 }
 
-async fn run_staff_command(
-    cli: &Cli,
-    command: &StaffCommand,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> ExitCode {
-    match command {
-        StaffCommand::Bootstrap {
-            name,
-            password_stdin,
-        } => {
-            if !*password_stdin {
-                eprintln!("staff: --password-stdin is required");
-                return ExitCode::from(2);
-            }
-            if let Err(err) = normalize_name(name) {
-                eprintln!("{err}");
-                return ExitCode::from(2);
-            }
-            let db_settings = match Settings::load_database(cli, lookup) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    eprintln!("{error}");
-                    return ExitCode::from(2);
-                }
-            };
-            let password = match read_password_stdin() {
-                Ok(secret) => secret,
-                Err(message) => {
-                    eprintln!("{message}");
-                    return ExitCode::from(2);
-                }
-            };
-            let pool = match db::connect_with_max(
-                db_settings.database,
-                db_settings.database_max_connections,
-            )
-            .await
-            {
-                Ok(pool) => pool,
-                Err(_) => {
-                    eprintln!("database: failed to connect to PostgreSQL");
-                    return ExitCode::from(1);
-                }
-            };
-            if !db::ready(&pool).await {
-                pool.close().await;
-                eprintln!("database: schema is not ready");
-                return ExitCode::from(1);
-            }
-            let code = match Staff::new(pool.clone()).bootstrap(name, password).await {
-                Ok(account_id) => {
-                    println!("{account_id}");
-                    ExitCode::SUCCESS
-                }
-                Err(err @ (StaffError::InvalidName | StaffError::InvalidPassword)) => {
-                    eprintln!("{err}");
-                    ExitCode::from(2)
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::from(1)
-                }
-            };
-            pool.close().await;
-            code
+/// Most batches one `scrub-attribution` run deletes before asking to be rerun.
+const MAX_SCRUB_BATCHES: u32 = 1000;
+
+async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let settings = Settings::load_database(cli, &lookup)
+        .and_then(|db| Ok((db, Settings::load_attribution_days(cli, &lookup)?)));
+    let (settings, days) = match settings {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let Ok(pool) = db::connect_with_max(settings.database, settings.database_max_connections).await
+    else {
+        eprintln!("database: failed to connect to PostgreSQL");
+        return ExitCode::from(1);
+    };
+    if !db::ready(&pool).await {
+        pool.close().await;
+        eprintln!("database: schema is not ready");
+        return ExitCode::from(1);
+    }
+    let (mut total, mut outcome) = (0, Err("more attribution may remain; run again"));
+    for _ in 0..MAX_SCRUB_BATCHES {
+        let Ok(deleted) = attribution::scrub(&pool, days, batch).await else {
+            outcome = Err("scrub failed");
+            break;
+        };
+        total += deleted;
+        // A short batch can also mean rows locked by another writer; the next run gets those.
+        if deleted < u64::from(batch) {
+            outcome = Ok(());
+            break;
         }
     }
+    pool.close().await;
+    println!("scrubbed {total}");
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("maintenance: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_staff(cli: Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    if matches!(
+        cli.command,
+        Command::Staff {
+            command: StaffCommand::Bootstrap { .. },
+            ..
+        }
+    ) {
+        return run_bootstrap(&cli, lookup).await;
+    }
+    let Command::Staff { remote, command } = cli.command else {
+        unreachable!()
+    };
+    let StaffRemote {
+        endpoint,
+        ca_cert,
+        login,
+        password_stdin,
+    } = remote;
+    let endpoint = staff_cli::StaffEndpoint {
+        url: endpoint.or_else(|| lookup("STAFF_ENDPOINT")),
+        ca_cert: ca_cert.or_else(|| lookup("STAFF_CA_CERT").map(Into::into)),
+        login: login.or_else(|| lookup("STAFF_LOGIN")),
+        password_stdin,
+    };
+    match staff_cli::run(command, endpoint).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // Not eprintln!: a closed stderr must not turn into a panic.
+            let _ = io::Write::write_fmt(&mut io::stderr(), format_args!("{error}\n"));
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+async fn run_bootstrap(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let Command::Staff {
+        remote,
+        command: StaffCommand::Bootstrap { name },
+    } = &cli.command
+    else {
+        unreachable!()
+    };
+    if !remote.password_stdin {
+        eprintln!("staff: --password-stdin is required");
+        return ExitCode::from(2);
+    }
+    if let Err(err) = normalize_name(name) {
+        eprintln!("{err}");
+        return ExitCode::from(2);
+    }
+    let db_settings = match Settings::load_database(cli, lookup) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    let password = match read_password_stdin() {
+        Ok(secret) => secret,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let pool = match db::connect_with_max(
+        db_settings.database,
+        db_settings.database_max_connections,
+    )
+    .await
+    {
+        Ok(pool) => pool,
+        Err(_) => {
+            eprintln!("database: failed to connect to PostgreSQL");
+            return ExitCode::from(1);
+        }
+    };
+    if !db::ready(&pool).await {
+        pool.close().await;
+        eprintln!("database: schema is not ready");
+        return ExitCode::from(1);
+    }
+    let code = match Staff::new(pool.clone()).bootstrap(name, password).await {
+        Ok(account_id) => {
+            println!("{account_id}");
+            ExitCode::SUCCESS
+        }
+        Err(err @ (StaffError::InvalidName | StaffError::InvalidPassword)) => {
+            eprintln!("{err}");
+            ExitCode::from(2)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    };
+    pool.close().await;
+    code
 }
 
 fn read_password_stdin() -> Result<Secret, &'static str> {

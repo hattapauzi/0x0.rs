@@ -64,6 +64,9 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/storage-s3.sh
 
+      - name: Run isolated staff contract (two replicas behind TLS)
+        run: bash tests/staff-contract.sh
+
       - name: Run media sandbox verification (host bwrap and Compose sidecar)
         run: bash tests/media-sandbox.sh
 

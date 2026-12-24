@@ -60,9 +60,12 @@ bash tests/storage-s3.sh
 bash tests/media-sandbox.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/public-contract.sh
 bash tests/compose.sh
+bash tests/staff-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost npm test --prefix tests/browser
 git diff --check main...HEAD
 ```
+
+`tests/staff-contract.sh` needs Docker, OpenSSL, curl and Python 3, but no `DATABASE_URL`. It builds the runtime image, runs PostgreSQL, two replicas and an Nginx TLS proxy on a private network with random loopback ports and throwaway credentials, drives them with the host-built CLI, and removes only what it created.
 
 ### Storage parity and recovery
 

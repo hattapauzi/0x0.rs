@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
+use uuid::Uuid;
 
 mod access;
 mod public;
@@ -96,8 +97,15 @@ pub enum Command {
     Serve,
     /// Staff account and moderation commands.
     Staff {
+        #[command(flatten)]
+        remote: StaffRemote,
         #[command(subcommand)]
         command: StaffCommand,
+    },
+    /// Operator maintenance that needs only database credentials.
+    Maintenance {
+        #[command(subcommand)]
+        command: MaintenanceCommand,
     },
     /// Run the isolated read-only, networkless, secretless media sidecar.
     MediaSandbox {
@@ -126,17 +134,221 @@ pub enum Command {
     },
 }
 
+/// How `staff` commands reach the private API. Passwords are never arguments.
+#[derive(Args)]
+pub struct StaffRemote {
+    /// Private staff origin, such as https://staff.example (or STAFF_ENDPOINT).
+    #[arg(long, global = true)]
+    pub endpoint: Option<String>,
+    /// Extra PEM trust anchor for a private TLS proxy (or STAFF_CA_CERT).
+    #[arg(long, global = true)]
+    pub ca_cert: Option<PathBuf>,
+    /// Staff account to sign in as (or STAFF_LOGIN).
+    #[arg(long, global = true)]
+    pub login: Option<String>,
+    /// Read passwords and confirmations from standard input, one per line.
+    #[arg(long, global = true)]
+    pub password_stdin: bool,
+}
+
+#[derive(Subcommand)]
+pub enum MaintenanceCommand {
+    /// Delete upload attribution that is past its disclosure window.
+    ScrubAttribution {
+        /// Rows deleted per transaction.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        batch: u32,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum StaffCommand {
-    /// Provision the initial administrator account on an empty installation.
+    /// Provision the initial administrator account on an empty installation (needs the database).
     Bootstrap {
         /// Staff account username.
         #[arg(long)]
         name: String,
-        /// Read the account password from standard input.
-        #[arg(long)]
-        password_stdin: bool,
     },
+    /// Manage staff accounts (Admin).
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    /// Manage scoped fetch tokens (Admin).
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// List and inspect files.
+    File {
+        #[command(subcommand)]
+        command: FileCommand,
+    },
+    /// Preview or apply moderation actions.
+    Action {
+        #[command(subcommand)]
+        command: ActionCommand,
+    },
+    /// Block, list and unblock client networks.
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+    /// Read the audit log.
+    Audit {
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        subject: Option<Uuid>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Follow and retry purges (Admin).
+    Purge {
+        #[command(subcommand)]
+        command: PurgeCommand,
+    },
+}
+
+#[derive(Args)]
+pub struct PageArgs {
+    /// Continue after this ID (`next_after` of the previous page).
+    #[arg(long)]
+    pub after: Option<Uuid>,
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Subcommand)]
+pub enum AccountCommand {
+    List(PageArgs),
+    /// The new account's password is prompted for, or read as the second input line.
+    Create {
+        username: String,
+        #[arg(long, value_parser = ["admin", "moderator"])]
+        role: String,
+    },
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true)))]
+    Update {
+        id: Uuid,
+        #[arg(long, group = "change", value_parser = ["admin", "moderator"])]
+        role: Option<String>,
+        #[arg(long, group = "change")]
+        enabled: Option<bool>,
+        #[arg(long, group = "change")]
+        reset_password: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TokenCommand {
+    List(PageArgs),
+    /// The token is shown once: on a terminal, or in a new private file.
+    Issue {
+        name: String,
+        /// Create this file with mode 0600 and write the token to it.
+        #[arg(long)]
+        output_file: Option<PathBuf>,
+    },
+    Revoke {
+        id: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum FileCommand {
+    List(PageArgs),
+    Inspect {
+        subject: Uuid,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ActionCommand {
+    /// Show what an action would change.
+    Preview(ActionArgs),
+    /// Show the impact, ask for confirmation and apply it.
+    Apply(ActionArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ActionType {
+    RemoveLink,
+    Quarantine,
+    Ban,
+    SetHold,
+    Restore,
+    Purge,
+}
+
+impl ActionType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoveLink => "remove_link",
+            Self::Quarantine => "quarantine",
+            Self::Ban => "ban",
+            Self::SetHold => "set_hold",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct ActionArgs {
+    pub kind: ActionType,
+    /// abuse, spam, malware, nsfw, copyright, policy_violation, investigation, false_positive,
+    /// operator_request or administration.
+    #[arg(long)]
+    pub reason: String,
+    /// Link or content subject; repeatable.
+    #[arg(long)]
+    pub subject: Vec<Uuid>,
+    /// Select the links attributed to a blocked network.
+    #[arg(long)]
+    pub network: Option<Uuid>,
+    /// Restriction to lift (`restore`); repeatable.
+    #[arg(long)]
+    pub restriction: Vec<Uuid>,
+    #[arg(long)]
+    pub hold_seconds: Option<u64>,
+    /// RFC 3339 timestamp.
+    #[arg(long)]
+    pub hold_until: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum NetworkCommand {
+    Block {
+        /// IP address or CIDR network.
+        network: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, conflicts_with = "expires_at")]
+        duration_seconds: Option<u64>,
+        /// RFC 3339 timestamp.
+        #[arg(long)]
+        expires_at: Option<String>,
+    },
+    List(PageArgs),
+    /// Links attributed to a blocked network (at most 100).
+    Links {
+        id: Uuid,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    Unblock {
+        id: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PurgeCommand {
+    Status { subject: Uuid },
+    Retry { subject: Uuid },
 }
 
 pub struct DatabaseSettings {
@@ -253,6 +465,15 @@ impl Settings {
             database,
             database_max_connections,
         })
+    }
+
+    /// The attribution window alone, for maintenance that has no storage or public settings.
+    pub fn load_attribution_days(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<u32, ConfigError> {
+        let file = Self::read_file_config(cli)?;
+        access::load_attribution_days(cli, &file.access, &lookup)
     }
 
     pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {

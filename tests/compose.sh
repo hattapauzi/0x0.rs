@@ -13,7 +13,7 @@ dc() {
 }
 
 cleanup() {
-    dc down --volumes --remove-orphans >/dev/null 2>&1 || true
+    dc --profile maintenance down --volumes --remove-orphans >/dev/null 2>&1 || true
     if [[ -n "${TMP_CHECK:-}" && -f "$TMP_CHECK" ]]; then
         rm -f "$TMP_CHECK"
     fi
@@ -62,7 +62,7 @@ unset password
 [[ $(stat -c %a "$SECRETS_DIR") == 700 ]]
 chmod 0644 "$SECRETS_DIR/db_password" "$SECRETS_DIR/database_url"
 
-dc build
+dc --profile maintenance build
 # Verify no secret leaked into the built image history or invalid settings bind.
 image_id=$(docker image inspect -f '{{.Id}}' "${project}-app")
 [[ -n $image_id ]] || { echo "ERROR: could not resolve built image ID for ${project}-app" >&2; exit 1; }
@@ -100,6 +100,13 @@ dc exec -T app sh -ec '
 [[ $(dc port app 8082) == "127.0.0.1:$ADMIN_PORT" ]]
 curl -fsS "http://127.0.0.1:$ADMIN_PORT/readyz"
 [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PUBLIC_PORT/readyz") == 404 ]]
+# Without a configured staff origin neither listener serves the staff API.
+for port in "$PUBLIC_PORT" "$ADMIN_PORT"; do
+    [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/v1/me") == 404 ]]
+done
+# Bootstrap and attribution scrub need database credentials only.
+openssl rand -hex 24 | dc run --rm --no-deps -T app staff bootstrap --name admin --password-stdin >/dev/null
+[[ $(dc run --rm -T scrub-attribution) == "scrubbed 0" ]]
 dc exec -T db psql -U fhost -d fhost -v ON_ERROR_STOP=1 -c 'CREATE TABLE fhost.restart_marker (id int)'
 app_id=$(dc ps -q app)
 dc stop -t 15 app

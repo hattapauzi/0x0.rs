@@ -368,56 +368,61 @@ impl Catalog {
         Ok(())
     }
 
-    /// Deletes up to `batch` attribution rows past their stored disclosure deadline or older than
-    /// `days` (or all rows when `days == 0`). Idempotent and never removes explicit network bans.
+    /// See [`scrub`].
     pub async fn scrub_attribution(&self, days: u32, batch: u32) -> Result<u64, Error> {
-        let days_i32 = checked_attribution_days(days)?;
-        if batch == 0 {
-            return Ok(0);
-        }
-        let batch_i64 = i64::from(batch);
-
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query(
-            "WITH now_ts AS MATERIALIZED (
-                 SELECT clock_timestamp() AS ts
-             ),
-             doomed AS (
-                 SELECT la.link_id
-                 FROM fhost.link_attribution la, now_ts
-                 WHERE $1 = 0
-                    OR la.disclosure_until <= now_ts.ts
-                    OR la.created_at <= now_ts.ts - make_interval(days => $1)
-                 ORDER BY la.disclosure_until ASC, la.created_at ASC, la.link_id ASC
-                 LIMIT $2
-                 FOR UPDATE SKIP LOCKED
-             )
-             DELETE FROM fhost.link_attribution la
-             USING doomed
-             WHERE la.link_id = doomed.link_id",
-        )
-        .bind(days_i32)
-        .bind(batch_i64)
-        .execute(&mut *tx)
-        .await?;
-
-        let deleted = res.rows_affected();
-        if deleted > 0 {
-            audit::append(
-                &mut tx,
-                AuditEvent::new(
-                    AuditActor::System,
-                    Uuid::nil(),
-                    AuditAction::AttributionScrub,
-                    AuditReason::RetentionCutoff,
-                ),
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        }
-        tx.commit().await?;
-        Ok(deleted)
+        scrub(&self.pool, days, batch).await
     }
+}
+
+/// Deletes up to `batch` attribution rows past their stored disclosure deadline or older than
+/// `days` (or all rows when `days == 0`). Idempotent and never removes explicit network bans.
+pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
+    let days_i32 = checked_attribution_days(days)?;
+    if batch == 0 {
+        return Ok(0);
+    }
+    let batch_i64 = i64::from(batch);
+
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query(
+        "WITH now_ts AS MATERIALIZED (
+             SELECT clock_timestamp() AS ts
+         ),
+         doomed AS (
+             SELECT la.link_id
+             FROM fhost.link_attribution la, now_ts
+             WHERE $1 = 0
+                OR la.disclosure_until <= now_ts.ts
+                OR la.created_at <= now_ts.ts - make_interval(days => $1)
+             ORDER BY la.disclosure_until ASC, la.created_at ASC, la.link_id ASC
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM fhost.link_attribution la
+         USING doomed
+         WHERE la.link_id = doomed.link_id",
+    )
+    .bind(days_i32)
+    .bind(batch_i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let deleted = res.rows_affected();
+    if deleted > 0 {
+        audit::append(
+            &mut tx,
+            AuditEvent::new(
+                AuditActor::System,
+                Uuid::nil(),
+                AuditAction::AttributionScrub,
+                AuditReason::RetentionCutoff,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    }
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 pub async fn create_network_ban(

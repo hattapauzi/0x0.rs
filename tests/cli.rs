@@ -672,3 +672,45 @@ fn bootstrap_cli_requires_db_only_and_redacts_secrets() {
     );
     assert!(!combined.contains(DB_PASSWORD_SENTINEL));
 }
+
+#[test]
+fn staff_and_maintenance_need_no_server_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    // Unreadable as server configuration: a remote command must not load it.
+    fs::write(dir.path().join("config.toml"), "not toml [").unwrap();
+    let stderr = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let missing = run_0x0(dir.path(), &["staff", "audit"], &[]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("STAFF_ENDPOINT"));
+    let from_env = run_0x0(
+        dir.path(),
+        &["staff", "audit"],
+        &[
+            ("STAFF_ENDPOINT", "http://staff.example.test"),
+            ("STAFF_LOGIN", "admin"),
+        ],
+    );
+    assert_eq!(from_env.status.code(), Some(2));
+    assert!(stderr(&from_env).contains("https://"));
+
+    fs::remove_file(dir.path().join("config.toml")).unwrap();
+    let scrub = ["maintenance", "scrub-attribution"];
+    let no_database = run_0x0(dir.path(), &scrub, &[]);
+    assert_eq!(no_database.status.code(), Some(2));
+    assert!(stderr(&no_database).contains("DATABASE_URL"));
+    let bad_window = run_0x0(
+        dir.path(),
+        &scrub,
+        &[
+            (
+                "DATABASE_URL",
+                "postgres://user:sentinel-secret@127.0.0.1:1/db",
+            ),
+            ("ACCESS_ATTRIBUTION_DAYS", "3651"),
+        ],
+    );
+    assert_eq!(bad_window.status.code(), Some(2));
+    assert!(stderr(&bad_window).contains("attribution_days"));
+    assert!(!stderr(&bad_window).contains("sentinel-secret"));
+}
