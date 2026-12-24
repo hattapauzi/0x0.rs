@@ -37,7 +37,7 @@ use tokio::{
 };
 use zero_host::{
     catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, ScanGate},
-    jobs::{JobKind, Maintenance, Ran, enqueue},
+    jobs::{JobError, JobKind, Maintenance, Ran, enqueue},
     retention::Retention,
     scan::{ScanError, Scanner, Verdict},
     storage::{ByteStream, StoreError},
@@ -2176,6 +2176,8 @@ fn maintenance(pool: &PgPool, catalog: &Catalog) -> Maintenance {
 
 async fn reclaim_job(pool: &PgPool, catalog: &Catalog) {
     catalog.ensure_storage_marker().await.unwrap();
+    // A change of the rule has queued a scans job, which is not the one to run here.
+    sql(pool, "DELETE FROM fhost.jobs WHERE kind = 'scans'").await;
     enqueue(pool, JobKind::Reclaim).await.unwrap();
     let ran = timeout(SLOW, maintenance(pool, catalog).run_one()).await;
     assert_eq!(ran.unwrap().unwrap(), Ran::Done(JobKind::Reclaim));
@@ -3158,4 +3160,586 @@ async fn a_release_that_loses_storage_is_unavailable(pool: PgPool) {
         )
         .await
     );
+}
+
+// Scan what is already there, and again every week.
+
+const BROKEN: &[u8] = b"stream: broken ERROR\0";
+
+/// Files published while no scan was required, then the rule that requires one, and a
+/// worker whose daemon answers every file with `verdict`.
+async fn library(
+    pool: &PgPool,
+    files: &[&'static [u8]],
+    verdict: Option<&'static [u8]>,
+) -> (TempDir, Catalog, Daemon, Vec<Link>) {
+    apply(pool, &OFF).await;
+    let (root, catalog) = support::catalog(pool, Limits::default());
+    catalog.ensure_storage_marker().await.unwrap();
+    let mut links = Vec::new();
+    for (n, bytes) in files.iter().enumerate() {
+        links.push(online(&catalog, bytes, &format!("f{n}")).await);
+    }
+    apply(pool, &REQUIRED).await;
+    let daemon = Daemon::new(verdict);
+    let catalog = catalog.with_scanner(scanner(&daemon));
+    (root, catalog, daemon, links)
+}
+
+/// Queues the scans job, if nothing has yet, and runs it.
+async fn pass(pool: &PgPool, catalog: &Catalog) -> Ran {
+    enqueue(pool, JobKind::Scans).await.unwrap();
+    let ran = timeout(SLOW, maintenance(pool, catalog).run_one()).await;
+    ran.unwrap().unwrap()
+}
+
+/// [`pass`] on its own, for a test that holds the daemon.
+fn passing(pool: &PgPool, maintenance: Maintenance) -> JoinHandle<Result<Ran, JobError>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        enqueue(&pool, JobKind::Scans).await.unwrap();
+        maintenance.run_one().await
+    })
+}
+
+const DONE: Ran = Ran::Done(JobKind::Scans);
+const FAILED: Ran = Ran::Failed(JobKind::Scans);
+
+/// State, attempts and failure of the newest scans job.
+async fn scans_job(pool: &PgPool) -> (String, i32, Option<String>) {
+    sqlx::query_as(
+        "SELECT state, attempts, failure FROM fhost.jobs
+         WHERE kind = 'scans' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The scan row of `bytes` satisfies `condition`.
+async fn row(pool: &PgPool, bytes: &[u8], condition: &str) -> bool {
+    sqlx::query_scalar(&format!(
+        "SELECT coalesce((SELECT {condition} FROM fhost.scans WHERE digest = $1), false)"
+    ))
+    .bind(sha(bytes).as_slice())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Every retry that is waiting comes due, as time would.
+async fn waited(pool: &PgPool) {
+    sql(
+        pool,
+        "UPDATE fhost.scans SET next_at = clock_timestamp() WHERE next_at IS NOT NULL",
+    )
+    .await;
+}
+
+async fn retry(pool: &PgPool) -> String {
+    let (code, stdout, stderr) = zero(pool, &["policy", "retry"], &[]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    stdout
+}
+
+#[sqlx::test]
+async fn backfill_scans_every_present_file(pool: PgPool) {
+    let files: [&[u8]; 3] = [b"one", b"two", b"three"];
+    let (_root, catalog, mut daemon, _) = library(&pool, &files, Some(OK)).await;
+    // Changing the rule has queued the job already, and repeating it queues nothing.
+    assert_eq!(scans_job(&pool).await.0, "pending");
+    // An expired link does not excuse the bytes that are still stored.
+    sql(
+        &pool,
+        "UPDATE fhost.links SET state = 'expired' WHERE canonical_name = 'f0'",
+    )
+    .await;
+    assert!(status(&pool).await.1.contains("never_scanned=3 "));
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 3);
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("clean=3 never_scanned=0 "), "{stdout}");
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 0);
+    apply(&pool, &REQUIRED).await;
+    assert_eq!(scans_job(&pool).await.0, "succeeded");
+}
+
+#[sqlx::test]
+async fn backfill_blocks_what_it_finds(pool: PgPool) {
+    let (_root, catalog, _daemon, links) = library(&pool, &[b"bad"], Some(EICAR)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(resolved(&catalog, &links[0]).await, Err(Error::Restricted));
+    assert_eq!((count(&pool, MALWARE).await, blocks(&pool).await), (1, 1));
+}
+
+#[sqlx::test]
+async fn due_after_rescan_days_only(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], Some(OK)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 2);
+    // Newer signatures alone make nothing due, nor does six days and a bit.
+    daemon.rules().signatures += 1;
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '6 days 23 hours'",
+    )
+    .await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 0);
+    sqlx::query(
+        "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '7 days 1 minute'
+         WHERE digest = $1",
+    )
+    .bind(sha(b"two").as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.next().await.body, b"two");
+    assert_eq!(daemon.scanned(), 0);
+}
+
+#[sqlx::test]
+async fn new_revision_makes_everything_due(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], Some(OK)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 2);
+    apply(
+        &pool,
+        &[("SCAN_VIRUS", "required"), ("SCAN_RESCAN_DAYS", "30")],
+    )
+    .await;
+    assert_eq!(scans_job(&pool).await.0, "pending");
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 2);
+}
+
+#[sqlx::test]
+async fn outage_keeps_links_and_fails_visibly(pool: PgPool) {
+    let (_root, catalog, daemon, links) = library(&pool, &[b"one"], Some(OK)).await;
+    let untouched = "NOT EXISTS (SELECT 1 FROM fhost.scans)";
+    daemon.rules().signed = Utc::now() - Duration::from_secs(3 * 86_400);
+    assert_eq!(pass(&pool, &catalog).await, FAILED);
+    daemon.stop();
+    // Asked afresh, as the answer about the engine stands for a few seconds.
+    let catalog = catalog.with_scanner(scanner(&daemon));
+    assert_eq!(pass(&pool, &catalog).await, FAILED);
+    // One try: the next one is the next hour's.
+    assert_eq!(
+        scans_job(&pool).await,
+        ("failed".into(), 1, Some("scanner".into()))
+    );
+    assert!(truth(&pool, untouched).await);
+    assert_eq!(resolved(&catalog, &links[0]).await, Ok(()));
+    let (code, stdout, _) = zero(&pool, &["maintenance", "status"], &[]).await;
+    assert_eq!(code, Some(1));
+    assert!(
+        stdout.contains(
+            "scans state=failed last_success=never attempts=1 failure=scanner health=failed\n"
+        ),
+        "{stdout}"
+    );
+
+    // A worker with no socket says the same, as long as scans are required.
+    let (_other, unset) = support::catalog(&pool, Limits::default());
+    assert_eq!(pass(&pool, &unset).await, FAILED);
+    assert_eq!(scans_job(&pool).await.2.as_deref(), Some("scanner"));
+    apply(&pool, &OFF).await;
+    assert_eq!(pass(&pool, &unset).await, DONE);
+}
+
+#[sqlx::test]
+async fn a_daemon_that_dies_mid_file_fails_no_file(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], None).await;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    let bytes = held.body.clone();
+    daemon.stop();
+    drop(held);
+    assert_eq!(running.await.unwrap(), Ok(FAILED));
+    assert_eq!(scans_job(&pool).await.2.as_deref(), Some("scanner"));
+    // Nothing is held against the file, but it is not the first to be tried next time: one
+    // that brings the daemon down must not stand in front of the others for ever.
+    assert!(
+        row(
+            &pool,
+            &bytes,
+            "failure IS NULL AND failures = 0 AND lease_token IS NULL
+             AND next_at > clock_timestamp() + interval '23 hours'"
+        )
+        .await
+    );
+    assert_eq!(count(&pool, "FROM fhost.scans").await, 1);
+}
+
+#[sqlx::test]
+async fn too_large_goes_to_staff_without_retry_loops(pool: PgPool) {
+    let (_root, catalog, mut daemon, links) =
+        library(&pool, &[b"tiny", b"too large"], Some(OK)).await;
+    let catalog = catalog.with_scanner(Scanner::new(daemon.socket.clone(), 4));
+    let tries = async |n: i32| {
+        row(
+            &pool,
+            b"too large",
+            &format!("failure = 'limit' AND failures = {n}"),
+        )
+        .await
+    };
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 1);
+    assert!(tries(1).await);
+    assert!(status(&pool).await.1.contains("too_large=1 failing=0 "));
+    assert_eq!(resolved(&catalog, &links[1]).await, Ok(()));
+    waited(&pool).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(tries(1).await);
+    // Staff ask, or the rule changes.
+    assert_eq!(retry(&pool).await, "retry=1\n");
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(tries(2).await);
+    apply(
+        &pool,
+        &[("SCAN_VIRUS", "required"), ("SCAN_RESCAN_DAYS", "30")],
+    )
+    .await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(tries(3).await);
+}
+
+#[sqlx::test]
+async fn transient_failures_back_off(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"flaky"], Some(BROKEN)).await;
+    let failed = async |n: i32, after: &str, before: &str| {
+        row(
+            &pool,
+            b"flaky",
+            &format!(
+                "failure = 'scanner' AND failures = {n} AND clean_at IS NULL
+                 AND next_at > clock_timestamp() + interval '{after}'
+                 AND next_at <= clock_timestamp() + interval '{before}'"
+            ),
+        )
+        .await
+    };
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(failed(1, "4 minutes", "5 minutes").await);
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 1);
+    waited(&pool).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(failed(2, "9 minutes", "10 minutes").await);
+    sql(&pool, "UPDATE fhost.scans SET failures = 30").await;
+    waited(&pool).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(failed(31, "23 hours", "24 hours").await);
+    daemon.rules().verdict = Some(OK);
+    waited(&pool).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(
+        row(
+            &pool,
+            b"flaky",
+            "failure IS NULL AND failures = 0 AND clean_at IS NOT NULL"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn a_missing_object_is_a_storage_failure(pool: PgPool) {
+    let (root, catalog, _daemon, _) = library(&pool, &[b"lost", b"kept"], Some(OK)).await;
+    let generation: Uuid =
+        sqlx::query_scalar("SELECT generation FROM fhost.payloads WHERE digest = $1")
+            .bind(sha(b"lost").as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    std::fs::remove_file(root.path().join(format!("private/{generation}"))).unwrap();
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert!(
+        row(
+            &pool,
+            b"lost",
+            "failure = 'storage' AND clean_at IS NULL AND infected_at IS NULL"
+        )
+        .await
+    );
+    assert!(row(&pool, b"kept", "clean_at IS NOT NULL").await);
+}
+
+#[sqlx::test]
+async fn a_daemon_that_fails_every_file_ends_the_pass(pool: PgPool) {
+    let files: Vec<&'static [u8]> = (0..25)
+        .map(|n| &*format!("file {n}").into_bytes().leak())
+        .collect();
+    let (_root, catalog, mut daemon, _) = library(&pool, &files, Some(BROKEN)).await;
+    assert_eq!(pass(&pool, &catalog).await, FAILED);
+    assert_eq!(daemon.scanned(), 20);
+    // The files that keep failing do not count against the ones not tried yet.
+    waited(&pool).await;
+    daemon.rules().verdict = None;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    for n in 0..25 {
+        let held = daemon.next().await;
+        held.reply.send(if n < 20 { BROKEN } else { OK }).unwrap();
+    }
+    assert_eq!(running.await.unwrap(), Ok(DONE));
+    assert_eq!(
+        count(&pool, "FROM fhost.scans WHERE clean_at IS NOT NULL").await,
+        5
+    );
+}
+
+#[sqlx::test]
+async fn a_long_scan_keeps_its_job_lease(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"slow"], None).await;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET lease_until = clock_timestamp() + interval '60 seconds'
+         WHERE state = 'running'",
+    )
+    .await;
+    until(
+        &pool,
+        "(SELECT lease_until > clock_timestamp() + interval '100 seconds'
+          FROM fhost.jobs WHERE state = 'running')",
+    )
+    .await;
+    held.reply.send(OK).unwrap();
+    assert_eq!(running.await.unwrap(), Ok(DONE));
+    assert!(row(&pool, b"slow", "clean_at IS NOT NULL").await);
+}
+
+#[sqlx::test]
+async fn a_stale_worker_records_nothing(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"taken"], None).await;
+    // The job lease goes to another worker.
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET lease_token = gen_random_uuid() WHERE state = 'running'",
+    )
+    .await;
+    held.reply.send(EICAR).unwrap();
+    assert_eq!(running.await.unwrap(), Err(JobError::Stale));
+    assert!(
+        row(
+            &pool,
+            b"taken",
+            "infected_at IS NULL AND clean_at IS NULL AND lease_token IS NULL"
+        )
+        .await
+    );
+    assert_eq!(count(&pool, MALWARE).await, 0);
+
+    // The lease on the file goes to another scan.
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET lease_until = clock_timestamp() WHERE state = 'running'",
+    )
+    .await;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    let other = Uuid::new_v4();
+    sqlx::query("UPDATE fhost.scans SET lease_token = $1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    held.reply.send(EICAR).unwrap();
+    assert_eq!(running.await.unwrap(), Ok(DONE));
+    assert!(
+        row(
+            &pool,
+            b"taken",
+            &format!("infected_at IS NULL AND lease_token = '{other}'")
+        )
+        .await
+    );
+    assert_eq!(count(&pool, MALWARE).await, 0);
+}
+
+#[sqlx::test]
+async fn stopping_gives_the_file_back(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"slow"], None).await;
+    let (stop, stopped) = watch::channel(false);
+    let running = passing(
+        &pool,
+        Maintenance {
+            stop: stopped,
+            ..maintenance(&pool, &catalog)
+        },
+    );
+    let _held = daemon.next().await;
+    stop.send_replace(true);
+    assert_eq!(
+        timeout(SLOW, running).await.unwrap().unwrap(),
+        Ok(Ran::Released(JobKind::Scans))
+    );
+    assert_eq!(scans_job(&pool).await, ("pending".into(), 0, None));
+    assert!(
+        row(
+            &pool,
+            b"slow",
+            "lease_token IS NULL AND failure IS NULL AND clean_at IS NULL AND next_at IS NULL"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn blocked_and_purging_content_is_skipped(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) =
+        library(&pool, &[b"blocked", b"purging", b"plain"], Some(OK)).await;
+    for (bytes, column) in [
+        (b"blocked".as_slice(), "blocked"),
+        (b"purging", "purge_pending"),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE fhost.payloads SET {column} = true WHERE digest = $1"
+        ))
+        .bind(sha(bytes).as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.next().await.body, b"plain");
+    assert_eq!(daemon.scanned(), 0);
+}
+
+#[sqlx::test]
+async fn uploads_go_first(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let site = Site::new(&pool).await;
+    site.publish(b"same", "old").await;
+    site.publish(b"other", "other").await;
+    apply(&pool, &REQUIRED).await;
+    let mut front = Daemon::new(None);
+    let mut back = Daemon::new(None);
+    let replica = server(&site, &front).await;
+    let worker = site.catalog.clone().with_scanner(scanner(&back));
+
+    // An upload is scanning these bytes: the job leaves them to it and does not wait.
+    let upload = uploading(&replica, b"same");
+    let held = front.next().await;
+    let running = passing(&pool, maintenance(&pool, &worker));
+    let other = back.next().await;
+    assert_eq!(other.body, b"other");
+    other.reply.send(OK).unwrap();
+    assert_eq!(timeout(SLOW, running).await.unwrap().unwrap(), Ok(DONE));
+    assert_eq!(back.scanned(), 0);
+    held.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap().0, 200);
+
+    // The job is scanning them: an upload of exactly these bytes waits for its result.
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '8 days'",
+    )
+    .await;
+    sqlx::query("UPDATE fhost.scans SET clean_at = clock_timestamp() WHERE digest = $1")
+        .bind(sha(b"other").as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let running = passing(&pool, maintenance(&pool, &worker));
+    let held = back.next().await;
+    assert_eq!(held.body, b"same");
+    let asked_before = front.contacts.load(Ordering::SeqCst);
+    let upload = uploading(&replica, b"same");
+    staged(&pool, 1).await;
+    // A file that is not being scanned is not held up.
+    let unrelated = uploading(&replica, b"unrelated");
+    front.next().await.reply.send(OK).unwrap();
+    assert_eq!(unrelated.await.unwrap().0, 200);
+    held.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap().0, 200);
+    assert_eq!(running.await.unwrap(), Ok(DONE));
+    assert_eq!(front.scanned(), 0);
+    assert!(front.contacts.load(Ordering::SeqCst) >= asked_before);
+}
+
+#[sqlx::test]
+async fn policy_retry_makes_failures_due(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], Some(BROKEN)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 2);
+    daemon.rules().verdict = Some(OK);
+    assert_eq!(retry(&pool).await, "retry=2\n");
+    assert_eq!(scans_job(&pool).await.0, "pending");
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 2);
+    assert_eq!(retry(&pool).await, "retry=0\n");
+}
+
+#[sqlx::test]
+async fn an_empty_library_succeeds(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[], Some(OK)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 0);
+}
+
+/// The systemd unit runs `worker --drain`, and nothing else is queued while it runs.
+#[sqlx::test]
+async fn a_drain_leaves_a_long_backfill_for_the_next_run(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) =
+        library(&pool, &[b"one", b"two", b"three", b"four"], None).await;
+    let worker = maintenance(&pool, &catalog);
+    let answering = async {
+        for _ in 0..3 {
+            let held = daemon.next().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(250)).await;
+            tokio::time::resume();
+            held.reply.send(OK).unwrap();
+        }
+    };
+    let (drained, ()) = tokio::join!(timeout(SLOW * 30, worker.work(true)), answering);
+    assert!(drained.unwrap());
+    assert_eq!(daemon.scanned(), 0);
+    assert_eq!(scans_job(&pool).await, ("pending".into(), 0, None));
+    assert!(
+        truth(
+            &pool,
+            "due_after > clock_timestamp() FROM fhost.jobs WHERE kind = 'scans'"
+        )
+        .await
+    );
+}
+
+/// Four detections that cannot be recorded yet must not stop other uploads being scanned.
+#[sqlx::test]
+async fn a_detection_being_recorded_holds_no_slot(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    for statement in [
+        "CREATE TABLE public.outage ()",
+        "CREATE FUNCTION public.outage() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF to_regclass('public.outage') IS NOT NULL THEN RAISE EXCEPTION 'outage'; END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER outage BEFORE INSERT ON fhost.restrictions
+         FOR EACH ROW EXECUTE FUNCTION public.outage()",
+    ] {
+        sql(&pool, statement).await;
+    }
+    let mut daemon = Daemon::new(None);
+    let mut infected = Vec::new();
+    for bytes in [b"bad 1".as_slice(), b"bad 2", b"bad 3", b"bad 4"] {
+        infected.push(gate(&catalog, scanner(&daemon), bytes).await);
+        daemon.next().await.reply.send(EICAR).unwrap();
+    }
+    let clean = gate(&catalog, scanner(&daemon), b"fine").await;
+    daemon.next().await.reply.send(OK).unwrap();
+    assert_eq!(clean.await.unwrap(), Ok(()));
+    sql(&pool, "DROP TABLE public.outage").await;
+    for upload in infected {
+        assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+    }
 }

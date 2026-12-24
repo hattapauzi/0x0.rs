@@ -22,6 +22,7 @@ pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub(crate) use purge::{Pace, Stop};
 pub use read::{Opened, Resolved};
+pub(crate) use scan::{DuePhase, Rescan};
 pub use scan::{Policy, ScanGate};
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};

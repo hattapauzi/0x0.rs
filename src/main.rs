@@ -127,6 +127,9 @@ async fn async_main(cli: Cli) -> ExitCode {
         Command::Policy {
             command: PolicyCommand::Status,
         } => return run_policy_status(&cli, lookup).await,
+        Command::Policy {
+            command: PolicyCommand::Retry,
+        } => return run_policy_retry(&cli, lookup).await,
         Command::Scheduler { once } => return run_scheduler(&cli, *once, lookup).await,
         Command::Check | Command::Serve | Command::Worker { .. } => {}
         Command::MediaSandbox { .. }
@@ -336,6 +339,10 @@ async fn run_policy_apply(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) ->
         Err(code) => return code,
     };
     let applied = scan::apply(&pool, virus, rescan_days).await;
+    // The hourly schedule covers for a job that could not be queued now.
+    if matches!(applied, Ok(Some(_))) && jobs::enqueue(&pool, JobKind::Scans).await.is_err() {
+        eprintln!("policy: the scans job was not queued");
+    }
     pool.close().await;
     let Ok(applied) = applied else {
         eprintln!("policy: apply failed");
@@ -344,6 +351,22 @@ async fn run_policy_apply(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) ->
     let line = applied.map_or_else(|| "unchanged\n".into(), describe);
     // Not println!: a closed stdout must not turn into a panic.
     let _ = io::Write::write_all(&mut io::stdout(), line.as_bytes());
+    ExitCode::SUCCESS
+}
+
+async fn run_policy_retry(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {
+    let pool = match database_only(cli, lookup).await {
+        Ok(pool) => pool,
+        Err(code) => return code,
+    };
+    let due = scan::retry(&pool).await;
+    pool.close().await;
+    let Ok(due) = due else {
+        eprintln!("policy: retry failed");
+        return ExitCode::from(1);
+    };
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), format!("retry={due}\n").as_bytes());
     ExitCode::SUCCESS
 }
 
@@ -448,6 +471,11 @@ async fn run_worker(settings: Settings, drain: bool) -> ExitCode {
         pool.close().await;
         eprintln!("storage: failed to initialize catalog");
         return ExitCode::from(1);
+    };
+    // For the scans job.
+    let catalog = match settings.scan_clamd_socket {
+        Some(socket) => catalog.with_scanner(Scanner::new(socket, settings.scan_max_bytes)),
+        None => catalog,
     };
     init_job_logs();
     let maintenance = Maintenance {

@@ -12,9 +12,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Failure, JobError, JobKind, Lease, claim, schedule_due, sweep_and_claim};
+use super::{Failure, JobError, JobKind, Lease, claim, postpone, schedule_due, sweep_and_claim};
 use crate::{
-    catalog::{Catalog, Deletion, Error, Pace, Reclaimed, Stop, attribution},
+    catalog::{Catalog, Deletion, DuePhase, Error, Pace, Reclaimed, Rescan, Stop, attribution},
     staff::sessions,
 };
 
@@ -30,6 +30,13 @@ const REFUSALS: u32 = 20;
 pub const EXPIRED_LINK_DAYS: std::ops::RangeInclusive<u32> = 1..=3650;
 /// How often an idle worker looks for a job.
 const WORKER_POLL: Duration = Duration::from_secs(5);
+/// A drain stops taking the scans job up after this long, so that the pass of a systemd
+/// timer ends and the next one can queue the other kinds.
+const DRAIN_SCAN_BUDGET: Duration = Duration::from_secs(10 * 60);
+/// Long enough for the drain to end, short enough for the next timer to find the job due.
+const DRAIN_SCAN_PAUSE: Duration = Duration::from_secs(60);
+/// This many files in a row that could not be scanned end a run.
+const SCAN_FAILURES: u32 = 20;
 const SCHEDULER_POLL: Duration = Duration::from_secs(30);
 /// Doubles with each further database failure, up to the maximum.
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
@@ -79,6 +86,7 @@ impl Maintenance {
     pub async fn work(&self, drain: bool) -> bool {
         let mut clean = true;
         let mut drained = false;
+        let began = Instant::now();
         repeat(&self.stop, async || {
             // A claim that errs may still have committed.
             let (abandoned, lease) = sweep_and_claim(&self.pool)
@@ -99,7 +107,12 @@ impl Maintenance {
             let kind = lease.kind().as_str();
             match self.run(lease).await {
                 Ok(Ran::Done(_)) => tracing::info!(kind, "job succeeded"),
-                Ok(Ran::Again(_)) => tracing::info!(kind, "job has work left"),
+                Ok(Ran::Again(done)) => {
+                    tracing::info!(kind, "job has work left");
+                    if drain && done == JobKind::Scans && began.elapsed() >= DRAIN_SCAN_BUDGET {
+                        postpone(&self.pool, done, DRAIN_SCAN_PAUSE).await?;
+                    }
+                }
                 Ok(Ran::Released(_)) => tracing::info!(kind, "job released"),
                 Ok(Ran::Failed(_)) => {
                     clean = false;
@@ -138,6 +151,7 @@ impl Maintenance {
             }
             JobKind::Reclaim => self.reclaim(&lease, started).await,
             JobKind::Purges => self.purges(&lease, started + RUN_BUDGET).await,
+            JobKind::Scans => self.scans(&lease, started + RUN_BUDGET).await,
         };
         let failure = match end {
             Ok(End::Done) => {
@@ -322,6 +336,77 @@ impl Maintenance {
         Ok(end(worst, End::Done))
     }
 
+    /// Scans the stored files that are due, one at a time: retries first, then files never
+    /// scanned, then the oldest results. Every file taken up leaves that list, or ends the
+    /// run, or is passed by the cursor, so none can hold back the others.
+    async fn scans(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        let Some(policy) = self.catalog.policy().await.map_err(unavailable)? else {
+            return Ok(End::Done);
+        };
+        if !policy.virus {
+            return Ok(End::Done);
+        }
+        let Some(scanner) = self.catalog.scanner() else {
+            tracing::warn!("scans are required, and this worker has no scanner socket");
+            return Ok(End::Failed(Failure::Scanner));
+        };
+        // Once before anything is touched: an outage leaves every result as it was.
+        if self.catalog.fit_engine(scanner).await?.is_none() {
+            return Ok(End::Failed(Failure::Scanner));
+        }
+        if !self.right_storage().await? {
+            return Ok(End::Failed(Failure::Storage));
+        }
+        let pace = Pace {
+            lease,
+            until,
+            stop: &self.stop,
+        };
+        let mut attempted = false;
+        let mut streak = 0;
+        for phase in DuePhase::ALL {
+            let mut after = None;
+            loop {
+                let (due, next) = self
+                    .catalog
+                    .due_files(policy, phase, after.as_ref(), PAGE)
+                    .await
+                    .map_err(unavailable)?;
+                for digest in due {
+                    if self.stopping() {
+                        return Ok(End::Stopped);
+                    }
+                    if attempted && Instant::now() >= until {
+                        return Ok(End::Again);
+                    }
+                    match self.catalog.rescan(scanner, digest, pace).await? {
+                        // A recorded file has renewed the lease with its result, so only
+                        // this needs a commit of its own.
+                        Rescan::Skipped => lease.renew().await?,
+                        Rescan::Recorded => streak = 0,
+                        // Broken files that are tried again say nothing about the rest.
+                        Rescan::Failed(failure) if phase != DuePhase::Retry => {
+                            streak += 1;
+                            if streak == SCAN_FAILURES {
+                                return Ok(End::Failed(failure));
+                            }
+                        }
+                        Rescan::Failed(_) => {}
+                        Rescan::Unfit => return Ok(End::Failed(Failure::Scanner)),
+                        Rescan::Stopped => return Ok(End::Stopped),
+                    }
+                    attempted = true;
+                }
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        Ok(End::Done)
+    }
+
     /// The server's marker, then a sample of the known files: the sample also covers a server
     /// and a worker that share the same wrong settings.
     async fn right_storage(&self) -> Result<bool, JobError> {
@@ -354,7 +439,9 @@ impl Maintenance {
             }
             JobKind::Bans => ended_bans(&mut tx).await? == u64::from(BATCH),
             JobKind::Housekeeping => housekeeping(&mut tx).await?,
-            JobKind::Reclaim | JobKind::Purges => return Err(JobError::Unavailable),
+            JobKind::Reclaim | JobKind::Purges | JobKind::Scans => {
+                return Err(JobError::Unavailable);
+            }
         };
         tx.commit().await?;
         Ok(more)

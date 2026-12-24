@@ -1767,7 +1767,7 @@ async fn prune_then_drain(pool: PgPool) {
     upload(&m.catalog, b"kept", "kept").await;
     let (code, stdout, _) = command(&url, &["prune"]).await;
     assert_eq!(code, Some(0));
-    assert_eq!(stdout.matches(" created\n").count(), 5, "{stdout}");
+    assert_eq!(stdout.matches(" created\n").count(), 6, "{stdout}");
 
     // A day is not the default: `old` is forgotten only if the setting arrives.
     let days = [("MAINTENANCE_EXPIRED_LINK_DAYS", "1")];
@@ -1923,7 +1923,8 @@ async fn healthy(pool: &PgPool) {
         pool,
         "INSERT INTO fhost.jobs (id, kind, state, attempts, finished_at)
          SELECT gen_random_uuid(), kind, 'succeeded', 1, clock_timestamp()
-         FROM unnest(ARRAY['reclaim', 'attribution', 'bans', 'purges', 'housekeeping']) kind",
+         FROM unnest(ARRAY[
+             'reclaim', 'attribution', 'bans', 'purges', 'housekeeping', 'scans']) kind",
     )
     .await;
 }
@@ -1935,7 +1936,7 @@ async fn status_judges_each_kind(pool: PgPool) {
         let (code, stdout, stderr) = command(&url, &["maintenance", "status"]).await;
         assert_eq!(stderr, "");
         let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
-        assert_eq!(lines.len(), 5, "{stdout}");
+        assert_eq!(lines.len(), 6, "{stdout}");
         (code, lines)
     };
     healthy(&pool).await;

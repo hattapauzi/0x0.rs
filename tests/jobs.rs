@@ -81,6 +81,7 @@ async fn every_kind_is_stored_and_claimed(pool: PgPool) {
         JobKind::Bans,
         JobKind::Purges,
         JobKind::Housekeeping,
+        JobKind::Scans,
     ] {
         enqueue(&pool, kind).await.unwrap();
         let lease = claimed(&pool).await;
@@ -88,6 +89,53 @@ async fn every_kind_is_stored_and_claimed(pool: PgPool) {
         lease.complete().await.unwrap();
         assert_eq!(job(&pool).await.0, "succeeded");
     }
+}
+
+/// A v0.5 worker takes any job that is due, and knows nothing of `scans`.
+#[sqlx::test]
+async fn a_v05_worker_does_not_claim_the_scans_job(pool: PgPool) {
+    // The claim of v0.5, as it shipped.
+    let v05 = async || {
+        sqlx::query_scalar::<_, String>(
+            "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1,
+                 lease_token = gen_random_uuid(),
+                 lease_until = clock_timestamp() + make_interval(secs => 120)
+             WHERE id = (
+                 SELECT id FROM fhost.jobs
+                 WHERE (state = 'pending' AND run_after <= clock_timestamp())
+                    OR (state = 'running' AND lease_until <= clock_timestamp() AND attempts < 5)
+                 ORDER BY run_after
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1)
+             RETURNING kind",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    enqueue(&pool, JobKind::Scans).await.unwrap();
+    assert_eq!(v05().await, None);
+    // Nor after the job has gone back to the queue.
+    claimed(&pool).await.again().await.unwrap();
+    assert_eq!(v05().await, None);
+    claimed(&pool).await.release().await.unwrap();
+    assert_eq!(v05().await, None);
+    claimed(&pool).await.fail(Failure::Storage).await.unwrap();
+    assert_eq!(v05().await, None);
+    enqueue(&pool, JobKind::Bans).await.unwrap();
+    assert_eq!(v05().await.as_deref(), Some("bans"));
+}
+
+/// The pass asked the scanner once already; the next hour asks again.
+#[sqlx::test]
+async fn a_scanner_failure_ends_the_job_at_once(pool: PgPool) {
+    enqueue(&pool, JobKind::Scans).await.unwrap();
+    claimed(&pool).await.fail(Failure::Scanner).await.unwrap();
+    let (state, attempts, failure, _) = job(&pool).await;
+    assert_eq!(
+        (state.as_str(), attempts, failure.as_deref()),
+        ("failed", 1, Some("scanner"))
+    );
 }
 
 #[sqlx::test]
@@ -335,12 +383,13 @@ async fn release_and_again_do_not_use_up_attempts(pool: PgPool) {
     assert!(ahead <= 0.0);
 }
 
-const KINDS: [JobKind; 5] = [
+const KINDS: [JobKind; 6] = [
     JobKind::Reclaim,
     JobKind::Attribution,
     JobKind::Bans,
     JobKind::Purges,
     JobKind::Housekeeping,
+    JobKind::Scans,
 ];
 
 async fn scheduled(pool: &PgPool) -> u32 {
@@ -393,7 +442,7 @@ async fn clocked(pool: &PgPool, at: &str) -> PgPool {
 
 #[sqlx::test]
 async fn first_run_enqueues_every_kind(pool: PgPool) {
-    assert_eq!(scheduled(&pool).await, 5);
+    assert_eq!(scheduled(&pool).await, 6);
     for kind in KINDS {
         assert!(matches!(
             enqueue(&pool, kind).await,
@@ -413,7 +462,7 @@ async fn downtime_catches_up_once(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(scheduled(&pool).await, 5);
+    assert_eq!(scheduled(&pool).await, 6);
     assert_eq!(scheduled(&pool).await, 0);
 }
 
@@ -427,8 +476,8 @@ async fn two_schedulers_do_not_duplicate(pool_a: PgPool) {
     .await
     .unwrap();
     let created: u32 = results.into_iter().map(Result::unwrap).sum();
-    assert_eq!(created, 5);
-    assert_eq!(rows(&pool_a).await.len(), 5);
+    assert_eq!(created, 6);
+    assert_eq!(rows(&pool_a).await.len(), 6);
 }
 
 #[sqlx::test]
@@ -440,8 +489,8 @@ async fn a_running_job_does_not_swallow_an_interval(pool: PgPool) {
     enqueue(&pool, JobKind::Reclaim).await.unwrap();
     let lease = claimed(&pool).await;
     enqueue(&pool, JobKind::Bans).await.unwrap();
-    // Three are created; pending bans counts as covered, running reclaim does not.
-    assert_eq!(scheduled(&pool).await, 3);
+    // Four are created; pending bans counts as covered, running reclaim does not.
+    assert_eq!(scheduled(&pool).await, 4);
     let old = "2020-01-01 00:00:00";
     assert_eq!(interval(&pool, JobKind::Reclaim).await, old);
     for kind in KINDS {
@@ -471,7 +520,10 @@ async fn one_failing_kind_does_not_stop_the_others(pool: PgPool) {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(kinds, ["attribution", "bans", "housekeeping", "purges"]);
+    assert_eq!(
+        kinds,
+        ["attribution", "bans", "housekeeping", "purges", "scans"]
+    );
 }
 
 /// A job appears between the scheduler's read and its insert.
@@ -502,7 +554,7 @@ async fn a_job_queued_during_scheduling_is_judged_again(pool: PgPool) {
         let (created, ()) = timeout(WAIT, async { tokio::join!(scheduled(&pool), commit) })
             .await
             .unwrap();
-        assert_eq!(created, 4, "{state}");
+        assert_eq!(created, 5, "{state}");
         let marked = intervals(&pool)
             .await
             .iter()
@@ -518,13 +570,14 @@ async fn a_job_queued_during_scheduling_is_judged_again(pool: PgPool) {
 #[sqlx::test]
 async fn intervals_are_floored_to_the_cadence_in_utc(pool: PgPool) {
     let clock = clocked(&pool, "2026-03-04 10:44:59.9+00").await;
-    assert_eq!(scheduled(&clock).await, 5);
+    assert_eq!(scheduled(&clock).await, 6);
     for (kind, expected) in KINDS.into_iter().zip([
         "2026-03-04 10:00:00",
         "2026-03-04 10:00:00",
         "2026-03-04 10:00:00",
         "2026-03-04 10:30:00",
         "2026-03-04 00:00:00",
+        "2026-03-04 10:00:00",
     ]) {
         assert_eq!(interval(&pool, kind).await, expected, "{}", kind.as_str());
     }
@@ -533,7 +586,7 @@ async fn intervals_are_floored_to_the_cadence_in_utc(pool: PgPool) {
 #[sqlx::test]
 async fn a_clock_step_back_creates_nothing(pool: PgPool) {
     let clock = clocked(&pool, "2026-03-04 10:05+00").await;
-    assert_eq!(scheduled(&clock).await, 5);
+    assert_eq!(scheduled(&clock).await, 6);
     sqlx::query("DELETE FROM fhost.jobs")
         .execute(&pool)
         .await
@@ -574,7 +627,7 @@ async fn the_interval_is_judged_after_the_schedule_lock(pool: PgPool) {
         .await
         .unwrap();
     // Housekeeping's day has not changed.
-    assert_eq!(created, 4);
+    assert_eq!(created, 5);
     assert_eq!(
         interval(&pool, JobKind::Reclaim).await,
         "2026-03-04 12:00:00"

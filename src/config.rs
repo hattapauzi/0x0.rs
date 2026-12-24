@@ -205,6 +205,8 @@ pub enum PolicyCommand {
     /// Show the rule and what it covers of every stored file; exit 1 if scans fail or lag
     /// by more than a day, or no rule exists.
     Status,
+    /// Let the scans job try again every file that failed, those too large included.
+    Retry,
 }
 
 #[derive(Subcommand)]

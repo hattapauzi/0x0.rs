@@ -1,19 +1,23 @@
 //! The scan policy and the scan results, shared by every server through PostgreSQL.
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
 use sqlx::{
     PgExecutor, PgPool, Postgres, Transaction,
     types::chrono::{DateTime, Utc},
 };
-use tokio::time::{Instant, sleep, timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, watch},
+    time::{Instant, sleep, timeout},
+};
 use uuid::Uuid;
 
 use super::{
-    Catalog, Error, ModerationError, Staged, moderation::Verification, publish::lock_digest,
+    Catalog, Error, ModerationError, Pace, Staged, moderation::Verification, publish::lock_digest,
 };
 use crate::{
+    jobs::{self, Failure, JobError, JobKind, Lease},
     scan::{Engine, ScanError, Scanner, Verdict},
     staff::audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
 };
@@ -36,6 +40,11 @@ const MAX_CLOCK_SKEW: Duration = Duration::from_secs(10 * 60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long content that had a link is kept after a detection.
 const INFECTED_HOLD_DAYS: i32 = 30;
+/// How often a scan of the job renews the job's lease.
+const RENEW: Duration = Duration::from_secs(5);
+/// A file that could not be scanned waits this long, twice as long after each further
+/// failure, and never more than a day.
+const FIRST_RETRY_SECONDS: f64 = 300.0;
 
 /// Why a staged upload may not be published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +60,45 @@ enum Unfit {
     Down,
     Stale,
     Database,
+}
+
+/// The lists of stored files the job goes through, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuePhase {
+    /// Failed, and the time to try again has come; the longest waiting first.
+    Retry,
+    /// No result and no failure.
+    New,
+    /// Clean under an earlier revision or too long ago; the oldest first.
+    Stale,
+}
+
+impl DuePhase {
+    pub(crate) const ALL: [Self; 3] = [Self::Retry, Self::New, Self::Stale];
+}
+
+/// Where a list has been read up to: each list orders by what it needs of these.
+pub(crate) struct DueCursor {
+    revision: i32,
+    at: String,
+    digest: Vec<u8>,
+}
+
+/// One page of a list.
+type Due = (Vec<[u8; 32]>, Option<DueCursor>);
+
+/// What became of one file the job took up.
+pub(crate) enum Rescan {
+    /// A verdict or `limit`.
+    Recorded,
+    /// No verdict; the failure is recorded.
+    Failed(Failure),
+    /// Somebody else has it, or it is no longer due.
+    Skipped,
+    /// The daemon is down or its signatures are old: nothing is held against the file.
+    Unfit,
+    /// Asked to stop: nothing is recorded.
+    Stopped,
 }
 
 /// A clean scan for a release, not stored until [`record_release_tx`] records it in the
@@ -73,12 +121,15 @@ pub(super) struct Record {
     infected_at: Option<DateTime<Utc>>,
     failure: Option<String>,
     failures: i32,
+    failed_revision: Option<i32>,
+    next_at: Option<DateTime<Utc>>,
     lease_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
 const RECORD: &str = "SELECT clean_at, clean_revision, engine, signatures, infected_at, failure,
-     failures, lease_until, clock_timestamp() AS now FROM fhost.scans WHERE digest = $1";
+     failures, failed_revision, next_at, lease_until, clock_timestamp() AS now
+     FROM fhost.scans WHERE digest = $1";
 
 impl Record {
     pub(super) fn infected(&self) -> bool {
@@ -93,6 +144,22 @@ impl Record {
             && self.failure.is_none()
             && self.clean_revision == Some(policy.revision)
             && self.clean_at.is_some_and(|clean| clean + lasts > now)
+    }
+
+    /// Whether the job should scan it now: what `policy status` counts as never scanned,
+    /// overdue or failing, once any wait is over. A file too large waits for a new revision.
+    fn due(&self, policy: Policy) -> bool {
+        !self.infected()
+            && self.next_at.is_none_or(|next| next <= self.now)
+            && match self.failure.as_deref() {
+                Some("limit") => self.failed_revision != Some(policy.revision),
+                Some(_) => true,
+                None => !self.usable(policy, self.now),
+            }
+    }
+
+    fn leased(&self) -> bool {
+        self.lease_until.is_some_and(|until| until > self.now)
     }
 
     /// Found by this engine's version, with its signatures or newer ones: servers with
@@ -259,7 +326,7 @@ impl Catalog {
                 if record.failure.as_deref() == Some("limit") && record.failures > before {
                     return Err(ScanGate::TooLarge);
                 }
-                leased = record.lease_until.is_some_and(|until| until > record.now);
+                leased = record.leased();
             }
             let engine = match self.health(scanner, &mut warned).await {
                 Ok(engine) => engine,
@@ -296,10 +363,8 @@ impl Catalog {
                 ..*staged
             };
             // Detached, so that a client that goes away stops nothing.
-            let leader = tokio::spawn(async move {
-                let _slot = slot;
-                catalog.lead_scan(&scanner, copy, engine).await
-            });
+            let leader =
+                tokio::spawn(async move { catalog.lead_scan(&scanner, copy, engine, slot).await });
             match leader.await.map_err(unavailable)? {
                 Some(result) => return result,
                 None => sleep(POLL).await,
@@ -314,6 +379,7 @@ impl Catalog {
         scanner: &Scanner,
         staged: Staged,
         engine: Engine,
+        slot: OwnedSemaphorePermit,
     ) -> Option<Result<(), ScanGate>> {
         let (token, revision) = match self.take_lease(staged.digest, &engine).await {
             Ok(lease) => lease?,
@@ -332,25 +398,15 @@ impl Catalog {
         if let Err(error) = &verdict {
             tracing::warn!(%error, "upload scan gave no verdict");
         }
+        // The slot is for the daemon; recording may take a while.
+        drop(slot);
         // `engine` was asked before the scan, so an update meanwhile makes the result
-        // older, never newer.
-        let record = || self.record_scan(staged.digest, token, revision, &engine, &verdict);
-        // `record_scan` itself gives up once the lease is over.
-        let mut recorded = record().await;
+        // older, never newer. `record_scan` itself gives up once the lease is over.
         let infected = matches!(verdict, Ok(Verdict::Infected(_)));
-        let mut tries = 1;
-        // A detection is not to be dropped while its lease could still record it.
-        while recorded.is_err()
-            && if infected {
-                Instant::now() < lease_over
-            } else {
-                tries < RECORD_ATTEMPTS
-            }
-        {
-            tries += 1;
-            sleep(RECORD_PAUSE).await;
-            recorded = record().await;
-        }
+        let recorded = persist(infected, lease_over, || {
+            self.record_scan(staged.digest, token, revision, &engine, &verdict)
+        })
+        .await;
         if !matches!(recorded, Ok(true)) {
             tracing::warn!("scan result was not recorded");
         }
@@ -373,21 +429,7 @@ impl Catalog {
         digest: [u8; 32],
         engine: &Engine,
     ) -> Result<Option<(Uuid, i32)>, Error> {
-        let mut tx = self.pool.begin().await?;
-        lock_digest(&mut tx, digest).await?;
-        sqlx::query("INSERT INTO fhost.scans (digest) VALUES ($1) ON CONFLICT DO NOTHING")
-            .bind(digest.as_slice())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SELECT 1 FROM fhost.scans WHERE digest = $1 FOR UPDATE")
-            .bind(digest.as_slice())
-            .execute(&mut *tx)
-            .await?;
-        // Read after the lock, the clock included.
-        let record: Record = sqlx::query_as(RECORD)
-            .bind(digest.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
+        let (mut tx, record) = self.lock_for_lease(digest).await?;
         let blocked: bool =
             sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE digest = $1")
                 .bind(digest.as_slice())
@@ -399,23 +441,36 @@ impl Catalog {
         if blocked
             || record.infected()
             || (record.usable(policy, record.now) && record.by(engine))
-            || record.lease_until.is_some_and(|until| until > record.now)
+            || record.leased()
         {
             return Ok(None);
         }
-        let token = Uuid::new_v4();
-        sqlx::query(
-            "UPDATE fhost.scans SET lease_token = $2,
-                 lease_until = clock_timestamp() + make_interval(secs => $3)
-             WHERE digest = $1",
-        )
-        .bind(digest.as_slice())
-        .bind(token)
-        .bind(LEASE_SECONDS)
-        .execute(&mut *tx)
-        .await?;
+        let token = set_lease_tx(&mut tx, digest).await?;
         tx.commit().await?;
         Ok(Some((token, policy.revision)))
+    }
+
+    /// A transaction that holds the digest and its scan row, and the row as read after that.
+    async fn lock_for_lease(
+        &self,
+        digest: [u8; 32],
+    ) -> Result<(Transaction<'static, Postgres>, Record), Error> {
+        let mut tx = self.pool.begin().await?;
+        lock_digest(&mut tx, digest).await?;
+        sqlx::query("INSERT INTO fhost.scans (digest) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(digest.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT 1 FROM fhost.scans WHERE digest = $1 FOR UPDATE")
+            .bind(digest.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        // Read after the lock, the clock included.
+        let record = sqlx::query_as(RECORD)
+            .bind(digest.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok((tx, record))
     }
 
     /// Stores the outcome and ends the lease; `false` if the lease was no longer ours.
@@ -428,81 +483,135 @@ impl Catalog {
         verdict: &Result<Verdict, ScanError>,
     ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await?;
-        lock_digest(&mut tx, digest).await?;
-        let until: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT lease_until FROM fhost.scans
-             WHERE digest = $1 AND lease_token = $2 FOR UPDATE",
+        let ours = record_scan_tx(&mut tx, digest, token, revision, engine, verdict).await?;
+        if ours {
+            tx.commit().await?;
+        }
+        Ok(ours)
+    }
+
+    async fn release_scan_lease(&self, digest: [u8; 32], token: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL
+             WHERE digest = $1 AND lease_token = $2",
         )
         .bind(digest.as_slice())
         .bind(token)
-        .fetch_optional(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
-        if until.is_none_or(|until| until <= now) {
-            return Ok(false);
-        }
-        let current: Record = sqlx::query_as(RECORD)
-            .bind(digest.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-        // A result still usable and from newer signatures stays, unless this one is a
-        // detection. The version does not matter: older signatures know less.
-        let outranked = !matches!(verdict, Ok(Verdict::Infected(_)))
-            && current.signatures > Some(engine.signatures.into())
-            && newest(&mut *tx)
-                .await?
-                .is_some_and(|policy| current.usable(policy, current.now));
-        if outranked {
+        Ok(())
+    }
+}
+
+/// [`Catalog::record_scan`] in the caller's transaction, which takes the digest here.
+async fn record_scan_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+    token: Uuid,
+    revision: i32,
+    engine: &Engine,
+    verdict: &Result<Verdict, ScanError>,
+) -> Result<bool, Error> {
+    lock_digest(tx, digest).await?;
+    let until: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT lease_until FROM fhost.scans
+             WHERE digest = $1 AND lease_token = $2 FOR UPDATE",
+    )
+    .bind(digest.as_slice())
+    .bind(token)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?;
+    if until.is_none_or(|until| until <= now) {
+        return Ok(false);
+    }
+    let current: Record = sqlx::query_as(RECORD)
+        .bind(digest.as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+    // A result still usable and from newer signatures stays, unless this one is a
+    // detection. The version does not matter: older signatures know less.
+    let outranked = !matches!(verdict, Ok(Verdict::Infected(_)))
+        && current.signatures > Some(engine.signatures.into())
+        && newest(&mut **tx)
+            .await?
+            .is_some_and(|policy| current.usable(policy, current.now));
+    if outranked {
+        sqlx::query(
+            "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL WHERE digest = $1",
+        )
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
+        return Ok(true);
+    }
+    match verdict {
+        Ok(Verdict::Clean) => {
             sqlx::query(
-                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL WHERE digest = $1",
-            )
-            .bind(digest.as_slice())
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(true);
-        }
-        match verdict {
-            Ok(Verdict::Clean) => {
-                sqlx::query(
-                    "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
+                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
                          clean_at = greatest(clock_timestamp(), infected_at),
                          clean_revision = $2, engine = $3,
                          signatures = $4, failure = NULL, failures = 0, next_at = NULL
                      WHERE digest = $1",
-                )
-                .bind(digest.as_slice())
-                .bind(revision)
-                .bind(&engine.version)
-                .bind(i64::from(engine.signatures))
-                .execute(&mut *tx)
-                .await?;
-            }
-            Ok(Verdict::Infected(detection)) => {
-                block_infected_tx(&mut tx, digest, detection).await?;
-            }
-            Err(error) => {
-                let failure = match error {
-                    ScanError::Limit => "limit",
-                    ScanError::Unavailable => "scanner",
-                    ScanError::Source => "storage",
-                };
-                sqlx::query(
-                    "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
-                         failure = $2, failures = failures + 1
-                     WHERE digest = $1",
-                )
-                .bind(digest.as_slice())
-                .bind(failure)
-                .execute(&mut *tx)
-                .await?;
-            }
+            )
+            .bind(digest.as_slice())
+            .bind(revision)
+            .bind(&engine.version)
+            .bind(i64::from(engine.signatures))
+            .execute(&mut **tx)
+            .await?;
         }
-        tx.commit().await?;
-        Ok(true)
+        Ok(Verdict::Infected(detection)) => {
+            block_infected_tx(tx, digest, detection).await?;
+        }
+        Err(error) => {
+            let failure = match error {
+                ScanError::Limit => "limit",
+                ScanError::Unavailable => "scanner",
+                ScanError::Source => "storage",
+            };
+            sqlx::query(
+                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
+                         failure = $2, failures = failures + 1, failed_revision = $3,
+                         -- A file too large waits for a new revision, not for a time.
+                         next_at = CASE WHEN $2 <> 'limit' THEN clock_timestamp() + make_interval(
+                             secs => least(86400, $4 * power(2, least(failures, 20)))) END
+                     WHERE digest = $1",
+            )
+            .bind(digest.as_slice())
+            .bind(failure)
+            .bind(revision)
+            .bind(FIRST_RETRY_SECONDS)
+            .execute(&mut **tx)
+            .await?;
+        }
     }
+    Ok(true)
+}
+
+/// Records until it works: a detection while its lease could still record it, anything
+/// else a few times.
+async fn persist<T, E, F: Future<Output = Result<T, E>>>(
+    detection: bool,
+    lease_over: Instant,
+    mut record: impl FnMut() -> F,
+) -> Result<T, E> {
+    let mut recorded = record().await;
+    let mut tries = 1;
+    while recorded.is_err()
+        && if detection {
+            Instant::now() < lease_over
+        } else {
+            tries < RECORD_ATTEMPTS
+        }
+    {
+        tries += 1;
+        sleep(RECORD_PAUSE).await;
+        recorded = record().await;
+    }
+    recorded
 }
 
 /// Records a detection and blocks the content everywhere. Upload scans and rescans both
@@ -672,6 +781,308 @@ impl Catalog {
     }
 }
 
+/// A new lease on the scan row, which the caller has locked.
+async fn set_lease_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<Uuid, sqlx::Error> {
+    let token = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE fhost.scans SET lease_token = $2,
+             lease_until = clock_timestamp() + make_interval(secs => $3)
+         WHERE digest = $1",
+    )
+    .bind(digest.as_slice())
+    .bind(token)
+    .bind(LEASE_SECONDS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(token)
+}
+
+/// Of the files in `list`, a query of one page of them: which to scan. `FILE` says whether
+/// the content is still stored and may be read.
+const FILE: &str = "g.generation IS NOT NULL AND NOT p.blocked AND NOT p.purge_pending";
+const STORED: &str = "LEFT JOIN fhost.generations g
+     ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'";
+
+/// The page size is written into the text: a plan made without knowing it can read every
+/// file for each page.
+fn due_query(phase: DuePhase, limit: u32) -> String {
+    match phase {
+        // Every content is read, as none needs a row: a page at a time, along its key.
+        DuePhase::New => format!(
+            "SELECT p.digest, 0, '', {FILE} AND (s.digest IS NULL OR (s.clean_at IS NULL
+                     AND s.failure IS NULL AND s.infected_at IS NULL
+                     AND (s.next_at IS NULL OR s.next_at <= clock_timestamp())))
+             FROM (SELECT digest, generation, blocked, purge_pending FROM fhost.payloads
+                   WHERE digest > $1 ORDER BY digest LIMIT {limit}) p
+             {STORED}
+             LEFT JOIN fhost.scans s ON s.digest = p.digest
+             ORDER BY p.digest"
+        ),
+        // Index scans over what is due and nothing else: `scans_stale` and `scans_failed`.
+        DuePhase::Stale => format!(
+            "SELECT s.digest, s.clean_revision, s.clean_at::text,
+                 {FILE} AND (s.next_at IS NULL OR s.next_at <= clock_timestamp())
+             FROM (SELECT digest, clean_revision, clean_at, next_at FROM fhost.scans
+                   WHERE clean_at IS NOT NULL AND failure IS NULL
+                       AND (clean_revision, clean_at, digest) > ($2, $3::timestamptz, $1)
+                       AND (clean_revision, clean_at)
+                           <= ($4, statement_timestamp() - make_interval(days => $5))
+                   ORDER BY clean_revision, clean_at, digest LIMIT {limit}) s
+             JOIN fhost.payloads p ON p.digest = s.digest
+             {STORED}
+             ORDER BY s.clean_revision, s.clean_at, s.digest"
+        ),
+        DuePhase::Retry => format!(
+            "SELECT s.digest, 0, s.at::text,
+                 {FILE} AND (s.failure <> 'limit' OR s.failed_revision IS DISTINCT FROM $2)
+             FROM (SELECT digest, failure, failed_revision,
+                       coalesce(next_at, '-infinity'::timestamptz) AS at
+                   FROM fhost.scans
+                   WHERE failure IS NOT NULL
+                       AND (coalesce(next_at, '-infinity'::timestamptz), digest)
+                           > ($3::timestamptz, $1)
+                       AND coalesce(next_at, '-infinity'::timestamptz) <= statement_timestamp()
+                   ORDER BY coalesce(next_at, '-infinity'::timestamptz), digest LIMIT {limit}) s
+             JOIN fhost.payloads p ON p.digest = s.digest
+             {STORED}
+             ORDER BY s.at, s.digest"
+        ),
+    }
+}
+
+impl Catalog {
+    pub(crate) fn scanner(&self) -> Option<&Scanner> {
+        self.scanner.as_ref()
+    }
+
+    /// The engine the job may use, or `None` if the daemon is down or its signatures are
+    /// old. A database that does not answer is neither.
+    pub(crate) async fn fit_engine(&self, scanner: &Scanner) -> Result<Option<Engine>, JobError> {
+        match self.check_engine(scanner).await {
+            Ok(engine) => return Ok(Some(engine)),
+            Err(Unfit::Down) => tracing::warn!("scanner unavailable"),
+            Err(Unfit::Stale) => tracing::warn!("scanner signatures are out of date"),
+            Err(Unfit::Database) => return Err(JobError::Unavailable),
+        }
+        Ok(None)
+    }
+
+    /// The files of one page of `phase` that are due, and where the next page starts.
+    pub(crate) async fn due_files(
+        &self,
+        policy: Policy,
+        phase: DuePhase,
+        after: Option<&DueCursor>,
+        limit: u32,
+    ) -> Result<Due, Error> {
+        let sql = due_query(phase, limit);
+        let query = sqlx::query_as(&sql).bind(after.map_or(&[][..], |after| &after.digest));
+        let at = after.map_or("-infinity", |after| &after.at);
+        let query = match phase {
+            DuePhase::New => query,
+            DuePhase::Stale => query
+                .bind(after.map_or(0, |after| after.revision))
+                .bind(at)
+                .bind(policy.revision)
+                .bind(policy.rescan_days),
+            DuePhase::Retry => query.bind(policy.revision).bind(at),
+        };
+        let rows: Vec<(Vec<u8>, i32, String, bool)> = query.fetch_all(&self.pool).await?;
+        let full = rows.len() == limit as usize;
+        let mut due = Vec::new();
+        let mut last = None;
+        for (digest, revision, at, is_due) in rows {
+            if is_due {
+                due.push(
+                    digest
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Unavailable)?,
+                );
+            }
+            last = Some(DueCursor {
+                revision,
+                at,
+                digest,
+            });
+        }
+        Ok((due, last.filter(|_| full)))
+    }
+
+    /// Leases a stored file that is still due: its lease token, revision, bytes and size.
+    async fn take_rescan_lease(
+        &self,
+        digest: [u8; 32],
+    ) -> Result<Option<(Uuid, i32, Uuid, u64)>, Error> {
+        let (mut tx, record) = self.lock_for_lease(digest).await?;
+        let stored: Option<(Uuid, i64)> = sqlx::query_as(&format!(
+            "SELECT g.generation, g.size FROM fhost.payloads p {STORED}
+             WHERE p.digest = $1 AND {FILE}"
+        ))
+        .bind(digest.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let policy = newest(&mut *tx).await?.filter(|policy| policy.virus);
+        let (Some((generation, size)), Some(policy)) = (stored, policy) else {
+            return Ok(None);
+        };
+        if record.leased() || !record.due(policy) {
+            return Ok(None);
+        }
+        let token = set_lease_tx(&mut tx, digest).await?;
+        tx.commit().await?;
+        let size = u64::try_from(size).map_err(|_| Error::Unavailable)?;
+        Ok(Some((token, policy.revision, generation, size)))
+    }
+
+    /// Scans one stored file for the job, under the lease uploads use. The result is
+    /// recorded only while the job's lease and the file's are both still ours.
+    pub(crate) async fn rescan(
+        &self,
+        scanner: &Scanner,
+        digest: [u8; 32],
+        pace: Pace<'_>,
+    ) -> Result<Rescan, JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        let Some(engine) = self.fit_engine(scanner).await? else {
+            return Ok(Rescan::Unfit);
+        };
+        let Some((token, revision, generation, size)) =
+            self.take_rescan_lease(digest).await.map_err(unavailable)?
+        else {
+            return Ok(Rescan::Skipped);
+        };
+        let lease_over = Instant::now() + Duration::from_secs_f64(LEASE_SECONDS);
+        let scan = verdict_of(async {
+            let bytes = self
+                .store
+                .range(generation, 0..size)
+                .await
+                .map_err(|_| ScanError::Source)?;
+            scanner.scan(bytes, size, digest).await
+        });
+        // Dropping the scan closes the connection, and the daemon gives up on the file.
+        let verdict = match hold(pace.lease, pace.stop.clone(), scan).await {
+            Ok(Some(verdict)) => verdict,
+            Ok(None) => {
+                self.release_scan_lease(digest, token)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(Rescan::Stopped);
+            }
+            Err(lost) => {
+                // Given back, so that the new owner of the job need not wait it out.
+                let _ = self.release_scan_lease(digest, token).await;
+                return Err(lost);
+            }
+        };
+        if let Err(error) = &verdict {
+            tracing::warn!(%error, "rescan gave no verdict");
+        }
+        // Asked afresh: an answer of a few seconds ago would blame the file for an outage.
+        if verdict == Err(ScanError::Unavailable) && scanner.engine().await.is_err() {
+            // Nothing is recorded against the file, but it goes to the back for a day: one
+            // that brings the daemon down must not be first again at every pass.
+            sqlx::query(
+                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
+                     next_at = clock_timestamp() + interval '1 day'
+                 WHERE digest = $1 AND lease_token = $2",
+            )
+            .bind(digest.as_slice())
+            .bind(token)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| JobError::Unavailable)?;
+            return Ok(Rescan::Unfit);
+        }
+        let infected = matches!(verdict, Ok(Verdict::Infected(_)));
+        let record = || async {
+            let tried = async {
+                let mut tx = pace.lease.begin().await?;
+                let ours = record_scan_tx(&mut tx, digest, token, revision, &engine, &verdict)
+                    .await
+                    .map_err(|_| JobError::Unavailable)?;
+                if ours {
+                    tx.commit().await.map_err(|_| JobError::Unavailable)?;
+                }
+                Ok(ours)
+            };
+            match tried.await {
+                // Worth another try; a lost lease or a request to stop is not.
+                Err(JobError::Unavailable) if !*pace.stop.borrow() => Err(()),
+                done => Ok(done),
+            }
+        };
+        let recorded = persist(infected, lease_over, record)
+            .await
+            .unwrap_or(Err(JobError::Unavailable));
+        match recorded {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("scan result was not recorded");
+                return Ok(Rescan::Skipped);
+            }
+            Err(error) => {
+                let _ = self.release_scan_lease(digest, token).await;
+                return Err(error);
+            }
+        }
+        Ok(match verdict {
+            Ok(_) | Err(ScanError::Limit) => Rescan::Recorded,
+            Err(ScanError::Source) => Rescan::Failed(Failure::Storage),
+            Err(ScanError::Unavailable) => Rescan::Failed(Failure::Scanner),
+        })
+    }
+}
+
+/// Waits for `scan` while keeping the job's lease: a scan can outlast it. `None` if asked
+/// to stop first.
+async fn hold<T>(
+    lease: &Lease,
+    mut stop: watch::Receiver<bool>,
+    scan: impl Future<Output = T>,
+) -> Result<Option<T>, JobError> {
+    let mut scan = pin!(scan);
+    let mut stopped = pin!(async move {
+        // A sender that is gone asks nothing.
+        if stop.wait_for(|stopping| *stopping).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    });
+    loop {
+        tokio::select! {
+            done = &mut scan => return Ok(Some(done)),
+            () = &mut stopped => return Ok(None),
+            // A database that is away for a moment decides nothing: recording will tell.
+            () = sleep(RENEW) => if lease.renew().await == Err(JobError::Stale) {
+                return Err(JobError::Stale);
+            },
+        }
+    }
+}
+
+/// Makes every failed file due again, whatever it failed of, and queues the job; how many.
+pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
+    let mut tx = pool.begin().await?;
+    // The job row first, as the lock order has it.
+    jobs::insert(&mut *tx, JobKind::Scans)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let due = sqlx::query(&format!(
+        "UPDATE fhost.scans s SET next_at = NULL, failed_revision = NULL
+         FROM fhost.payloads p {STORED}
+         WHERE p.digest = s.digest AND {FILE}
+             AND (s.failure IS NOT NULL OR s.next_at IS NOT NULL)"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(due.rows_affected())
+}
+
 /// The policy, which cannot change until this transaction ends. Take it before any digest.
 pub(super) async fn lock_policy_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -773,6 +1184,20 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn recording_is_retried_until_the_lease_is_over() {
+        for (detection, expected) in [(true, 331), (false, RECORD_ATTEMPTS)] {
+            let lease_over = Instant::now() + Duration::from_secs_f64(LEASE_SECONDS);
+            let mut tries = 0;
+            let recorded = persist(detection, lease_over, || {
+                tries += 1;
+                std::future::ready(Err::<bool, _>(()))
+            })
+            .await;
+            assert_eq!((recorded, tries), (Err(()), expected), "{detection}");
+        }
+    }
 
     #[tokio::test]
     async fn a_scan_that_panics_is_unavailable() {

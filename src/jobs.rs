@@ -24,21 +24,23 @@ pub enum JobKind {
     Bans,
     Purges,
     Housekeeping,
+    Scans,
 }
 
 impl JobKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Reclaim,
         Self::Attribution,
         Self::Bans,
         Self::Purges,
         Self::Housekeeping,
+        Self::Scans,
     ];
 
     /// How often the scheduler queues this kind.
     pub fn cadence(self) -> Duration {
         Duration::from_secs(match self {
-            Self::Reclaim | Self::Attribution | Self::Bans => 60 * 60,
+            Self::Reclaim | Self::Attribution | Self::Bans | Self::Scans => 60 * 60,
             Self::Purges => 15 * 60,
             Self::Housekeeping => 24 * 60 * 60,
         })
@@ -51,6 +53,7 @@ impl JobKind {
             Self::Bans => "bans",
             Self::Purges => "purges",
             Self::Housekeeping => "housekeeping",
+            Self::Scans => "scans",
         }
     }
 
@@ -97,6 +100,8 @@ pub enum Failure {
     Database,
     Storage,
     Internal,
+    /// The daemon or its signatures; the job is not retried before the next hour.
+    Scanner,
 }
 
 impl Failure {
@@ -105,6 +110,7 @@ impl Failure {
             Self::Database => "database",
             Self::Storage => "storage",
             Self::Internal => "internal",
+            Self::Scanner => "scanner",
         }
     }
 }
@@ -131,7 +137,10 @@ pub async fn enqueue(pool: &PgPool, kind: JobKind) -> Result<Enqueued, JobError>
 }
 
 /// `None` if a job of that kind is already pending or running.
-async fn insert(executor: impl PgExecutor<'_>, kind: JobKind) -> Result<Option<Uuid>, JobError> {
+pub(crate) async fn insert(
+    executor: impl PgExecutor<'_>,
+    kind: JobKind,
+) -> Result<Option<Uuid>, JobError> {
     Ok(sqlx::query_scalar(
         "INSERT INTO fhost.jobs (id, kind) VALUES ($1, $2)
          ON CONFLICT (kind) WHERE state IN ('pending', 'running') DO NOTHING
@@ -141,6 +150,19 @@ async fn insert(executor: impl PgExecutor<'_>, kind: JobKind) -> Result<Option<U
     .bind(kind.as_str())
     .fetch_optional(executor)
     .await?)
+}
+
+/// Puts off the queued job of `kind`.
+async fn postpone(pool: &PgPool, kind: JobKind, delay: Duration) -> Result<(), JobError> {
+    sqlx::query(
+        "UPDATE fhost.jobs SET run_after = clock_timestamp() + make_interval(secs => $2)
+         WHERE kind = $1 AND state = 'pending'",
+    )
+    .bind(kind.as_str())
+    .bind(delay.as_secs_f64())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Queues every kind whose current interval no job covers yet, and returns how
@@ -311,9 +333,9 @@ async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError
              lease_token = $1, lease_until = clock_timestamp() + make_interval(secs => $2)
          WHERE id = (
              SELECT id FROM fhost.jobs
-             WHERE (state = 'pending' AND run_after <= clock_timestamp())
+             WHERE (state = 'pending' AND coalesce(due_after, run_after) <= clock_timestamp())
                 OR (state = 'running' AND lease_until <= clock_timestamp() AND attempts < $3)
-             ORDER BY run_after
+             ORDER BY coalesce(due_after, run_after)
              FOR UPDATE SKIP LOCKED
              LIMIT 1)
          RETURNING id, kind",
@@ -386,7 +408,8 @@ impl Lease {
         .await
     }
 
-    /// Schedules a retry, or ends the job as `failed` on its last attempt.
+    /// Schedules a retry, or ends the job as `failed` on its last attempt. A scanner
+    /// failure has no retry: the next interval's job asks again.
     pub async fn fail(self, failure: Failure) -> Result<(), JobError> {
         let sql = fenced(
             "state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
@@ -394,10 +417,15 @@ impl Lease {
              run_after = clock_timestamp() + make_interval(secs => $4 * power(2, attempts - 1)),
              failure = $5, lease_token = NULL, lease_until = NULL",
         );
+        let attempts = if failure == Failure::Scanner {
+            1
+        } else {
+            MAX_ATTEMPTS
+        };
         let changed = sqlx::query(&sql)
             .bind(self.id)
             .bind(self.token)
-            .bind(MAX_ATTEMPTS)
+            .bind(attempts)
             .bind(f64::from(FIRST_RETRY_SECONDS))
             .bind(failure.as_str())
             .execute(&self.pool)
