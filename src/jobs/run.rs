@@ -199,6 +199,11 @@ impl Maintenance {
             }
         }
 
+        // Nothing is claimed for deletion before this.
+        if !self.storage_holds_files().await? {
+            return Ok(End::Failed(Failure::Storage));
+        }
+
         let mut attempted = false;
         let mut refused = false;
         let mut streak = 0;
@@ -255,6 +260,9 @@ impl Maintenance {
 
     /// Moves every pending, confirmed purge as far as it can go now.
     async fn purges(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
+        if !self.storage_holds_files().await? {
+            return Ok(End::Failed(Failure::Storage));
+        }
         let pace = Pace {
             lease,
             until,
@@ -312,6 +320,13 @@ impl Maintenance {
             }
         }
         Ok(end(worst, End::Done))
+    }
+
+    async fn storage_holds_files(&self) -> Result<bool, JobError> {
+        self.catalog
+            .storage_holds_files()
+            .await
+            .map_err(|_| JobError::Unavailable)
     }
 
     fn stopping(&self) -> bool {

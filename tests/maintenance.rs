@@ -1140,6 +1140,10 @@ async fn discovery_is_one_pass(pool: PgPool) {
          FROM f",
     )
     .await;
+    // Storage that holds none of the known files is refused.
+    for generation in generations(&pool, "present").await {
+        std::fs::write(root.path().join(format!("private/{generation}")), b"x").unwrap();
+    }
     let walk = async |limit| {
         let (mut after, mut pages, mut all) = (None, 0, Vec::new());
         loop {
@@ -1246,6 +1250,8 @@ async fn due(pool: &PgPool) {
 #[sqlx::test]
 async fn a_refusal_in_backoff_is_not_success(pool: PgPool) {
     let (root, m) = maintenance(&pool, 7);
+    // A jammed file looks absent: keep one that the storage check can find.
+    upload(&m.catalog, b"kept", "k").await;
     let link = upload(&m.catalog, b"stuck", "a").await;
     expire(&pool, &link, "1 second").await;
     let generation = found(&m.catalog).await[0];
@@ -2162,4 +2168,104 @@ async fn a_drain_fails_after_a_claim_error(pool: PgPool) {
     exec(&pool, "ALTER TABLE fhost.jobs_away RENAME TO jobs").await;
     let (code, log) = worker.exit().await;
     assert_eq!(code, Some(1), "{log}");
+}
+
+async fn rows(pool: &PgPool) -> Vec<String> {
+    strings(
+        pool,
+        "SELECT concat_ws(' ', generation, state, delete_token, lease_until)
+         FROM fhost.generations
+         UNION ALL SELECT concat_ws(' ', digest, completed_at) FROM fhost.purges
+         ORDER BY 1",
+    )
+    .await
+}
+
+/// A delete in storage that never held the file succeeds: nothing may be claimed there.
+#[sqlx::test]
+async fn a_worker_on_other_storage_deletes_nothing(pool: PgPool) {
+    let (root, mut m) = maintenance(&pool, 7);
+    let admin = admin(&pool).await;
+    upload(&m.catalog, b"live", "l").await;
+    let expired = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &expired, "1 second").await;
+    let purged = upload(&m.catalog, b"purged", "p").await;
+    purge(&m.catalog, &admin, &purged).await;
+    initiated(&pool, "16 minutes").await;
+    let before = rows(&pool).await;
+
+    let (_other_root, other) = catalog(&pool, Limits::default());
+    let right = std::mem::replace(&mut m.catalog, other);
+    for kind in [JobKind::Reclaim, JobKind::Purges] {
+        assert_eq!(run(&m, kind).await, Ran::Failed(kind));
+        assert_eq!(job(&pool).await, ("pending".into(), Some("storage".into())));
+        assert_eq!(rows(&pool).await, before, "{kind:?}");
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+    }
+    assert_eq!(objects(&root), 3);
+
+    m.catalog = right;
+    for kind in [JobKind::Reclaim, JobKind::Purges] {
+        assert_eq!(run(&m, kind).await, Ran::Done(kind));
+    }
+    assert_eq!(objects(&root), 1);
+    assert_eq!(completed_purges(&pool).await.len(), 1);
+}
+
+#[sqlx::test]
+async fn one_missing_file_does_not_block_cleanup(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    upload(&m.catalog, b"lost", "a").await;
+    let lost = generations(&pool, "present").await[0];
+    upload(&m.catalog, b"kept", "b").await;
+    let expired = upload(&m.catalog, b"expired", "c").await;
+    expire(&pool, &expired, "1 second").await;
+    std::fs::remove_file(root.path().join(format!("private/{lost}"))).unwrap();
+    assert_eq!(run(&m, JobKind::Reclaim).await, Ran::Done(JobKind::Reclaim));
+    assert_eq!(objects(&root), 1);
+}
+
+/// An S3 endpoint whose lookups run `sql` and then answer `status`.
+async fn head_store(
+    pool: &PgPool,
+    sql: &'static str,
+    status: axum::http::StatusCode,
+) -> (Catalog, tokio::task::JoinHandle<()>) {
+    let pool_ = pool.clone();
+    let router = axum::Router::new().route(
+        "/test-bucket/private/{id}",
+        axum::routing::head(move || async move {
+            exec(&pool_, sql).await;
+            status
+        }),
+    );
+    let (store, server) = support::s3_endpoint(router).await;
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    (catalog, server)
+}
+
+#[sqlx::test]
+async fn a_file_another_worker_deleted_is_not_missing(pool: PgPool) {
+    use axum::http::StatusCode;
+    let (_root, mut m) = maintenance(&pool, 7);
+    upload(&m.catalog, b"taken", "a").await;
+    for (sql, status, ran) in [
+        // Storage that cannot answer is not storage that agrees.
+        (
+            "SELECT 1",
+            StatusCode::FORBIDDEN,
+            Ran::Failed(JobKind::Reclaim),
+        ),
+        (
+            "UPDATE fhost.generations SET state = 'absent', sweep_pending = false",
+            StatusCode::NOT_FOUND,
+            Ran::Done(JobKind::Reclaim),
+        ),
+    ] {
+        let (catalog, server) = head_store(&pool, sql, status).await;
+        m.catalog = catalog;
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+        assert_eq!(run(&m, JobKind::Reclaim).await, ran);
+        server.abort();
+    }
 }

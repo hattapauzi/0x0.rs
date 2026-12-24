@@ -5,10 +5,12 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{Catalog, Error, publish::lock_digest};
-use crate::storage::key;
+use crate::storage::{StoreError, key};
 
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_PAGE: u32 = 100;
+/// Present files looked up before a job deletes anything.
+const STORAGE_SAMPLE: i64 = 5;
 pub(super) const DELETE_LEASE_SECONDS: i64 = 60;
 const SECOND_SWEEP_MIN_MS: i64 = 15 * 60 * 1000;
 const INDETERMINATE_SWEEP_MS: i64 = 24 * 60 * 60 * 1000;
@@ -232,6 +234,42 @@ impl Catalog {
         )
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// Whether the configured storage is the one holding the known files. A delete
+    /// anywhere else finds nothing, succeeds and would be recorded as done.
+    /// Known limit: a store that lost every sampled file also stops cleanup until one
+    /// is found again; the bytes stay, which is the safe side.
+    pub(crate) async fn storage_holds_files(&self) -> Result<bool, Error> {
+        let sample: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT generation FROM fhost.generations WHERE state = 'present' LIMIT $1",
+        )
+        .bind(STORAGE_SAMPLE)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut missing = false;
+        for generation in sample {
+            match timeout(DELETE_TIMEOUT, self.store.head_size(generation)).await {
+                Ok(Ok(_)) => return Ok(true),
+                // Unless another worker has just deleted it.
+                Ok(Err(StoreError::Absent)) => {
+                    missing |= sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM fhost.generations
+                         WHERE generation = $1 AND state = 'present')",
+                    )
+                    .bind(generation)
+                    .fetch_one(&self.pool)
+                    .await?;
+                }
+                _ => return Ok(false),
+            }
+        }
+        if missing {
+            tracing::warn!(
+                "storage does not hold the known files; its settings must match the server's"
+            );
+        }
+        Ok(!missing)
     }
 
     /// Deletes an already committed claim outside SQL locks. A refusal releases the claim,
