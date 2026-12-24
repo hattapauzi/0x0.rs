@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: fhost
       POSTGRES_DB: fhost
@@ -54,6 +55,7 @@ services:
     build:
       context: .
       target: media
+    restart: unless-stopped
     # 96 MiB input cap leaves headroom inside the 128 MiB /tmp tmpfs and 512 MiB mem_limit.
     command:
       [
@@ -83,6 +85,7 @@ services:
       context: .
       target: runtime
     command: ["serve"]
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
