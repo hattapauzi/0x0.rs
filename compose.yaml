@@ -33,24 +33,6 @@ services:
     secrets:
       - database_url
 
-  # Physical removal of expired attribution. Schedule externally, for example daily:
-  #   docker compose run --rm scrub-attribution
-  scrub-attribution:
-    build:
-      context: .
-      target: runtime
-    command: ["maintenance", "scrub-attribution"]
-    profiles: ["maintenance"]
-    restart: "no"
-    depends_on:
-      db:
-        condition: service_healthy
-    environment:
-      DATABASE_URL_FILE: /run/secrets/database_url
-      ACCESS_ATTRIBUTION_DAYS:
-    secrets:
-      - database_url
-
   media:
     build:
       context: .
@@ -132,6 +114,56 @@ services:
       timeout: 4s
       retries: 10
       start_period: 5s
+
+  # Queues maintenance jobs; needs only the database. Choose these two services or the systemd
+  # timer in packaging/systemd, not both.
+  scheduler:
+    build:
+      context: .
+      target: runtime
+    command: ["scheduler"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - database_url
+    # A stop can take about 10 s during a database outage.
+    stop_grace_period: 45s
+
+  # Runs the queued jobs on the same storage as the app.
+  worker:
+    build:
+      context: .
+      target: runtime
+    command: ["worker"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      STORAGE_BACKEND: local
+      STORAGE_ROOT: /var/lib/0x0/data
+      STORAGE_SCRATCH: /var/lib/0x0/scratch
+      # Passed through only when set in the shell or .env.
+      ACCESS_ATTRIBUTION_DAYS:
+      # 30 when unset. Set but empty is passed on, and refused at startup.
+      MAINTENANCE_EXPIRED_LINK_DAYS: ${MAINTENANCE_EXPIRED_LINK_DAYS-30}
+    volumes:
+      - appdata:/var/lib/0x0/data
+    tmpfs:
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
+    secrets:
+      - database_url
+    # One object delete can take 30 s.
+    stop_grace_period: 45s
 
 volumes:
   pgdata: {}

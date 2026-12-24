@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.4).** Do **not** deploy v0.4 to the public internet yet. Scheduled cleanup/reconciliation (v0.5), ClamAV malware scanning and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land. See [v0.4 limits](#v04-limits).
+> **Warning — NOT production-ready (v0.5).** Do **not** deploy v0.5 to the public internet yet. ClamAV malware scanning (v0.6) and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land. See [v0.5 limits](#v05-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -82,6 +82,8 @@ If you supply your own password instead of generating a hex string, store the ra
 docker compose up -d --build
 ```
 
+This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance).
+
 Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) are served **only** on the admin port and return `404` on the public port.
 
 ```bash
@@ -91,7 +93,7 @@ curl -fsS http://127.0.0.1:8081/
 
 ### Rotating database credentials
 
-`POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later without deleting `pgdata`, open an interactive `psql` session (`docker compose exec db psql -U fhost -d fhost`), run `\password fhost`, update both `db_password` (raw password) and `database_url` (percent-encoded if needed), and run `docker compose up -d --force-recreate app`.
+`POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later without deleting `pgdata`, open an interactive `psql` session (`docker compose exec db psql -U fhost -d fhost`), run `\password fhost`, update both `db_password` (raw password) and `database_url` (percent-encoded if needed), and run `docker compose up -d --force-recreate app worker scheduler`.
 
 ## Reverse-Proxy Example (Nginx)
 
@@ -125,9 +127,138 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 0x0 serve     # Serve public traffic and private health endpoints
 ```
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--access-*`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `ACCESS_*`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+A native install also needs [scheduled maintenance](#scheduled-maintenance).
+
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
+
+## Scheduled Maintenance
+
+Maintenance deletes what has run out. A scheduler queues jobs in PostgreSQL and a worker runs them.
+
+| Job | Every | What it does |
+| --- | --- | --- |
+| `reclaim` | hour | Expires links, forgets [old expired links](#expired-link-records), and deletes stored bytes that no link needs, including leftovers of interrupted uploads. |
+| `attribution` | hour | Deletes upload addresses older than `attribution_days`. |
+| `bans` | hour | Removes network bans that have ended. |
+| `purges` | 15 minutes | Moves pending purges forward. |
+| `housekeeping` | day | Deletes expired staff sessions and confirmations, and job records older than 30 days. |
+
+Pick **one** of the two ways to run it: Compose or a systemd timer. Running both is safe but pointless: they share one queue.
+
+### With Docker Compose
+
+`docker compose up -d` starts `scheduler` and `worker`. Nothing else is needed. The worker uses the same database and storage volume as the server.
+
+```bash
+docker compose exec worker 0x0 maintenance status
+docker compose exec worker 0x0 prune                 # queue every job now
+docker compose exec worker 0x0 prune --job reclaim   # or just one
+docker compose logs worker scheduler
+```
+
+### With a systemd timer
+
+For a native install. The timer starts a pass every 15 minutes. A pass runs `0x0 scheduler --once`, then `0x0 worker --drain`, and exits. A pass that is still running is not started a second time.
+
+The unit expects these names. If yours differ, edit the unit before installing it.
+
+| What | Unit expects |
+| --- | --- |
+| Binary | `/usr/local/bin/0x0` |
+| User and group | `zero-host` (the server should run as this user too) |
+| Settings file | `/etc/0x0/maintenance.env` |
+| Storage and scratch | `/var/lib/0x0/data`, `/var/lib/0x0/scratch` (the only paths it may write; not under `/home`) |
+
+```bash
+cargo build --locked --release
+sudo install -m 0755 target/release/0x0 /usr/local/bin/0x0
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin zero-host
+sudo install -d -m 0700 -o zero-host -g zero-host /var/lib/0x0/data /var/lib/0x0/scratch
+sudo install -d -m 0755 /etc/0x0
+sudo install -m 0600 /dev/null /etc/0x0/maintenance.env   # secrets: keep it root-only
+sudoedit /etc/0x0/maintenance.env
+```
+
+Put the database and storage settings in that file. They must be the **same** as the server's. A worker pointed at other storage cannot delete the server's files.
+
+```ini
+DATABASE_URL=postgresql://fhost:PASSWORD@127.0.0.1:5432/fhost
+STORAGE_BACKEND=local
+STORAGE_ROOT=/var/lib/0x0/data
+STORAGE_SCRATCH=/var/lib/0x0/scratch
+# Set these only if you want other values than the defaults:
+#ACCESS_ATTRIBUTION_DAYS=7
+#MAINTENANCE_EXPIRED_LINK_DAYS=30
+```
+
+For S3 storage, set the `STORAGE_*` values the server uses, and remove `/var/lib/0x0/data` from `ReadWritePaths=` in the unit (the unit does not start if a listed path is missing). If the server is configured by a `config.toml`, add `--config /path/to/config.toml` to both `ExecStart=` lines; `zero-host` must be able to read it.
+
+Apply migrations (`0x0 migrate`) first. Then install the units and run one pass by hand:
+
+```bash
+sudo cp packaging/systemd/0x0-maintenance.service packaging/systemd/0x0-maintenance.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start 0x0-maintenance.service
+sudo systemctl enable --now 0x0-maintenance.timer
+journalctl -u 0x0-maintenance.service
+```
+
+A pass that fails leaves the unit `failed` (`systemctl --failed`). Watch for that. The timer still starts the next pass.
+
+To check the status, or to queue jobs for the next pass:
+
+```bash
+sudo systemd-run --wait --pipe --quiet -p User=zero-host -p EnvironmentFile=/etc/0x0/maintenance.env \
+    /usr/local/bin/0x0 maintenance status
+# replace "maintenance status" with "prune" or "prune --job reclaim"
+```
+
+### Reading `maintenance status`
+
+One line per job:
+
+```text
+reclaim state=succeeded last_success=2026-12-24T10:00:03Z attempts=1 failure=none health=ok
+```
+
+Exit code `0` means every job is `ok`. Exit code `1` means something needs attention, or the database could not be read.
+
+| `health` | Meaning |
+| --- | --- |
+| `ok` | It succeeded within the last two intervals. |
+| `never-succeeded` | No run has succeeded yet. Normal for a moment after installing. If it stays, check that a scheduler and a worker are running. |
+| `overdue` | The last success is older than two intervals. Check that a scheduler and a worker are running. A job with a very large backlog can also show this while it is still working. |
+| `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database` or `internal`. A new run is queued at the next interval. |
+| `stalled` | The worker running it stopped reporting. Another worker takes it over. If it stays, no worker is running. |
+| `clock-jumped` | The database clock went backwards. Nothing new is queued for this job until the clock catches up. |
+
+`state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
+
+### Expired link records
+
+An expired link stops working at once. Its record stays for `expired_link_days` after expiry, then `reclaim` deletes it, with its upload address. The default is 30 days. The range is 1 to 3650; `0` is refused.
+
+To change it with Compose, add a line to `.env` and run `docker compose up -d`:
+
+```ini
+MAINTENANCE_EXPIRED_LINK_DAYS=90
+```
+
+With systemd, set it in `/etc/0x0/maintenance.env`.
+
+**After a record is deleted, staff cannot look that link up.** These records are kept past the window:
+
+- links that were purged;
+- links on content that staff have ever restricted, even if the restriction was lifted;
+- links on content that is on hold, until the hold ends.
+
+### Upgrading from v0.4
+
+- The first `reclaim` run deletes the records of links that expired more than 30 days ago. To keep them longer, set [`MAINTENANCE_EXPIRED_LINK_DAYS`](#expired-link-records) **before** you upgrade.
+- The Compose service `scrub-attribution` is gone. **Remove any cron entry or timer that runs `docker compose run --rm scrub-attribution`**; it now fails.
+- A cron entry that runs `0x0 maintenance scrub-attribution` natively keeps working, but is no longer needed.
 
 ## Client Addresses and Access Settings
 
@@ -249,20 +380,14 @@ The defaults in the table under [access settings](#client-addresses-and-access-s
 
 ### Attribution privacy and retention
 
-After `attribution_days` (default 7) an upload's client address is no longer disclosed to anyone. That cutoff does not delete the row: physical removal happens only when you run the scrub, so schedule it externally (cron, systemd timer) until v0.5, with the same `attribution_days` as the server.
+After `attribution_days` (default 7) an upload's client address is no longer disclosed to anyone. The `attribution` job then deletes the row, within about an hour when [maintenance](#scheduled-maintenance) is running. Give the worker the same `attribution_days` as the server.
 
-```bash
-docker compose run --rm scrub-attribution
-# natively: DATABASE_URL_FILE=/path/to/url 0x0 maintenance scrub-attribution
-```
+Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-It needs database credentials only, so it is limited to whoever holds them. Scrubbing cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
+### v0.5 limits
 
-### v0.4 limits
-
-- A purge takes at least 15 minutes to complete and, until v0.5, advances only when someone runs apply, `purge status` or `purge retry`. Downloads are refused from the moment it is applied.
-- An interrupted upload of purged bytes can leave a private copy, even after the purge reports `complete`; `purge retry` removes it.
-- An upload interrupted before its digest is recorded waits for v0.5 cleanup.
+- A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
+- An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
 - Network bulk previews cover at most 100 links at a time.
 
@@ -271,7 +396,6 @@ It needs database credentials only, so it is limited to whoever holds them. Scru
 - **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs` defaulting to `512m`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
 - **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. When the media sandbox is missing or stopped, new video uploads fail closed to attachment-only (`404` on `/raw/` and `/thumb/`). For previously validated videos, `/raw/` and playback remain available and already-cached posters continue to work (after reauthorization), while uncached `/thumb/.../poster.jpg` requests return `503` with `Retry-After`.
-- **Manual recovery note:** The v0.5 background cleanup/reconciliation scheduler has not shipped yet. Operators must rely on the S3 incomplete-multipart abort lifecycle rule and manual inspection if a process crashes mid-upload or during deletion.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`bubblewrap` distribution notes.
 
