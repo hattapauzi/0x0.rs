@@ -88,8 +88,18 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
     Ok(sqlx::query_as(
         "WITH clock AS (SELECT clock_timestamp() AS at),
          policy AS (
-             SELECT revision, virus, rescan_days, activated_at FROM fhost.scan_policies
+             SELECT revision, virus, rescan_days,
+                 -- Since when scans have been required without a break.
+                 (SELECT min(activated_at) FROM fhost.scan_policies
+                  WHERE virus AND revision > coalesce(
+                      (SELECT max(revision) FROM fhost.scan_policies WHERE NOT virus), 0))
+                     AS required_since
+             FROM fhost.scan_policies
              ORDER BY revision DESC LIMIT 1),
+         revisions AS (
+             SELECT revision, rescan_days,
+                 lead(activated_at) OVER (ORDER BY revision) AS superseded_at
+             FROM fhost.scan_policies),
          files AS (
              SELECT CASE
                      WHEN s.infected_at IS NOT NULL
@@ -100,21 +110,23 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
                      WHEN s.clean_at IS NULL THEN 'never_scanned'
                      ELSE 'clean'
                  END AS state,
-                 -- Since when a scan is owed; never while scanning is off. A file never
-                 -- scanned predates the policy, which lets no new one out unscanned.
+                 -- Since when a scan is owed; never while scanning is off. A clean result
+                 -- lasts as its own revision said, or until a later one replaced that.
+                 -- `least` skips the NULL of a revision that still holds. A file never
+                 -- scanned predates the requirement, which lets no new one out unscanned.
                  CASE
                      WHEN NOT policy.virus THEN NULL
-                     WHEN s.clean_at IS NULL THEN policy.activated_at
-                     WHEN s.clean_revision < policy.revision THEN
-                         least(policy.activated_at,
-                             s.clean_at + make_interval(days => policy.rescan_days))
-                     ELSE s.clean_at + make_interval(days => policy.rescan_days)
+                     WHEN s.clean_at IS NULL THEN policy.required_since
+                     ELSE greatest(policy.required_since,
+                         least(r.superseded_at,
+                             s.clean_at + make_interval(days => r.rescan_days)))
                  END AS due
              FROM policy
              CROSS JOIN fhost.payloads p
              JOIN fhost.generations g
                  ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
-             LEFT JOIN fhost.scans s ON s.digest = p.digest),
+             LEFT JOIN fhost.scans s ON s.digest = p.digest
+             LEFT JOIN revisions r ON r.revision = s.clean_revision),
          judged AS (
              SELECT CASE WHEN state = 'clean' AND due <= at THEN 'overdue' ELSE state END AS state,
                  due <= at - interval '24 hours' AS late

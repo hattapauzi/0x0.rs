@@ -27,8 +27,9 @@ CREATE TABLE fhost.scans (
 );
 
 -- Holds every server to the policy, including one that predates it: a new or revived
--- link, other bytes for one, or a longer life for one, needs a clean result for its bytes. Freshness, engine and
--- revision are the upload gate's to judge. SQLSTATE ZS001 tells the refusal apart.
+-- link, other bytes for one, or a longer life for one, needs a clean result for its
+-- bytes. Freshness, engine and revision are the upload gate's to judge. SQLSTATE ZS001
+-- tells the refusal apart.
 -- The policy read after the lock sees what `apply` committed because each statement takes
 -- its own snapshot under READ COMMITTED, PostgreSQL's default.
 CREATE FUNCTION fhost.require_scan() RETURNS trigger LANGUAGE plpgsql AS $$

@@ -993,14 +993,6 @@ async fn status_counts(pool: PgPool) {
             counts("clean=2 never_scanned=6 overdue=2 too_large=1 failing=0 infected=2")
         )
     );
-    sqlx::query(
-        "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '8 days 1 minute'
-         WHERE digest = sha256('overdue')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(status(&pool).await.0, Some(1), "overdue by more than a day");
     // Nothing is due while scanning is off.
     apply(&pool, &OFF).await;
     assert_eq!(
@@ -1095,15 +1087,86 @@ async fn status_fails_on_a_stuck_backfill(pool: PgPool) {
     assert_eq!(status(&pool).await.0, Some(0));
 }
 
+const EIGHT_DAYS: [(&str, &str); 2] = [REQUIRED[0], ("SCAN_RESCAN_DAYS", "8")];
+
+/// Scanning required for a month under one rule, and one file.
+async fn required_for_a_month(pool: &PgPool, rescan_days: &str) {
+    file(pool, "old").await;
+    apply(pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", rescan_days)]).await;
+    activated(pool, "30 days").await;
+}
+
+/// `status` of the one file, which must be overdue.
+async fn overdue(pool: &PgPool) -> Option<i32> {
+    let (code, stdout) = status(pool).await;
+    assert!(stdout.contains("overdue=1 "), "{stdout}");
+    code
+}
+
 #[sqlx::test]
-async fn a_new_revision_does_not_reset_the_overdue_clock(pool: PgPool) {
-    file(&pool, "old").await;
+async fn status_fails_after_a_day_overdue(pool: PgPool) {
+    required_for_a_month(&pool, "7").await;
+    scanned_clean(&pool, "old", "7 days 23 hours").await;
+    assert_eq!(overdue(&pool).await, Some(0));
+    sqlx::query("UPDATE fhost.scans SET clean_at = clean_at - interval '1 hour 1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(overdue(&pool).await, Some(1));
+}
+
+#[sqlx::test]
+async fn a_new_revision_does_not_restart_the_wait_for_a_first_scan(pool: PgPool) {
+    file(&pool, "waiting").await;
     apply(&pool, &REQUIRED).await;
-    scanned_clean(&pool, "old", "10 days").await;
-    apply(&pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "8")]).await;
+    activated(&pool, "25 hours").await;
+    apply(&pool, &EIGHT_DAYS).await;
     let (code, stdout) = status(&pool).await;
     assert_eq!(code, Some(1), "{stdout}");
-    assert!(stdout.contains("overdue=1 "), "{stdout}");
+    assert!(stdout.contains("never_scanned=1 "), "{stdout}");
+}
+
+#[sqlx::test]
+async fn requiring_scans_again_gives_a_day(pool: PgPool) {
+    file(&pool, "waiting").await;
+    required_for_a_month(&pool, "7").await;
+    scanned_clean(&pool, "old", "20 days").await;
+    apply(&pool, &OFF).await;
+    apply(&pool, &REQUIRED).await;
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("never_scanned=1 overdue=1 "), "{stdout}");
+    activated(&pool, "25 hours").await;
+    assert_eq!(status(&pool).await.0, Some(1));
+}
+
+#[sqlx::test]
+async fn a_new_revision_does_not_reset_the_overdue_clock(pool: PgPool) {
+    required_for_a_month(&pool, "7").await;
+    scanned_clean(&pool, "old", "10 days").await;
+    apply(&pool, &EIGHT_DAYS).await;
+    assert_eq!(overdue(&pool).await, Some(1));
+}
+
+/// The result was good for 30 days, so it is owed only from the change.
+#[sqlx::test]
+async fn a_shorter_interval_is_not_late_at_once(pool: PgPool) {
+    required_for_a_month(&pool, "30").await;
+    scanned_clean(&pool, "old", "10 days").await;
+    apply(&pool, &REQUIRED).await;
+    assert_eq!(overdue(&pool).await, Some(0));
+}
+
+#[sqlx::test]
+async fn further_revisions_do_not_restart_the_clock_of_a_clean_result(pool: PgPool) {
+    required_for_a_month(&pool, "7").await;
+    scanned_clean(&pool, "old", "1 day").await;
+    apply(&pool, &EIGHT_DAYS).await;
+    // Superseded, and so due, since the second revision was applied.
+    activated(&pool, "25 hours").await;
+    assert_eq!(overdue(&pool).await, Some(1));
+    apply(&pool, &REQUIRED).await;
+    assert_eq!(overdue(&pool).await, Some(1));
 }
 
 #[sqlx::test]
