@@ -297,28 +297,6 @@ impl Catalog {
         Ok(status)
     }
 
-    /// Deletes what confirmed, pending purges still hold in storage and completes those
-    /// whose derivatives have aged out, reading them `limit` at a time. Returns how many
-    /// completed. The 15-minute minimum, holds and the block apply as for [`Catalog::purge`].
-    pub async fn advance_purges(&self, limit: u32) -> Result<u64, Error> {
-        let mut after = None;
-        let mut completed = 0;
-        loop {
-            let digests = self.pending_purges(after, limit).await?;
-            let Some(last) = digests.last().copied() else {
-                return Ok(completed);
-            };
-            after = Some(last);
-            for digest in digests {
-                self.destroy(digest, None)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-                let status = self.refresh(digest).await.map_err(|_| Error::Unavailable)?;
-                completed += u64::from(status == Some(PurgeStatus::Complete));
-            }
-        }
-    }
-
     pub(crate) async fn pending_purges(
         &self,
         after: Option<[u8; 32]>,

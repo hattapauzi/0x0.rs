@@ -149,7 +149,7 @@ Pick **one** of the two ways to run it: Compose or a systemd timer. Running both
 
 ### With Docker Compose
 
-`docker compose up -d` starts `scheduler` and `worker`. With the shipped `compose.yaml`, nothing else is needed: the worker uses the same database and storage volume as the server. If you changed the storage of `app` (S3, or another volume), make the same change to `worker` before `up -d`.
+`docker compose up -d --build` starts `scheduler` and `worker`. With the shipped `compose.yaml`, nothing else is needed: the worker uses the same database and storage volume as the server. If you changed the storage of `app` (S3, or another volume), make the same change to `worker` before `up -d --build`.
 
 ```bash
 docker compose exec worker 0x0 maintenance status
@@ -245,6 +245,10 @@ Exit code `0` means every job is `ok`. Exit code `1` means something needs atten
 
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
+### Keep the clock synchronised
+
+The database clock decides when a link expires, so keep the database host synchronised (for example with NTP). A clock that runs ahead expires links early, and they stay expired after you correct it: `reclaim` then deletes their files. After the clock jumps back, `maintenance status` shows `clock-jumped`, and the job waits until the clock catches up.
+
 ### Expired link records
 
 An expired link stops working at once. Its record stays for `expired_link_days` after expiry, then `reclaim` deletes it, with its upload address. The default is 30 days. The range is 1 to 3650; `0` is refused.
@@ -265,8 +269,11 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 
 ### Upgrading from v0.4
 
+- v0.4 never deleted stored files on a schedule. The first `reclaim` run deletes the bytes of **every** expired file that has no hold, including quarantined or banned content. Staff must put a hold on evidence **before** you upgrade: `0x0 staff action apply set_hold --hold-until <RFC 3339 time> --reason investigation --subject <uuid>`.
 - The first `reclaim` run deletes the records of links that expired more than 30 days ago. To keep them longer, set [`MAINTENANCE_EXPIRED_LINK_DAYS`](#expired-link-records) **before** you upgrade.
-- If you changed the storage of `app` in Compose (S3, or another volume), make the same change to `worker` **before** `docker compose up -d`.
+- If you changed the storage of `app` in Compose (S3, or another volume), make the same change to `worker` **before** `docker compose up -d --build`.
+- With Compose, upgrade with `docker compose up -d --build`. The images are built on your host, so without `--build` the old ones keep running.
+- Uploads wait while the database migration builds its indexes. Downloads do not.
 - The Compose service `scrub-attribution` is gone. **Remove any cron entry or timer that runs `docker compose run --rm scrub-attribution`**; it now fails.
 - A cron entry that runs `0x0 maintenance scrub-attribution` natively keeps working, but is no longer needed.
 

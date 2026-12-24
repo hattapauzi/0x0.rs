@@ -205,7 +205,8 @@ async fn run_scrub(cli: &Cli, batch: u32, lookup: impl Fn(&str) -> Option<String
         }
     }
     pool.close().await;
-    println!("scrubbed {total}");
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), format!("scrubbed {total}\n").as_bytes());
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -282,12 +283,13 @@ async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitC
         return ExitCode::from(1);
     };
     let mut code = ExitCode::SUCCESS;
+    let mut lines = String::new();
     for status in kinds {
         let last = status.last_success.map_or("never".into(), |at| {
             at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
         });
-        println!(
-            "{} state={} last_success={last} attempts={} failure={} health={}",
+        lines += &format!(
+            "{} state={} last_success={last} attempts={} failure={} health={}\n",
             status.kind,
             status.state,
             status.attempts,
@@ -298,6 +300,8 @@ async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitC
             code = ExitCode::from(1);
         }
     }
+    // Not println!: a closed stdout must not turn into a panic.
+    let _ = io::Write::write_all(&mut io::stdout(), lines.as_bytes());
     code
 }
 

@@ -917,15 +917,23 @@ async fn purges_finish_alone(pool: PgPool) {
     assert_eq!(status().await, PurgeStatus::Complete);
     assert_eq!(answer(&m.catalog, &link).await, Some(Error::Restricted));
 
-    // The same without a job: pages of one, and only completions are counted.
+    // Several at once: none completes early, and all of them do later.
     for (bytes, name) in [(b"two", "b"), (b"six", "c")] {
         let link = upload(&m.catalog, bytes, name).await;
         purge(&m.catalog, &admin, &link).await;
     }
-    assert_eq!(m.catalog.advance_purges(1).await, Ok(0));
+    sqlx::query(
+        "UPDATE fhost.purges SET initiated_at = clock_timestamp() WHERE completed_at IS NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(run(&m, JobKind::Purges).await, Ran::Done(JobKind::Purges));
     assert_eq!(objects(&root), 0);
+    assert_eq!(completed_purges(&pool).await.len(), 1);
     initiated(&pool, "16 minutes").await;
-    assert_eq!(m.catalog.advance_purges(1).await, Ok(2));
+    assert_eq!(run(&m, JobKind::Purges).await, Ran::Done(JobKind::Purges));
+    assert_eq!(completed_purges(&pool).await.len(), 3);
 }
 
 #[sqlx::test]
@@ -2303,5 +2311,35 @@ async fn the_index_migration_does_not_deadlock_with_writers(pool: PgPool) {
             .unwrap();
         wrote.unwrap();
         migrated.unwrap();
+    }
+}
+
+/// A reader that has gone away is not a crash.
+#[sqlx::test]
+async fn a_closed_stdout_does_not_panic(pool: PgPool) {
+    let url = database_url(&pool).await;
+    for (args, code) in [
+        (["maintenance", "status"], 1),
+        (["maintenance", "scrub-attribution"], 0),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let empty = tempfile::tempdir().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_0x0"))
+            .args(args)
+            .current_dir(empty.path())
+            .env_clear()
+            .env("DATABASE_URL", &url)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let output = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {log}");
     }
 }
