@@ -104,7 +104,8 @@ impl Catalog {
     /// Rejects legacy or malformed facts, prohibited extensions (defense in depth),
     /// and facts that do not match the row persisted in `fhost.generation_facts` for
     /// `staged`'s generation. On deduplication, the winning generation's facts are
-    /// preserved and never overwritten.
+    /// preserved and never overwritten; only a missing media result is filled in, from
+    /// an upload whose revision, byte kind and byte class match.
     pub async fn publish_inspected(
         &self,
         staged: Staged,
@@ -325,6 +326,24 @@ impl Catalog {
             sqlx::query("UPDATE fhost.payloads SET generation = $2, size = $3, kind = COALESCE(kind, $4) WHERE digest = $1")
                 .bind(digest).bind(staged.generation).bind(size).bind(kind.as_str()).execute(&mut *tx).await?;
         } else {
+            // The winner may have skipped or failed media validation that this upload passed.
+            if let Some(winner) = current
+                && expected_facts.is_some_and(|facts| facts.media.is_some())
+            {
+                sqlx::query(
+                    "UPDATE fhost.generation_facts w SET media_kind = s.media_kind,
+                         media_width = s.media_width, media_height = s.media_height,
+                         media_duration_ms = s.media_duration_ms
+                     FROM fhost.generation_facts s
+                     WHERE w.generation = $1 AND s.generation = $2 AND w.media_kind IS NULL
+                       AND (w.revision, w.byte_kind, w.byte_class)
+                         = (s.revision, s.byte_kind, s.byte_class)",
+                )
+                .bind(winner)
+                .bind(staged.generation)
+                .execute(&mut *tx)
+                .await?;
+            }
             mark_deleting(&mut tx, staged.generation, now).await?;
         }
 

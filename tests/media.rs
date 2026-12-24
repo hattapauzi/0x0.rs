@@ -1713,3 +1713,30 @@ async fn stalled_poster_source_times_out_and_drops_its_copy(pool: PgPool) {
     assert!(cache.acquire_test_permit().is_ok(), "poster slot released");
     server.abort();
 }
+
+#[sqlx::test]
+async fn deduplicated_upload_restores_the_media_preview(pool: PgPool) {
+    let data_dir = tempfile::tempdir().unwrap();
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(&pool, data_dir.path(), scratch_dir.path(), &[]).await;
+
+    // Either order: the .txt name skips media validation, the .png name passes it.
+    for (side, names) in [(1, ["a.txt", "a.png"]), (2, ["b.png", "b.txt"])] {
+        let png = make_raster_bytes(ImageFormat::Png, side, side);
+        let mut png_path = String::new();
+        for name in names {
+            let url = upload_multipart(server.addr, name, "image/png", &png).await;
+            if name.ends_with(".png") {
+                png_path = path_of(&url);
+            }
+        }
+        let raw = send_raw(
+            server.addr,
+            format!("GET /raw{png_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(raw.status, 200, "{names:?}");
+        assert_eq!(raw.body, png);
+    }
+}
