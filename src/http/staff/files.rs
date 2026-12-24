@@ -163,6 +163,12 @@ async fn handle_list_files(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
+    // An exact lookup stands alone; any other parameter beside it fails validation.
+    if let Some(link) = uri.query().and_then(|query| query.strip_prefix("link=")) {
+        let principal = authenticate_session(state, headers).await?;
+        let alias = impact::find_file(state.staff.pool(), &principal, link).await?;
+        return json_response(StatusCode::OK, &AliasView::from(&alias));
+    }
     let (after, limit) = parse_page_query(uri, MAX_FILE_PAGE_LIMIT, MAX_FILE_PAGE_LIMIT)?;
     let principal = authenticate_session(state, headers).await?;
     let page = impact::list_files(state.staff.pool(), &principal, after, limit).await?;

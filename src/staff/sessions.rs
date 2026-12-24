@@ -371,7 +371,8 @@ pub(crate) async fn authenticate(
 
 pub(crate) async fn logout(pool: &PgPool, principal: &Principal) -> Result<(), StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
-    let (_, now) = revalidate_actor_tx(&mut tx, principal, false).await?;
+    // Exclusive from the start: two logouts upgrading a shared session lock would deadlock.
+    let (_, now) = revalidate_tx(&mut tx, principal, false, true).await?;
 
     let updated = sqlx::query(
         "UPDATE fhost.staff_sessions
@@ -400,13 +401,22 @@ pub async fn revalidate_actor_tx(
     principal: &Principal,
     lock_actor_for_update: bool,
 ) -> Result<(Role, DateTime<Utc>), StaffError> {
+    revalidate_tx(tx, principal, lock_actor_for_update, false).await
+}
+
+async fn revalidate_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    lock_actor_for_update: bool,
+    lock_session_for_update: bool,
+) -> Result<(Role, DateTime<Utc>), StaffError> {
     let account_sql = if lock_actor_for_update {
-        "SELECT role, enabled, auth_revision, clock_timestamp() AS now
+        "SELECT role, enabled, auth_revision
          FROM fhost.staff_accounts
          WHERE id = $1
          FOR UPDATE"
     } else {
-        "SELECT role, enabled, auth_revision, clock_timestamp() AS now
+        "SELECT role, enabled, auth_revision
          FROM fhost.staff_accounts
          WHERE id = $1
          FOR SHARE"
@@ -423,7 +433,6 @@ pub async fn revalidate_actor_tx(
     };
     let enabled: bool = account_row.get("enabled");
     let account_rev: i64 = account_row.get("auth_revision");
-    let now: DateTime<Utc> = account_row.get("now");
     let role_str: String = account_row.get("role");
     let role = Role::try_from(role_str.as_str()).map_err(|_| StaffError::Unavailable)?;
 
@@ -431,16 +440,22 @@ pub async fn revalidate_actor_tx(
         return Err(StaffError::Unauthenticated);
     }
 
-    let session_row = sqlx::query(
+    let session_sql = if lock_session_for_update {
         "SELECT account_id, auth_revision, expires_at, revoked_at
          FROM fhost.staff_sessions
          WHERE id = $1
-         FOR SHARE",
-    )
-    .bind(principal.session_id())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|_| StaffError::Unavailable)?;
+         FOR UPDATE"
+    } else {
+        "SELECT account_id, auth_revision, expires_at, revoked_at
+         FROM fhost.staff_sessions
+         WHERE id = $1
+         FOR SHARE"
+    };
+    let session_row = sqlx::query(session_sql)
+        .bind(principal.session_id())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
 
     let Some(session_row) = session_row else {
         return Err(StaffError::Unauthenticated);
@@ -450,6 +465,11 @@ pub async fn revalidate_actor_tx(
     let session_rev: i64 = session_row.get("auth_revision");
     let expires_at: DateTime<Utc> = session_row.get("expires_at");
     let revoked_at: Option<DateTime<Utc>> = session_row.get("revoked_at");
+    // Its own statement: a clock read beside a locking SELECT predates the lock wait.
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
 
     if session_account != principal.account_id()
         || session_rev != account_rev

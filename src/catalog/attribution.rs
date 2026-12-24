@@ -121,8 +121,10 @@ pub struct NetworkBanPage {
     pub next_after: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkAssociatedLink {
+    pub subject: Uuid,
+    pub content_subject: Uuid,
     pub id: String,
     pub extension: String,
     pub canonical_name: String,
@@ -130,6 +132,23 @@ pub struct NetworkAssociatedLink {
     pub restricted: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+/// The public ID and names are a capability and a filename: never in diagnostics.
+impl fmt::Debug for NetworkAssociatedLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkAssociatedLink")
+            .field("subject", &self.subject)
+            .field("content_subject", &self.content_subject)
+            .field("id", &"[REDACTED]")
+            .field("extension", &"[REDACTED]")
+            .field("canonical_name", &"[REDACTED]")
+            .field("state", &self.state)
+            .field("restricted", &self.restricted)
+            .field("expires_at", &self.expires_at)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Parses and normalizes an IP address or CIDR string for network bans.
@@ -696,9 +715,11 @@ pub async fn list_network_links(
         let days =
             checked_attribution_days(attribution_days).map_err(|_| NetworkError::InvalidInput)?;
         let rows = sqlx::query(
-            "SELECT l.id, l.extension, l.canonical_name, l.state, l.restricted, l.expires_at, la.created_at
+            "SELECT l.subject_id, p.subject_id AS content_subject, l.id, l.extension,
+                    l.canonical_name, l.state, l.restricted, l.expires_at, la.created_at
              FROM fhost.link_attribution la
              JOIN fhost.links l ON l.id = la.link_id
+             JOIN fhost.payloads p ON p.digest = l.digest
              WHERE la.client_ip <<= $1::cidr
                AND la.disclosure_until > $2
                AND la.created_at > $2 - make_interval(days => $3)
@@ -715,6 +736,8 @@ pub async fn list_network_links(
 
         rows.into_iter()
             .map(|row| NetworkAssociatedLink {
+                subject: row.get("subject_id"),
+                content_subject: row.get("content_subject"),
                 id: row.get("id"),
                 extension: row.get("extension"),
                 canonical_name: row.get("canonical_name"),

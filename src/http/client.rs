@@ -6,6 +6,7 @@
 //! deliberately never consulted: TLS terminates on the private proxy.
 
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
@@ -38,8 +39,14 @@ impl IntoResponse for ClientError {
 }
 
 /// Resolved client address, inserted into request extensions by [`layer`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ClientIp(pub IpAddr);
+
+impl fmt::Debug for ClientIp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientIp([REDACTED])")
+    }
+}
 
 fn no_store(status: StatusCode) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
@@ -158,6 +165,12 @@ mod tests {
 
     fn private() -> Vec<IpNet> {
         vec![net("10.0.0.0/8")]
+    }
+
+    #[test]
+    fn client_address_is_redacted_from_debug() {
+        let shown = format!("{:?}", super::ClientIp(addr("198.51.100.7")));
+        assert_eq!(shown, "ClientIp([REDACTED])");
     }
 
     #[test]

@@ -258,6 +258,10 @@ pub enum TokenCommand {
 #[derive(Subcommand)]
 pub enum FileCommand {
     List(PageArgs),
+    /// Find a link's subjects from its public URL or `<id><ext>`; the URL is never fetched.
+    Find {
+        link: String,
+    },
     Inspect {
         subject: Uuid,
         #[command(flatten)]

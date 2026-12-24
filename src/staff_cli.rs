@@ -12,14 +12,17 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Certificate, Client, Method, Url, header, redirect};
+use reqwest::{Certificate, Client, Method, StatusCode, Url, header, redirect};
 use serde_json::{Map, Value, json};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::oneshot,
 };
 use uuid::Uuid;
-use zero_host::staff::{MAX_PASSWORD_BYTES, SESSION_COOKIE_NAME};
+use zero_host::{
+    names::is_link_name,
+    staff::{MAX_PASSWORD_BYTES, SESSION_COOKIE_NAME},
+};
 use zeroize::Zeroizing;
 
 use crate::config::{
@@ -335,6 +338,18 @@ impl Api {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(header::HeaderMap, Value), CliError> {
+        let (status, headers, bytes) = self.exchange(method, path, body).await?;
+        let value = answer(status, &headers, &bytes)?;
+        Ok((headers, value))
+    }
+
+    /// One request and its whole, bounded response, whatever its status.
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), CliError> {
         let mut request = self
             .client
             .request(method.clone(), format!("{}/api/v1{path}", self.origin));
@@ -369,24 +384,7 @@ impl Api {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let value: Option<Value> = serde_json::from_slice(&bytes).ok();
-        if !status.is_success() {
-            let message = value
-                .as_ref()
-                .and_then(|value| value["error"].as_str())
-                .unwrap_or("unexpected response");
-            let retry = headers
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(|secs| format!(" (retry after {secs} s)"))
-                .unwrap_or_default();
-            return Err(CliError::Failed(escape(
-                &format!("server answered {}: {message}{retry}", status.as_u16()),
-                false,
-            )));
-        }
-        let value = value.ok_or_else(|| failed("invalid response"))?;
-        Ok((headers, value))
+        Ok((status, headers, bytes))
     }
 
     async fn get(&self, path: &str) -> Result<Value, CliError> {
@@ -424,6 +422,49 @@ impl Api {
     }
 }
 
+/// The body of a successful response, or the server's refusal.
+fn answer(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    bytes: &[u8],
+) -> Result<Value, CliError> {
+    let value: Option<Value> = serde_json::from_slice(bytes).ok();
+    if !status.is_success() {
+        let message = value
+            .as_ref()
+            .and_then(|value| value["error"].as_str())
+            .unwrap_or("unexpected response");
+        let retry = headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(|secs| format!(" (retry after {secs} s)"))
+            .unwrap_or_default();
+        return Err(CliError::Failed(escape(
+            &format!("server answered {}: {message}{retry}", status.as_u16()),
+            false,
+        )));
+    }
+    value.ok_or_else(|| failed("invalid response"))
+}
+
+/// The link name in a public URL or bare `<id><ext>`, read locally and never fetched.
+fn link_name(given: &str) -> Result<String, CliError> {
+    let name = if given.contains("://") {
+        Url::parse(given)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .and_then(|url| url.path().strip_prefix('/').map(str::to_owned))
+    } else {
+        Some(given.to_owned())
+    };
+    name.filter(|name| is_link_name(name))
+        .ok_or_else(|| usage("give a file's public URL or its <id><ext>"))
+}
+
 /// Everything secret or local is gathered before signing in.
 struct Prepared {
     new_password: Option<Zeroizing<String>>,
@@ -449,6 +490,9 @@ async fn prepare(command: &StaffCommand, input: Input) -> Result<Prepared, CliEr
         StaffCommand::Token {
             command: TokenCommand::Issue { output_file, .. },
         } => prepared.destination = Some(Destination::open(output_file.as_deref())?),
+        StaffCommand::File {
+            command: FileCommand::Find { link },
+        } => drop(link_name(link)?),
         _ => {}
     }
     Ok(prepared)
@@ -567,6 +611,10 @@ async fn execute(
         },
         StaffCommand::File { command } => match command {
             FileCommand::List(args) => api.get(&page("/files", args)).await?,
+            FileCommand::Find { link } => {
+                api.get(&format!("/files?link={}", link_name(link)?))
+                    .await?
+            }
             FileCommand::Inspect {
                 subject,
                 page: args,
@@ -625,19 +673,38 @@ async fn execute(
     show(&value)
 }
 
+fn token_may_exist(error: CliError) -> CliError {
+    match error {
+        CliError::Failed(message) => CliError::Failed(format!(
+            "{message}; a token may exist: check `token list` and revoke any you do not hold"
+        )),
+        other => other,
+    }
+}
+
 /// Issues a token and delivers it, or revokes it. A signal must not cancel this part way, or a live
 /// token nobody holds would be left behind. Returns what became of the token.
 async fn issue(api: &Api, name: &str, destination: Destination) -> Result<String, CliError> {
     let mut destination = destination;
-    let body = json!({ "name": name });
-    let mut issued = api.post(Method::POST, "/tokens", &body).await?;
+    let body =
+        serde_json::to_vec(&json!({ "name": name })).map_err(|_| failed("invalid request"))?;
+    // Only an outright refusal proves that no token was created.
+    let (status, headers, bytes) = api
+        .exchange(Method::POST, "/tokens", Some(body))
+        .await
+        .map_err(token_may_exist)?;
+    let mut issued =
+        answer(status, &headers, &bytes).map_err(|error| match status.is_client_error() {
+            true => error,
+            false => token_may_exist(error),
+        })?;
     let token = issued
         .as_object_mut()
         .and_then(|fields| fields.remove("token"));
     let id = issued["id"]
         .as_str()
         .and_then(|id| id.parse::<Uuid>().ok())
-        .ok_or_else(|| failed("invalid response; check the token list"))?;
+        .ok_or_else(|| token_may_exist(failed("invalid response")))?;
     let terminal = matches!(destination, Destination::Terminal);
     let delivered = token.as_ref().and_then(Value::as_str).is_some_and(|token| {
         // On a terminal the metadata comes first, then the token.

@@ -1,4 +1,4 @@
-use std::{net::IpAddr, str::FromStr};
+use std::{fmt, net::IpAddr, str::FromStr};
 
 use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
@@ -16,7 +16,7 @@ const STAFF_ORIGIN_GUIDANCE: &str = "access: staff_origin must be a normalized H
 const PROXIES_GUIDANCE: &str = "access: trusted_proxies must list IP addresses or CIDR networks without host bits, separated by commas";
 
 /// Client-address trust, private staff origin and abuse-control limits.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AccessSettings {
     pub trusted_proxies: Vec<IpNet>,
     pub staff_origin: Option<String>,
@@ -31,6 +31,27 @@ pub struct AccessSettings {
     pub costly_jobs_per_client: u32,
     pub uploads_global: u32,
     pub costly_jobs_global: u32,
+}
+
+/// Addresses and the private origin stay out of diagnostics.
+impl fmt::Debug for AccessSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessSettings")
+            .field("trusted_proxies", &"[REDACTED]")
+            .field("staff_origin", &"[REDACTED]")
+            .field("development", &self.development)
+            .field("attribution_days", &self.attribution_days)
+            .field("login_attempts", &self.login_attempts)
+            .field("login_window_minutes", &self.login_window_minutes)
+            .field("account_login_attempts", &self.account_login_attempts)
+            .field("upload_starts_per_hour", &self.upload_starts_per_hour)
+            .field("upload_bytes_per_hour", &self.upload_bytes_per_hour)
+            .field("uploads_per_client", &self.uploads_per_client)
+            .field("costly_jobs_per_client", &self.costly_jobs_per_client)
+            .field("uploads_global", &self.uploads_global)
+            .field("costly_jobs_global", &self.costly_jobs_global)
+            .finish()
+    }
 }
 
 impl Default for AccessSettings {
@@ -396,6 +417,21 @@ mod tests {
         assert_eq!(access.costly_jobs_per_client, 2);
         assert_eq!(access.uploads_global, 64);
         assert_eq!(access.costly_jobs_global, 8);
+    }
+
+    #[test]
+    fn debug_redacts_addresses() {
+        let access = AccessSettings {
+            trusted_proxies: vec![net("198.51.100.0/24")],
+            staff_origin: Some("https://staff.secret.example".into()),
+            ..AccessSettings::default()
+        };
+        let shown = format!("{access:?}");
+        assert!(shown.contains("attribution_days: 7"), "{shown}");
+        assert!(
+            !shown.contains("198.51") && !shown.contains("secret"),
+            "{shown}"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! confirmation, IP policy, digest (ascending bytes), link and generation locks, resolves the
 //! selection again and refuses to run unless the fingerprint is unchanged.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use sqlx::{
     PgPool, Postgres, Row, Transaction,
@@ -15,7 +15,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use super::{
-    Permission, Principal, StaffError,
+    Permission, Principal, Role, StaffError,
     audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
     sessions,
 };
@@ -24,6 +24,7 @@ use crate::catalog::{
     moderation::{self, RestoreStep, Verification},
     purge,
 };
+use crate::names;
 
 /// Maximum explicit or network-resolved targets in one atomic batch.
 pub const MAX_SELECTION: usize = 100;
@@ -210,7 +211,7 @@ impl From<crate::catalog::Error> for ActionError {
 }
 
 /// A link as shown to staff; never carries digests or storage identifiers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Alias {
     pub subject: Uuid,
     pub content_subject: Uuid,
@@ -220,6 +221,22 @@ pub struct Alias {
     pub state: String,
     pub restricted: bool,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The public ID and names are a capability and a filename: never in diagnostics.
+impl fmt::Debug for Alias {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Alias")
+            .field("subject", &self.subject)
+            .field("content_subject", &self.content_subject)
+            .field("id", &"[REDACTED]")
+            .field("extension", &"[REDACTED]")
+            .field("canonical_name", &"[REDACTED]")
+            .field("state", &self.state)
+            .field("restricted", &self.restricted)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 fn alias(row: &PgRow) -> Alias {
@@ -401,6 +418,7 @@ async fn clock(tx: &mut Transaction<'_, Postgres>) -> Result<DateTime<Utc>, sqlx
 async fn lock_impact(
     tx: &mut Transaction<'_, Postgres>,
     request: &Request,
+    role: Role,
     attribution_days: u32,
 ) -> Result<Locked, ActionError> {
     let observed = resolve(tx, request, attribution_days).await?;
@@ -432,7 +450,7 @@ async fn lock_impact(
     {
         return Err(ActionError::Stale);
     }
-    check_preconditions(tx, request, &digests).await?;
+    check_preconditions(tx, request, role, &digests).await?;
 
     let (mut link_ids, mut alias_digests) = (Vec::new(), Vec::new());
     for target in &selected.targets {
@@ -487,6 +505,7 @@ async fn lock_impact(
 async fn check_preconditions(
     tx: &mut Transaction<'_, Postgres>,
     request: &Request,
+    role: Role,
     digests: &[Vec<u8>],
 ) -> Result<(), ActionError> {
     if request.kind == ActionKind::Purge {
@@ -495,19 +514,21 @@ async fn check_preconditions(
         }
     }
     if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
-        let rows: Vec<(bool, String, bool)> = sqlx::query_as(
-            "SELECT r.lifted_at IS NOT NULL, r.source, r.scope = 'digest' AND p.purge_pending
+        let rows: Vec<(bool, String, bool, bool)> = sqlx::query_as(
+            "SELECT r.lifted_at IS NOT NULL, r.source, r.scope = 'digest' AND p.purge_pending,
+                    r.scope = 'digest'
+                    AND EXISTS (SELECT 1 FROM fhost.purges q WHERE q.digest = r.digest)
              FROM fhost.restrictions r JOIN fhost.payloads p ON p.digest = r.digest
              WHERE r.id = ANY($1)",
         )
         .bind(ids)
         .fetch_all(&mut **tx)
         .await?;
-        for (lifted, source, purging) in rows {
+        for (lifted, source, purging, purged) in rows {
             if lifted {
                 return Err(ModerationError::Conflict.into());
             }
-            if source != "manual" {
+            if source != "manual" || (purged && !role.allows(Permission::Purge)) {
                 return Err(ModerationError::Forbidden.into());
             }
             if purging {
@@ -536,14 +557,14 @@ async fn staff_tx<'a>(
     pool: &'a PgPool,
     principal: &Principal,
     permission: Permission,
-) -> Result<Transaction<'a, Postgres>, StaffError> {
+) -> Result<(Transaction<'a, Postgres>, Role), StaffError> {
     principal.require(permission)?;
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     let (role, _) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
     if !role.allows(permission) {
         return Err(StaffError::Forbidden);
     }
-    Ok(tx)
+    Ok((tx, role))
 }
 
 async fn lock_network_policy(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
@@ -579,7 +600,7 @@ pub async fn preview(
     attribution_days: u32,
 ) -> Result<Impact, ActionError> {
     let permission = request.kind.permission();
-    let mut tx = staff_tx(catalog.pool(), principal, permission).await?;
+    let (mut tx, role) = staff_tx(catalog.pool(), principal, permission).await?;
     sqlx::query(
         "DELETE FROM fhost.action_confirmations WHERE id IN (
              SELECT id FROM fhost.action_confirmations
@@ -590,7 +611,7 @@ pub async fn preview(
     .execute(&mut *tx)
     .await?;
     lock_network_policy(&mut tx).await?;
-    let locked = lock_impact(&mut tx, request, attribution_days).await?;
+    let locked = lock_impact(&mut tx, request, role, attribution_days).await?;
 
     let now = clock(&mut tx).await?;
     let hold_until = request
@@ -744,7 +765,7 @@ pub async fn apply(
     let mut verified: Vec<Verification> = Vec::new();
     for _ in 0..APPLY_ATTEMPTS {
         let permission = request.kind.permission();
-        let mut tx = staff_tx(catalog.pool(), principal, permission).await?;
+        let (mut tx, role) = staff_tx(catalog.pool(), principal, permission).await?;
         let found: Option<StoredConfirmation> = sqlx::query_as(
             "SELECT operation, reason, hold_until, impact_hash, expires_at
              FROM fhost.action_confirmations
@@ -768,7 +789,7 @@ pub async fn apply(
 
         lock_network_policy(&mut tx).await?;
         // A target that vanished or changed state since the preview means a fresh preview.
-        let locked = match lock_impact(&mut tx, request, attribution_days).await {
+        let locked = match lock_impact(&mut tx, request, role, attribution_days).await {
             Err(
                 ActionError::NothingSelected
                 | ActionError::Moderation(
@@ -818,8 +839,10 @@ pub async fn apply(
                         .await?
                 }
                 ActionKind::Restore => {
-                    match moderation::restore_tx(&mut tx, actor, subject, digest, reason, &verified)
-                        .await?
+                    match moderation::restore_tx(
+                        &mut tx, actor, role, subject, digest, reason, &verified,
+                    )
+                    .await?
                     {
                         RestoreStep::Verify(verification) => {
                             needed.push(verification);
@@ -934,7 +957,7 @@ pub async fn list_files(
     if limit == 0 || limit > MAX_FILE_PAGE_LIMIT {
         return Err(StaffError::InvalidInput);
     }
-    let mut tx = staff_tx(pool, principal, Permission::Moderate).await?;
+    let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
     let rows = sqlx::query(&format!(
         "{SUMMARY_SQL} WHERE $1::uuid IS NULL OR p.subject_id > $1 ORDER BY p.subject_id LIMIT $2"
     ))
@@ -951,6 +974,34 @@ pub async fn list_files(
     Ok(FilePage { files, next_after })
 }
 
+/// Finds one link by its exact `<id><ext>`, whatever its state. Discloses no attribution.
+/// `restricted` here is what the public sees: the link, its content or a purge denies it.
+pub async fn find_file(
+    pool: &PgPool,
+    principal: &Principal,
+    link: &str,
+) -> Result<Alias, StaffError> {
+    if !names::is_link_name(link) {
+        return Err(StaffError::InvalidInput);
+    }
+    let (id, extension) = link.split_at(64);
+    let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
+    let row = sqlx::query(
+        "SELECT l.subject_id, p.subject_id AS content_subject, l.id, l.extension,
+                l.canonical_name, l.state,
+                l.restricted OR l.purged OR p.blocked AS restricted, l.expires_at
+         FROM fhost.links l JOIN fhost.payloads p ON p.digest = l.digest
+         WHERE l.id = $1 AND l.extension = $2",
+    )
+    .bind(id)
+    .bind(extension)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    row.as_ref().map(alias).ok_or(StaffError::NotFound)
+}
+
 /// Inspects a content or link subject. Disclosing attribution is audited in the same transaction.
 pub async fn get_file(
     pool: &PgPool,
@@ -964,7 +1015,7 @@ pub async fn get_file(
         return Err(StaffError::InvalidInput);
     }
     let unavailable = |_: sqlx::Error| StaffError::Unavailable;
-    let mut tx = staff_tx(pool, principal, Permission::Moderate).await?;
+    let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
     let digest: Vec<u8> = sqlx::query_scalar(
         "SELECT digest FROM fhost.payloads WHERE subject_id = $1
          UNION ALL

@@ -172,6 +172,9 @@ struct Gate {
     holds: Vec<Arc<Hold>>,
     /// Requests starting with this are answered 503 without reaching the server.
     deny: Option<&'static str>,
+    /// Requests starting with this reach the server, but the CLI gets these bytes instead of its
+    /// reply; none at all closes the connection.
+    garble: Option<(&'static str, Vec<u8>)>,
     /// Every byte the server sent, so a test can learn secrets the CLI must not print.
     replies: Mutex<Vec<u8>>,
 }
@@ -220,6 +223,13 @@ fn relay(tls: &Tls, listener: TcpListener, upstream: SocketAddr, gate: Arc<Gate>
                         message(&mut server).await.unwrap()
                     };
                     gate.replies.lock().unwrap().extend_from_slice(&reply);
+                    let reply = match &gate.garble {
+                        Some((prefix, instead)) if starts(prefix) => instead.clone(),
+                        _ => reply,
+                    };
+                    if reply.is_empty() {
+                        return;
+                    }
                     if let Some(hold) = hold.filter(|hold| hold.after_server) {
                         hold.pause().await;
                     }
@@ -527,6 +537,107 @@ async fn failed_revoke_names_the_token(pool: PgPool) {
     assert!(shown.contains(&format!("token revoke {id}")), "{shown}");
     assert!(!shown.contains(&secret) && !shown.contains(PASSWORD));
     stack.no_live_sessions().await;
+}
+
+#[sqlx::test]
+async fn an_unusable_issue_reply_warns_that_a_token_may_exist(pool: PgPool) {
+    let site_replies = [
+        ("lost", Vec::new()),
+        (
+            "oversized",
+            [
+                &b"HTTP/1.1 201 Created\r\nContent-Length: 5000000\r\n\r\n"[..],
+                &vec![b' '; 5_000_000],
+            ]
+            .concat(),
+        ),
+        (
+            "invalid",
+            b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\nnope".to_vec(),
+        ),
+        (
+            "no id",
+            b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        ),
+        (
+            "gateway",
+            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ),
+    ];
+    let site = Site::new(&pool).await;
+    let tls = Tls::new();
+    let cwd = tempfile::tempdir().unwrap();
+    for (index, (case, instead)) in site_replies.into_iter().enumerate() {
+        let gate = Arc::new(Gate {
+            garble: Some(("POST /api/v1/tokens ", instead)),
+            ..Gate::default()
+        });
+        let (listener, origin) = listener().await;
+        let replica = site
+            .replica_with(&site.dir.path().join("scratch"), &origin, &[])
+            .await;
+        relay(&tls, listener, replica.admin, gate);
+        let out = cwd.path().join(format!("token{index}"));
+        let name = format!("ci{index}");
+        let mut command = staff(
+            cwd.path(),
+            &origin,
+            &tls.ca(),
+            "admin",
+            &["token", "issue", &name, "--output-file"],
+        );
+        command.arg(&out);
+        let output = run(command, &[PASSWORD]).await;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{case}: {shown}");
+        assert!(shown.contains("a token may exist"), "{case}: {shown}");
+        assert!(shown.contains("token list"), "{case}: {shown}");
+        assert!(!out.exists(), "{case}");
+        let issued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM fhost.api_tokens WHERE name = $1")
+                .bind(&name)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(issued, 1, "{case}: the warning must be true");
+    }
+}
+
+#[sqlx::test]
+async fn file_find_resolves_links_locally(pool: PgPool) {
+    let stack = Stack::new(&pool).await;
+    let link = stack.site.publish(b"find me", "found.txt").await;
+    let subject = stack.site.link_subject(&link).await;
+    let name = format!("{}.txt", link.id);
+    // The public host does not exist: the CLI must parse the URL, never fetch it.
+    for given in [name.clone(), format!("https://public.invalid/{name}")] {
+        let found = stack.ok(&["file", "find", &given]).await;
+        assert_eq!(found["subject"], subject.as_str());
+    }
+    let sessions = stack
+        .count("SELECT count(*) FROM fhost.staff_sessions")
+        .await;
+    for bad in [
+        "not-a-link".to_owned(),
+        format!("https://public.invalid/x/{name}"),
+        format!("https://public.invalid/{name}?x=1"),
+        format!("https://public.invalid/{name}#x"),
+        format!("ftp://public.invalid/{name}"),
+        format!("{name}&limit=1"),
+    ] {
+        let output = stack.cli(&["file", "find", &bad], &[PASSWORD]).await;
+        let shown = text(&output);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {shown}");
+        assert!(shown.contains("public URL"), "{shown}");
+        assert!(!shown.contains(&link.id), "{shown}");
+    }
+    assert_eq!(
+        stack
+            .count("SELECT count(*) FROM fhost.staff_sessions")
+            .await,
+        sessions,
+        "a refused link must not sign in"
+    );
 }
 
 #[sqlx::test]

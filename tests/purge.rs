@@ -69,6 +69,102 @@ async fn create_admin(addr: SocketAddr, admin: &Session, name: &str) -> String {
     account["id"].as_str().unwrap().to_owned()
 }
 
+/// Lifting the ban that an admin-only purge left behind is itself admin only.
+#[sqlx::test]
+async fn purged_digest_restore_is_admin_only(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+    let link = site.publish(b"purge-then-lift", "a.txt").await;
+    let other = site.publish(b"only-banned", "b.txt").await;
+    let subject = site.content_subject(&link).await;
+    for (kind, target) in [
+        ("quarantine", subject.clone()),
+        ("purge", subject.clone()),
+        ("ban", site.content_subject(&other).await),
+    ] {
+        let action = json!({ "type": kind, "subjects": [target] });
+        let impact = previewed(addr, &admin, &action).await;
+        let (code, body) = apply(addr, &admin, &action, "abuse", &impact, false).await;
+        assert_eq!(code, 200, "{body}");
+    }
+    let restrictions: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT r.id, p.subject_id = $1::uuid FROM fhost.restrictions r
+         JOIN fhost.payloads p USING (digest)
+         WHERE r.lifted_at IS NULL AND r.scope = 'digest'",
+    )
+    .bind(&subject)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let restore = |id: Uuid| json!({ "type": "restore", "restriction_ids": [id.to_string()] });
+
+    // Pending and completed purges alike.
+    for completed in [false, true] {
+        if completed {
+            pass_derivative_lifetime(&pool).await;
+            assert_eq!(status(addr, &admin, &subject).await["status"], "complete");
+        }
+        for (id, _) in restrictions.iter().filter(|(_, purged)| *purged) {
+            let (code, body) = preview(addr, &moderator, &restore(*id), "abuse").await;
+            assert_eq!(code, 403, "{completed}: {body}");
+        }
+    }
+
+    // The catalog's direct path decides on the same locked role.
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    let principal = Staff::new(pool.clone())
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "mod1",
+            Secret::new(PASSWORD.into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+    for (id, purged) in &restrictions {
+        if *purged {
+            let action = zero_host::catalog::Action::Restore {
+                restriction_id: *id,
+                reason: AuditReason::FalsePositive,
+            };
+            assert_eq!(
+                site.catalog.apply_action(&principal, action).await.err(),
+                Some(ModerationError::Forbidden)
+            );
+        } else {
+            // Restores of anything never purged are unchanged.
+            let impact = previewed(addr, &moderator, &restore(*id)).await;
+            let (code, body) =
+                apply(addr, &moderator, &restore(*id), "abuse", &impact, false).await;
+            assert_eq!(code, 200, "{body}");
+        }
+    }
+    let lifted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.restrictions WHERE lifted_at IS NULL AND id = ANY($1)",
+    )
+    .bind(
+        restrictions
+            .iter()
+            .filter(|(_, p)| *p)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lifted, 2);
+    for (id, _) in restrictions.iter().filter(|(_, purged)| *purged) {
+        let impact = previewed(addr, &admin, &restore(*id)).await;
+        let (code, body) = apply(addr, &admin, &restore(*id), "abuse", &impact, false).await;
+        assert_eq!(code, 200, "{body}");
+    }
+}
+
 #[sqlx::test]
 async fn purge_roles(pool: PgPool) {
     let site = Site::new(&pool).await;

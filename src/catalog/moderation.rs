@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     staff::{
-        Permission, Principal, StaffError,
+        Permission, Principal, Role, StaffError,
         audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
         sessions,
     },
@@ -688,6 +688,7 @@ pub(crate) enum RestoreStep {
 pub(crate) async fn restore_tx(
     tx: &mut Transaction<'_, Postgres>,
     actor_id: Uuid,
+    actor_role: Role,
     restriction_id: Uuid,
     digest: [u8; 32],
     reason: AuditReason,
@@ -728,6 +729,18 @@ pub(crate) async fn restore_tx(
         return Err(ModerationError::Conflict);
     }
     if source != "manual" {
+        return Err(ModerationError::Forbidden);
+    }
+    // Lifting the ban that an admin-only purge left is admin only too.
+    if scope == "digest"
+        && !actor_role.allows(Permission::Purge)
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM fhost.purges WHERE digest = $1)",
+        )
+        .bind(digest.as_slice())
+        .fetch_one(&mut **tx)
+        .await?
+    {
         return Err(ModerationError::Forbidden);
     }
     if scope == "digest" && has_pending_purge_tx(tx, digest).await? {
@@ -1157,6 +1170,7 @@ impl Catalog {
             match restore_tx(
                 &mut tx,
                 principal.account_id(),
+                role,
                 restriction_id,
                 digest,
                 reason,

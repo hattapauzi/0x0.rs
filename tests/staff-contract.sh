@@ -196,6 +196,14 @@ answers=("$mod_password")
 admin account create mod --role moderator
 answers=()
 
+echo "== an untrusted certificate is refused"
+if printf '%s\n' "$admin_password" |
+    env -u DATABASE_URL -u DATABASE_URL_FILE -u STAFF_CA_CERT STAFF_ENDPOINT="$staff_origin" \
+        "$bin" staff --login admin --password-stdin audit >"$tmp/out" 2>"$tmp/err"; then
+    fail "the CLI accepted a certificate from an unknown authority"
+fi
+grep -qF "connection failed" "$tmp/err" || { cat "$tmp/err" >&2; fail "not a TLS refusal"; }
+
 echo "== role denials"
 denied 403 mod "$mod_password" account list
 denied 403 mod "$mod_password" token list
@@ -219,19 +227,12 @@ upload() { # content, name; prints the link path
 quarantined=$(upload "quarantine me" q)
 banned=$(upload "ban me" b)
 purged=$(upload "purge me" p)
-link_subject() { # link path -> link subject, leaving the file's detail in $tmp/out
-    local id=${1#/} content
-    id=${id%.*}
-    admin file list
-    for content in $(json '" ".join(f["subject"] for f in d["files"])'); do
-        admin file inspect "$content"
-        local found
-        found=$(json "next((l['subject'] for l in d['links'] if l['id'] == '$id'), '')")
-        [[ -z $found ]] || { echo "$found"; return 0; }
-    done
-    fail "no subject for an uploaded link"
+link_subject() { # link path -> link subject, found from its public URL
+    admin file find "$public$1"
+    json 'd["subject"]'
 }
 q_subject=$(link_subject "$quarantined")
+admin file inspect "$q_subject"
 [[ $(json 'd["links"][0]["attribution"]["client_ip"]') == "$client_ip" ]] ||
     fail "attribution did not take the address the trusted proxy appended"
 b_subject=$(link_subject "$banned")

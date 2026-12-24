@@ -562,3 +562,244 @@ async fn replicas_and_atomic_batches(pool: PgPool) {
     let (status, body) = preview(a.admin, &admin, &restore, "abuse").await;
     assert_eq!(status, 409, "already lifted: {body}");
 }
+
+#[sqlx::test]
+async fn find_by_link(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+
+    let live = site.publish(b"find-live", "live.txt").await;
+    let restricted = site.publish(b"find-restricted", "r.txt").await;
+    let expired = site.publish(b"find-expired", "e.txt").await;
+    let purged = site.publish(b"find-purged", "p.txt").await;
+    site.attribute(&live.id, 0).await;
+    for (link, kind) in [(&restricted, "quarantine"), (&purged, "purge")] {
+        let action = json!({ "type": kind, "subjects": [site.content_subject(link).await] });
+        let impact = previewed(addr, &admin, &action).await;
+        let (status, body) = apply(addr, &admin, &action, "abuse", &impact, false).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 day' WHERE id = $1",
+    )
+    .bind(&expired.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let find = |name: String| format!("/api/v1/files?link={name}");
+    for session in [&admin, &moderator] {
+        for (link, restricted) in [
+            (&live, false),
+            (&restricted, true),
+            (&expired, false),
+            (&purged, true),
+        ] {
+            let (status, found) = get(addr, session, &find(format!("{}.txt", link.id))).await;
+            assert_eq!(status, 200, "{found}");
+            assert_eq!(
+                found["subject"],
+                site.link_subject(link).await.as_str(),
+                "{found}"
+            );
+            assert_eq!(
+                found["content_subject"],
+                site.content_subject(link).await.as_str()
+            );
+            assert_eq!(found["id"], link.id.as_str());
+            assert_eq!(found["extension"], ".txt");
+            assert_eq!(found["restricted"], restricted);
+            assert!(found["state"].is_string() && found["expires_at"].is_string());
+            let shown = found.to_string();
+            assert!(!shown.contains("attribution") && !shown.contains("198.51.100.7"));
+        }
+    }
+    let reads: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.staff_audit WHERE action = 'attribution_read'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reads, 0);
+
+    // Exact match only: another extension, no extension or an unused ID is unknown.
+    let unused = "0".repeat(64);
+    for name in [
+        format!("{}.bin", live.id),
+        live.id.clone(),
+        format!("{unused}.txt"),
+    ] {
+        let (status, body) = get(addr, &moderator, &find(name)).await;
+        assert_eq!(status, 404, "{body}");
+    }
+    let id = &live.id;
+    for query in [
+        "link=".to_owned(),
+        "link".to_owned(),
+        format!("link={}", &id[..63]),
+        format!("link={}.txt", id.to_uppercase()),
+        format!("link={id}txt"),
+        format!("link={id}%2Etxt"),
+        format!("link={id}.t*t"),
+        format!("link={id}.toolongext"),
+        "link=%25".to_owned(),
+        format!("link={id}.txt&limit=1"),
+        format!("limit=1&link={id}.txt"),
+        format!("link={id}.txt&link={id}.txt"),
+    ] {
+        let (status, body) = get(addr, &moderator, &format!("/api/v1/files?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+    }
+    let path = find(format!("{id}.txt"));
+    let (status, _) = raw(addr, "GET", &path, &[("Host", HOST)], "").await;
+    assert_eq!(status, 401);
+    let (status, _) = raw(replica.public, "GET", &path, &[("Host", HOST)], "").await;
+    assert_eq!(status, 404);
+
+    // Network matches carry the subjects that actions take.
+    let ban = ban_network(addr, &admin).await;
+    let (status, matches) = get(addr, &moderator, &format!("/api/v1/networks/{ban}/links")).await;
+    assert_eq!(status, 200, "{matches}");
+    let links = matches["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["subject"], site.link_subject(&live).await.as_str());
+    assert_eq!(
+        links[0]["content_subject"],
+        site.content_subject(&live).await.as_str()
+    );
+}
+
+async fn end_session(addr: SocketAddr, session: &Session) -> u16 {
+    send_empty(addr, session, "DELETE", "/api/v1/sessions/current").await
+}
+
+async fn send_empty(addr: SocketAddr, session: &Session, method: &str, path: &str) -> u16 {
+    let headers = [
+        ("Host", HOST),
+        ("Origin", ORIGIN),
+        ("Content-Type", "application/json"),
+        ("Cookie", session.cookie.as_str()),
+        ("x-csrf-token", session.csrf.as_str()),
+    ];
+    raw(addr, method, path, &headers, "").await.0
+}
+
+/// Waits until `count` backends of this database are queued behind a lock.
+async fn wait_for_waiters(pool: &PgPool, count: i64) {
+    tokio::time::timeout(WAIT, async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            < count
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("requests never queued on the lock");
+}
+
+#[sqlx::test]
+async fn simultaneous_logouts_do_not_deadlock(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let session = login(addr, "admin").await;
+
+    // A shared lock lets both logouts past any shared session lock of their own.
+    let mut blocker = support::session(&pool).await;
+    let mut held = blocker.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.staff_sessions FOR SHARE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let release = async {
+        wait_for_waiters(&pool, 2).await;
+        held.rollback().await.unwrap();
+    };
+    let (first, second, ()) = tokio::join!(
+        end_session(addr, &session),
+        end_session(addr, &session),
+        release
+    );
+    let mut statuses = [first, second];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 401]);
+}
+
+#[sqlx::test]
+async fn session_expiry_is_decided_after_locks(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let session = login(addr, "admin").await;
+    sqlx::query(
+        "UPDATE fhost.staff_sessions SET expires_at = clock_timestamp() + interval '3 seconds'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut blocker = support::session(&pool).await;
+    let mut held = blocker.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.staff_sessions FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let expired = "SELECT expires_at <= clock_timestamp() FROM fhost.staff_sessions";
+    let release = async {
+        wait_for_waiters(&pool, 1).await;
+        let early: bool = sqlx::query_scalar(expired).fetch_one(&pool).await.unwrap();
+        assert!(!early, "the request must start waiting before the expiry");
+        while !sqlx::query_scalar::<_, bool>(expired)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        held.rollback().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(get(addr, &session, "/api/v1/files"), release);
+    assert_eq!(status, 401, "{body}");
+}
+
+#[test]
+fn debug_output_redacts_links() {
+    let id = "ab".repeat(32);
+    let alias = zero_host::staff::impact::Alias {
+        subject: Uuid::nil(),
+        content_subject: Uuid::nil(),
+        id: id.clone(),
+        extension: ".secretx".into(),
+        canonical_name: "secret-name".into(),
+        state: "active".into(),
+        restricted: false,
+        expires_at: None,
+    };
+    let link = zero_host::catalog::NetworkAssociatedLink {
+        subject: Uuid::nil(),
+        content_subject: Uuid::nil(),
+        id: id.clone(),
+        extension: ".secretx".into(),
+        canonical_name: "secret-name".into(),
+        state: "active".into(),
+        restricted: false,
+        expires_at: None,
+        created_at: Default::default(),
+    };
+    for shown in [format!("{alias:?}"), format!("{link:?}")] {
+        assert!(shown.contains("active"), "{shown}");
+        for secret in [id.as_str(), "secretx", "secret-name"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+}

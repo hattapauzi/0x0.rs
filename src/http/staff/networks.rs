@@ -69,6 +69,8 @@ struct DeleteNetworkResponse {
 
 #[derive(Serialize)]
 struct AssociatedLinkView {
+    subject: String,
+    content_subject: String,
     id: String,
     extension: String,
     canonical_name: String,
@@ -81,6 +83,8 @@ struct AssociatedLinkView {
 impl From<&NetworkAssociatedLink> for AssociatedLinkView {
     fn from(link: &NetworkAssociatedLink) -> Self {
         Self {
+            subject: link.subject.to_string(),
+            content_subject: link.content_subject.to_string(),
             id: link.id.clone(),
             extension: link.extension.clone(),
             canonical_name: link.canonical_name.clone(),
