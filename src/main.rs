@@ -15,6 +15,7 @@ use http::PublicState;
 use zeroize::Zeroize;
 
 use zero_host::{
+    csv::CsvCache,
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
     staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
@@ -273,6 +274,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
     let staff = Staff::new(pool.clone());
     let state = PublicState {
         catalog,
+        csv_cache: Arc::new(CsvCache::new(settings.public.scratch_dir().to_path_buf())),
         settings: Arc::new(settings.public),
         access: Arc::new(settings.access),
         media_config,

@@ -5,6 +5,7 @@ mod ingest;
 mod inspect;
 pub mod moderation;
 mod publish;
+pub mod purge;
 mod read;
 
 pub use attribution::{
@@ -15,6 +16,7 @@ pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
 pub use publish::{ByteKind, CanonicalName, Link};
+pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub use read::{Opened, Resolved};
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};

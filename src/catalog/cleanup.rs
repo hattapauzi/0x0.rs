@@ -8,14 +8,14 @@ use super::{Catalog, Error, publish::lock_digest};
 use crate::storage::key;
 
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
-const DELETE_LEASE_SECONDS: i64 = 60;
+pub(super) const DELETE_LEASE_SECONDS: i64 = 60;
 const SECOND_SWEEP_MIN_MS: i64 = 15 * 60 * 1000;
 const INDETERMINATE_SWEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
-struct DeleteClaim {
-    generation: Uuid,
-    key: String,
-    token: Uuid,
+pub(super) struct DeleteClaim {
+    pub(super) generation: Uuid,
+    pub(super) key: String,
+    pub(super) token: Uuid,
 }
 
 impl Catalog {
@@ -126,7 +126,7 @@ impl Catalog {
         }
     }
 
-    async fn remove(&self, claim: &DeleteClaim) -> Result<(), Error> {
+    pub(super) async fn remove(&self, claim: &DeleteClaim) -> Result<(), Error> {
         if claim.key != key(claim.generation) {
             return Err(Error::Integrity);
         }
@@ -136,7 +136,7 @@ impl Catalog {
         Ok(())
     }
 
-    async fn finalize(&self, claim: DeleteClaim) -> Result<(), Error> {
+    pub(super) async fn finalize(&self, claim: DeleteClaim) -> Result<(), Error> {
         let changed = sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT generation, lease_until FROM fhost.generations
@@ -159,7 +159,7 @@ impl Catalog {
         Ok(())
     }
 
-    async fn retry(&self, claim: &DeleteClaim) -> Result<(), Error> {
+    pub(super) async fn retry(&self, claim: &DeleteClaim) -> Result<(), Error> {
         sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT generation, lease_until FROM fhost.generations

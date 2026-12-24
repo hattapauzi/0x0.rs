@@ -12,9 +12,10 @@ use csv_core::{ReadFieldResult, Reader, ReaderBuilder, Terminator};
 use futures_util::StreamExt;
 use tempfile::TempDir;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use crate::{
-    catalog::{Catalog, Error as CatalogError, Resolved},
+    catalog::{Catalog, Error as CatalogError, Resolved, purge::DERIVATIVE_TTL},
     storage::{ByteStream, StoreError},
 };
 
@@ -1011,12 +1012,13 @@ fn fmt_u64(mut val: u64, buf: &mut [u8; 20]) -> &str {
     std::str::from_utf8(&buf[i..]).expect("ASCII digits")
 }
 
-type CacheKey = (String, Option<u32>);
+type CacheKey = (Uuid, Option<u32>);
 
 struct CacheEntry {
     index: Arc<CsvIndex>,
     bytes: u64,
     last_used: u64,
+    expires: std::time::Instant,
 }
 
 struct CacheInner {
@@ -1025,13 +1027,14 @@ struct CacheInner {
     clock: u64,
 }
 
-/// Bounded scratch-backed LRU cache of `CsvIndex` handles keyed by opaque
-/// `(cache_version, revision)`, paired with a global per-worker semaphore
+/// Bounded scratch-backed LRU cache of `CsvIndex` handles keyed by
+/// `(generation, revision)`, each entry living at most [`DERIVATIVE_TTL`], paired with a global per-worker semaphore
 /// limiting concurrent indexers to `MAX_CONCURRENT_INDEXERS`.
 pub struct CsvCache {
     scratch_root: PathBuf,
     max_entries: usize,
     max_bytes: u64,
+    ttl: Duration,
     indexer_permits: Arc<Semaphore>,
     inner: Mutex<CacheInner>,
 }
@@ -1046,6 +1049,7 @@ impl CsvCache {
             scratch_root,
             max_entries,
             max_bytes,
+            ttl: DERIVATIVE_TTL,
             indexer_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INDEXERS)),
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
@@ -1053,6 +1057,12 @@ impl CsvCache {
                 clock: 0,
             }),
         }
+    }
+
+    /// Shortens the entry lifetime.
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl.min(DERIVATIVE_TTL);
+        self
     }
 
     pub fn scratch_root(&self) -> &Path {
@@ -1063,23 +1073,26 @@ impl CsvCache {
         Arc::clone(&self.indexer_permits).try_acquire_owned().ok()
     }
 
-    pub fn get(&self, cache_version: &str, revision: Option<u32>) -> Option<Arc<CsvIndex>> {
+    pub fn get(&self, generation: Uuid, revision: Option<u32>) -> Option<Arc<CsvIndex>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (cache_version.to_owned(), revision);
+        let key = (generation, revision);
         let clock = inner.clock.wrapping_add(1);
         inner.clock = clock;
-        let entry = inner.entries.get_mut(&key)?;
+        let entry = inner
+            .entries
+            .get_mut(&key)
+            .filter(|entry| entry.expires > std::time::Instant::now())?;
         entry.last_used = clock;
         Some(Arc::clone(&entry.index))
     }
 
-    pub fn insert(&self, cache_version: String, revision: Option<u32>, index: Arc<CsvIndex>) {
+    pub fn insert(&self, generation: Uuid, revision: Option<u32>, index: Arc<CsvIndex>) {
         let bytes = index.scratch_bytes();
         if self.max_entries == 0 || bytes > self.max_bytes {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (cache_version, revision);
+        let key = (generation, revision);
         if let Some(old) = inner.entries.remove(&key) {
             inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
         }
@@ -1090,7 +1103,7 @@ impl CsvCache {
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| *k)
             else {
                 break;
             };
@@ -1107,16 +1120,34 @@ impl CsvCache {
                 index,
                 bytes,
                 last_used: clock,
+                expires: std::time::Instant::now() + self.ttl,
             },
         );
     }
 
-    pub fn remove(&self, cache_version: &str, revision: Option<u32>) {
+    pub fn remove(&self, generation: Uuid, revision: Option<u32>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (cache_version.to_owned(), revision);
-        if let Some(removed) = inner.entries.remove(&key) {
+        if let Some(removed) = inner.entries.remove(&(generation, revision)) {
             inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
         }
+    }
+
+    /// Drops every entry derived from a generation.
+    pub fn invalidate(&self, generation: Uuid) {
+        self.retain(|key, _| key.0 != generation);
+    }
+
+    /// Drops expired entries and returns the generations still cached.
+    pub fn sweep(&self) -> Vec<Uuid> {
+        let now = std::time::Instant::now();
+        self.retain(|_, entry| entry.expires > now)
+    }
+
+    fn retain(&self, keep: impl Fn(&CacheKey, &CacheEntry) -> bool) -> Vec<Uuid> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.retain(|key, entry| keep(key, entry));
+        inner.total_bytes = inner.entries.values().map(|entry| entry.bytes).sum();
+        inner.entries.keys().map(|key| key.0).collect()
     }
 
     pub fn entry_count(&self) -> usize {

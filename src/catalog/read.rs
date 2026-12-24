@@ -31,6 +31,14 @@ pub struct Resolved {
     generation: Uuid,
 }
 
+impl Resolved {
+    /// Keys process-local derivatives so that retiring a generation can drop them.
+    /// Never shown to clients.
+    pub fn generation(&self) -> Uuid {
+        self.generation
+    }
+}
+
 impl fmt::Debug for Resolved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolved")
@@ -231,6 +239,7 @@ impl Catalog {
         let row = sqlx::query(
             "SELECT (
                         l.restricted
+                        OR l.purged
                         OR p.blocked
                         OR EXISTS (
                             SELECT 1 FROM fhost.restrictions r

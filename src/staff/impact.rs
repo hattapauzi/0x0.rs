@@ -20,8 +20,9 @@ use super::{
     sessions,
 };
 use crate::catalog::{
-    Attribution, Catalog, HoldDeadline, ModerationError, Outcome, attribution,
+    Attribution, Catalog, ConfirmedPurge, HoldDeadline, ModerationError, Outcome, attribution,
     moderation::{self, RestoreStep, Verification},
+    purge,
 };
 
 /// Maximum explicit or network-resolved targets in one atomic batch.
@@ -50,15 +51,18 @@ pub enum ActionKind {
     Ban,
     SetHold,
     Restore,
+    /// Irreversible and admin only.
+    Purge,
 }
 
 impl ActionKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::RemoveLink,
         Self::Quarantine,
         Self::Ban,
         Self::SetHold,
         Self::Restore,
+        Self::Purge,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -68,6 +72,7 @@ impl ActionKind {
             Self::Ban => "ban",
             Self::SetHold => "set_hold",
             Self::Restore => "restore",
+            Self::Purge => "purge",
         }
     }
 
@@ -81,7 +86,14 @@ impl ActionKind {
             Self::RemoveLink => Some("link_remove"),
             Self::Quarantine => Some("quarantine"),
             Self::Ban => Some("ban"),
-            Self::SetHold | Self::Restore => None,
+            Self::SetHold | Self::Restore | Self::Purge => None,
+        }
+    }
+
+    const fn permission(self) -> Permission {
+        match self {
+            Self::Purge => Permission::Purge,
+            _ => Permission::Moderate,
         }
     }
 }
@@ -477,6 +489,11 @@ async fn check_preconditions(
     request: &Request,
     digests: &[Vec<u8>],
 ) -> Result<(), ActionError> {
+    if request.kind == ActionKind::Purge {
+        for digest in digests {
+            purge::check_purgeable_tx(tx, digest_of(digest.clone())?).await?;
+        }
+    }
     if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
         let rows: Vec<(bool, String, bool)> = sqlx::query_as(
             "SELECT r.lifted_at IS NOT NULL, r.source, r.scope = 'digest' AND p.purge_pending
@@ -514,14 +531,16 @@ async fn check_preconditions(
     Ok(())
 }
 
-async fn moderator_tx<'a>(
+/// Opens a transaction holding the revalidated actor's locks.
+async fn staff_tx<'a>(
     pool: &'a PgPool,
     principal: &Principal,
+    permission: Permission,
 ) -> Result<Transaction<'a, Postgres>, StaffError> {
-    principal.require(Permission::Moderate)?;
+    principal.require(permission)?;
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     let (role, _) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
-    if !role.allows(Permission::Moderate) {
+    if !role.allows(permission) {
         return Err(StaffError::Forbidden);
     }
     Ok(tx)
@@ -559,7 +578,8 @@ pub async fn preview(
     reason: AuditReason,
     attribution_days: u32,
 ) -> Result<Impact, ActionError> {
-    let mut tx = moderator_tx(catalog.pool(), principal).await?;
+    let permission = request.kind.permission();
+    let mut tx = staff_tx(catalog.pool(), principal, permission).await?;
     sqlx::query(
         "DELETE FROM fhost.action_confirmations WHERE id IN (
              SELECT id FROM fhost.action_confirmations
@@ -662,6 +682,14 @@ pub async fn preview(
                 vec!["hold_cannot_be_shortened"],
                 "unchanged",
             ),
+            ActionKind::Purge => (
+                "digest",
+                false,
+                true,
+                false,
+                vec!["bytes_and_derivatives_destroyed", "existing_links_retired"],
+                "identical_bytes_blocked",
+            ),
             ActionKind::Restore => (
                 "restriction",
                 true,
@@ -695,6 +723,14 @@ pub async fn preview(
     })
 }
 
+/// The committed result of [`apply`].
+#[derive(Debug)]
+pub struct Applied {
+    pub outcomes: Vec<Outcome>,
+    /// Set for a purge, whose bytes [`Catalog::purge`] still has to destroy.
+    pub purge: Option<ConfirmedPurge>,
+}
+
 /// Applies a previewed request atomically, consuming its confirmation.
 pub async fn apply(
     catalog: &Catalog,
@@ -704,10 +740,11 @@ pub async fn apply(
     confirmation: Uuid,
     confirm_bulk: bool,
     attribution_days: u32,
-) -> Result<Vec<Outcome>, ActionError> {
+) -> Result<Applied, ActionError> {
     let mut verified: Vec<Verification> = Vec::new();
     for _ in 0..APPLY_ATTEMPTS {
-        let mut tx = moderator_tx(catalog.pool(), principal).await?;
+        let permission = request.kind.permission();
+        let mut tx = staff_tx(catalog.pool(), principal, permission).await?;
         let found: Option<StoredConfirmation> = sqlx::query_as(
             "SELECT operation, reason, hold_until, impact_hash, expires_at
              FROM fhost.action_confirmations
@@ -738,7 +775,8 @@ pub async fn apply(
                     ModerationError::NotFound
                     | ModerationError::Conflict
                     | ModerationError::NoPresentGeneration
-                    | ModerationError::PurgePending,
+                    | ModerationError::PurgePending
+                    | ModerationError::Protected,
                 ),
             ) => return Err(ActionError::Stale),
             other => other?,
@@ -770,6 +808,9 @@ pub async fn apply(
                 }
                 ActionKind::Ban => {
                     moderation::ban_tx(&mut tx, actor, digest, subject, reason, now).await?
+                }
+                ActionKind::Purge => {
+                    purge::purge_tx(&mut tx, actor, digest, subject, reason, now).await?
                 }
                 ActionKind::SetHold => {
                     let deadline = hold.ok_or(ActionError::InvalidTarget)?;
@@ -810,7 +851,11 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        return Ok(outcomes);
+        let purge = (request.kind == ActionKind::Purge).then(|| {
+            let digests = locked.selected.targets.iter().map(|t| t.digest).collect();
+            ConfirmedPurge::new(actor, digests)
+        });
+        return Ok(Applied { outcomes, purge });
     }
     Err(ModerationError::Conflict.into())
 }
@@ -889,7 +934,7 @@ pub async fn list_files(
     if limit == 0 || limit > MAX_FILE_PAGE_LIMIT {
         return Err(StaffError::InvalidInput);
     }
-    let mut tx = moderator_tx(pool, principal).await?;
+    let mut tx = staff_tx(pool, principal, Permission::Moderate).await?;
     let rows = sqlx::query(&format!(
         "{SUMMARY_SQL} WHERE $1::uuid IS NULL OR p.subject_id > $1 ORDER BY p.subject_id LIMIT $2"
     ))
@@ -919,7 +964,7 @@ pub async fn get_file(
         return Err(StaffError::InvalidInput);
     }
     let unavailable = |_: sqlx::Error| StaffError::Unavailable;
-    let mut tx = moderator_tx(pool, principal).await?;
+    let mut tx = staff_tx(pool, principal, Permission::Moderate).await?;
     let digest: Vec<u8> = sqlx::query_scalar(
         "SELECT digest FROM fhost.payloads WHERE subject_id = $1
          UNION ALL

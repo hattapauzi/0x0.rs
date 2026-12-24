@@ -23,7 +23,9 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 use zero_host::{
     catalog::{Catalog, NetworkError},
+    csv::CsvCache,
     limits::Limiter,
+    media::PosterCache,
     staff::{Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError},
 };
 
@@ -47,11 +49,19 @@ const CREDENTIAL_QUERY_KEYS: &[&str] = &[
     "csrf_token",
 ];
 
+/// This process's public derivative caches, so a purge can evict them.
+#[derive(Clone)]
+pub struct Derivatives {
+    pub csv: Arc<CsvCache>,
+    pub posters: PosterCache,
+}
+
 #[derive(Clone)]
 pub struct StaffState {
     pub staff: Staff,
     pub catalog: Catalog,
     pub limiter: Limiter,
+    pub derivatives: Derivatives,
     pub trusted_proxies: Arc<[IpNet]>,
     pub attribution_days: u32,
     origin: Arc<OriginAuthority>,
@@ -70,6 +80,7 @@ impl StaffState {
         staff: Staff,
         catalog: Catalog,
         limiter: Limiter,
+        derivatives: Derivatives,
         trusted_proxies: Arc<[IpNet]>,
         staff_origin: &str,
         attribution_days: u32,
@@ -79,6 +90,7 @@ impl StaffState {
             staff,
             catalog,
             limiter,
+            derivatives,
             trusted_proxies,
             attribution_days,
             origin: Arc::new(origin),
@@ -194,6 +206,8 @@ pub fn router(state: StaffState) -> Router {
         .route("/audit", get(files::list_audit))
         .route("/actions/preview", post(actions::preview))
         .route("/actions/apply", post(actions::apply))
+        .route("/purges/{subject}", get(actions::purge_status))
+        .route("/purges/{subject}/retry", post(actions::retry_purge))
         .fallback(staff_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),

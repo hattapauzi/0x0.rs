@@ -13,8 +13,13 @@ use tokio::{
 };
 use uuid::Uuid;
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, Staged},
+    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, PurgeStatus, Staged},
+    limits::{LimitConfig, Limiter},
     retention::Retention,
+    staff::{
+        AuditReason, Secret, Staff,
+        impact::{self, ActionKind, Request, Selection},
+    },
     storage::{ByteStream, Scratch, Store, StoreError},
 };
 
@@ -281,6 +286,58 @@ async fn backend_contract(pool: PgPool, store: Store, fixture: Option<&S3Fixture
     assert!(catalog.reconcile_one().await.unwrap());
     absent(&store, newest).await;
     assert!(!catalog.reconcile_one().await.unwrap());
+
+    purge_contract(&pool, &catalog, &store).await;
+}
+
+/// A confirmed purge removes the live private object and stays pending while derivatives age.
+async fn purge_contract(pool: &PgPool, catalog: &Catalog, store: &Store) {
+    let link = publish(
+        catalog,
+        catalog.stage(fixture_bytes()).await.unwrap(),
+        "purged",
+    )
+    .await;
+    let target = current(pool).await;
+    let staff = Staff::new(pool.clone());
+    let password = || Secret::new("storage-contract-password".into());
+    staff.bootstrap("admin", password()).await.unwrap();
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    let admin = staff
+        .login(&limiter, "127.0.0.1".parse().unwrap(), "admin", password())
+        .await
+        .unwrap()
+        .principal;
+    let subject: Uuid = sqlx::query_scalar("SELECT subject_id FROM fhost.links WHERE id = $1")
+        .bind(&link.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let request = Request::new(ActionKind::Purge, Selection::Ids(vec![subject]), None).unwrap();
+    let reason = AuditReason::Abuse;
+    let preview = impact::preview(catalog, &admin, &request, reason, 7)
+        .await
+        .unwrap();
+    let applied = impact::apply(
+        catalog,
+        &admin,
+        &request,
+        reason,
+        preview.confirmation,
+        false,
+        7,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        catalog.purge(&admin, applied.purge.unwrap()).await.unwrap(),
+        PurgeStatus::Pending
+    );
+    absent(store, target).await;
+    assert_eq!(
+        catalog.open(&path(&link), None).await.err(),
+        Some(Error::Restricted)
+    );
 }
 
 #[sqlx::test]

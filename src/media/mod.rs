@@ -7,15 +7,19 @@ use std::{
     io::{BufReader, Seek},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use image::{ImageFormat, ImageReader, Limits as ImageLimits};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
 
 use crate::{
-    catalog::{ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved},
+    catalog::{
+        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved,
+        purge::DERIVATIVE_TTL,
+    },
     limits::{Class, LimitError, Limiter, RateKey},
     storage::Scratch,
 };
@@ -297,10 +301,10 @@ fn map_image_error(err: image::ImageError) -> MediaError {
     }
 }
 
-type CacheKey = (String, Option<u32>);
+type CacheKey = (Uuid, Option<u32>);
 
 struct CacheInner {
-    entries: VecDeque<(CacheKey, Bytes)>,
+    entries: VecDeque<(CacheKey, Bytes, Instant)>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -310,19 +314,19 @@ impl CacheInner {
     fn get(&self, key: &CacheKey) -> Option<Bytes> {
         self.entries
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
+            .find(|(k, _, expires)| k == key && *expires > Instant::now())
+            .map(|(_, v, _)| v.clone())
     }
 
     fn remove(&mut self, key: &CacheKey) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key)
-            && let Some((_, removed)) = self.entries.remove(pos)
+        if let Some(pos) = self.entries.iter().position(|(k, ..)| k == key)
+            && let Some((_, removed, _)) = self.entries.remove(pos)
         {
             self.total_bytes = self.total_bytes.saturating_sub(removed.len());
         }
     }
 
-    fn insert(&mut self, key: CacheKey, value: Bytes) {
+    fn insert(&mut self, key: CacheKey, value: Bytes, expires: Instant) {
         if value.len() > self.max_bytes || self.max_entries == 0 {
             return;
         }
@@ -330,14 +334,19 @@ impl CacheInner {
         while self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(value.len()) > self.max_bytes
         {
-            if let Some((_, oldest)) = self.entries.pop_front() {
+            if let Some((_, oldest, _)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(oldest.len());
             } else {
                 break;
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(value.len());
-        self.entries.push_back((key, value));
+        self.entries.push_back((key, value, expires));
+    }
+
+    fn retain(&mut self, keep: impl Fn(&CacheKey, Instant) -> bool) {
+        self.entries.retain(|(key, _, expires)| keep(key, *expires));
+        self.total_bytes = self.entries.iter().map(|(_, v, _)| v.len()).sum();
     }
 }
 
@@ -370,6 +379,23 @@ impl PosterCache {
             })),
             slots: Arc::new(Semaphore::new(concurrency.max(1))),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drops every poster derived from a generation.
+    pub fn invalidate(&self, generation: Uuid) {
+        self.lock().retain(|key, _| key.0 != generation);
+    }
+
+    /// Drops expired posters and returns the generations still cached.
+    pub fn sweep(&self) -> Vec<Uuid> {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.retain(|_, expires| expires > now);
+        inner.entries.iter().map(|(key, ..)| key.0).collect()
     }
 
     /// Expose a permit acquisition helper for concurrency/busy-slot tests.
@@ -425,7 +451,7 @@ pub async fn poster_with_limiter(
         return Err(MediaError::Unsupported);
     };
     let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
-    let key: CacheKey = (file.cache_version.clone(), file.facts.revision);
+    let key: CacheKey = (file.generation(), file.facts.revision);
 
     // Check cache FIRST, then re-verify authorization + backing object existence on EVERY hit.
     // Cache hits never write rate rows.
@@ -481,7 +507,7 @@ pub async fn poster_with_limiter(
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, jpeg.clone());
+        .insert(key, jpeg.clone(), Instant::now() + DERIVATIVE_TTL);
     Ok(jpeg)
 }
 
@@ -577,13 +603,13 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
 
         // Populate cache directly, then occupy the client's sole ExpensiveWork slot.
-        let key: CacheKey = (resolved.cache_version.clone(), resolved.facts.revision);
+        let key: CacheKey = (resolved.generation(), resolved.facts.revision);
         let sentinel = Bytes::from_static(b"\xff\xd8\xff\xd9");
         cache
             .inner
             .lock()
             .unwrap()
-            .insert(key.clone(), sentinel.clone());
+            .insert(key, sentinel.clone(), Instant::now() + DERIVATIVE_TTL);
         let held = limiter
             .reserve(RateKey::client(ip), Class::ExpensiveWork)
             .await
@@ -616,5 +642,26 @@ mod tests {
         assert!(matches!(miss, Err(MediaError::RateLimited(_))), "{miss:?}");
 
         held.release().await.unwrap();
+    }
+
+    #[test]
+    fn posters_retire_by_generation_and_age() {
+        let [kept, dropped] = [1, 2].map(Uuid::from_u128);
+        let cache = PosterCache::default();
+        let jpeg = Bytes::from_static(b"poster");
+        let expires = Instant::now() + DERIVATIVE_TTL;
+        cache.lock().insert((kept, Some(1)), jpeg.clone(), expires);
+        cache
+            .lock()
+            .insert((dropped, Some(1)), jpeg.clone(), expires);
+
+        cache.invalidate(dropped);
+        assert_eq!(cache.sweep(), vec![kept]);
+        assert_eq!(cache.lock().total_bytes, jpeg.len());
+
+        cache.lock().insert((kept, Some(1)), jpeg, Instant::now());
+        assert!(cache.lock().get(&(kept, Some(1))).is_none());
+        assert!(cache.sweep().is_empty());
+        assert_eq!(cache.lock().total_bytes, 0);
     }
 }

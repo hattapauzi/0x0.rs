@@ -903,15 +903,16 @@ async fn csv_limits(pool: PgPool) {
             .await
             .unwrap(),
     );
-    cache.insert("k1".into(), Some(1), idx1);
-    cache.insert("k2".into(), Some(1), idx2);
+    let [k1, k2, k3] = [1, 2, 3].map(uuid::Uuid::from_u128);
+    cache.insert(k1, Some(1), idx1);
+    cache.insert(k2, Some(1), idx2);
     assert_eq!(cache.entry_count(), 2);
-    assert!(cache.get("k1", Some(1)).is_some()); // touch k1 so k2 becomes LRU
-    cache.insert("k3".into(), Some(1), idx3);
+    assert!(cache.get(k1, Some(1)).is_some()); // touch k1 so k2 becomes LRU
+    cache.insert(k3, Some(1), idx3);
     assert_eq!(cache.entry_count(), 2);
-    assert!(cache.get("k2", Some(1)).is_none(), "LRU k2 must be evicted");
-    assert!(cache.get("k1", Some(1)).is_some());
-    assert!(cache.get("k3", Some(1)).is_some());
+    assert!(cache.get(k2, Some(1)).is_none(), "LRU k2 must be evicted");
+    assert!(cache.get(k1, Some(1)).is_some());
+    assert!(cache.get(k3, Some(1)).is_some());
     let disk_entries = std::fs::read_dir(cache_dir.path()).unwrap().count();
     assert_eq!(disk_entries, 2, "evicted scratch dir must be deleted");
 
@@ -927,5 +928,35 @@ async fn csv_limits(pool: PgPool) {
             .read(CsvQuery::Tile { rb: 0, cb: 0 }, &s_resolved, &catalog)
             .await,
         Err(CsvError::Restricted)
+    );
+}
+
+#[tokio::test]
+async fn cached_indexes_retire_by_generation_and_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = async || {
+        let input = chunked_stream(b"a\nb\n", 4);
+        Arc::new(CsvIndex::build(input, dir.path(), 100).await.unwrap())
+    };
+    let scratch_dirs = || std::fs::read_dir(dir.path()).unwrap().count();
+    let [kept, dropped] = [1, 2].map(uuid::Uuid::from_u128);
+
+    let cache = CsvCache::new(dir.path().to_path_buf());
+    cache.insert(kept, Some(1), index().await);
+    cache.insert(dropped, Some(1), index().await);
+    cache.invalidate(dropped);
+    assert_eq!(cache.sweep(), vec![kept]);
+    assert_eq!(scratch_dirs(), 1);
+    assert!(cache.total_bytes() > 0);
+
+    let aged = CsvCache::new(dir.path().to_path_buf()).with_ttl(Duration::ZERO);
+    aged.insert(kept, Some(1), index().await);
+    assert!(aged.get(kept, Some(1)).is_none());
+    assert!(aged.sweep().is_empty());
+    assert_eq!(aged.total_bytes(), 0);
+    assert_eq!(
+        scratch_dirs(),
+        1,
+        "only the unexpired index remains on disk"
     );
 }

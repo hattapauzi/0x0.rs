@@ -17,7 +17,7 @@ mod upload_tests;
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Extension, Router,
+    Router,
     extract::{DefaultBodyLimit, Request, State},
     http::{Method, StatusCode, Uri, header},
     middleware::Next,
@@ -41,6 +41,8 @@ use crate::{
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a replica rechecks which cached derivatives it may still hold.
+const DERIVATIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct PublicState {
@@ -48,6 +50,7 @@ pub struct PublicState {
     pub settings: Arc<PublicSettings>,
     pub access: Arc<AccessSettings>,
     pub media_config: Arc<SandboxConfig>,
+    pub csv_cache: Arc<CsvCache>,
     pub poster_cache: PosterCache,
     pub limiter: Limiter,
 }
@@ -64,6 +67,7 @@ impl PublicState {
                 settings.max_bytes,
                 settings.scratch_dir().to_path_buf(),
             )),
+            csv_cache: Arc::new(CsvCache::new(settings.scratch_dir().to_path_buf())),
             settings,
             access: Arc::new(access),
             poster_cache: PosterCache::default(),
@@ -87,7 +91,6 @@ pub(crate) fn public_for_test(state: PublicState) -> Router {
 
 pub fn public(state: PublicState) -> Router {
     let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
-    let csv_cache = Arc::new(CsvCache::new(state.settings.scratch_dir().to_path_buf()));
     Router::new()
         .route(
             "/",
@@ -107,7 +110,6 @@ pub fn public(state: PublicState) -> Router {
         )
         .route("/assets/grid.js", get(grid_js))
         .fallback(public_dispatch)
-        .layer(Extension(csv_cache))
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(trusted, client::layer))
@@ -173,11 +175,7 @@ async fn enforce_uri_length(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn public_dispatch(
-    State(state): State<PublicState>,
-    Extension(csv_cache): Extension<Arc<CsvCache>>,
-    req: Request,
-) -> Response {
+async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Response {
     // Drop the request body immediately before awaiting catalog/storage I/O.
     let (head, _body) = req.into_parts();
     let Some((surface, rest)) = classify_public_path(head.uri.path()) else {
@@ -192,7 +190,7 @@ async fn public_dispatch(
     };
     let rest = rest.to_owned();
     if surface == errors::Surface::Csv {
-        return files::csv::serve(&state, &csv_cache, &rest, head).await;
+        return files::csv::serve(&state, &state.csv_cache, &rest, head).await;
     }
     files::serve_file(&state, &rest, surface, head).await
 }
@@ -250,6 +248,10 @@ pub async fn serve(
                 staff_service,
                 state.catalog.clone(),
                 state.limiter.clone(),
+                staff::Derivatives {
+                    csv: state.csv_cache.clone(),
+                    posters: state.poster_cache.clone(),
+                },
                 trusted,
                 origin,
                 state.access.attribution_days,
@@ -298,6 +300,20 @@ pub async fn serve(
 
     let (stop, _) = watch::channel(false);
     let mut servers = JoinSet::new();
+
+    let (catalog, csv, posters) = (
+        state.catalog.clone(),
+        state.csv_cache.clone(),
+        state.poster_cache.clone(),
+    );
+    let mut sweeper = JoinSet::new();
+    sweeper.spawn(async move {
+        let mut tick = tokio::time::interval(DERIVATIVE_SWEEP_INTERVAL);
+        loop {
+            tick.tick().await;
+            catalog.retire_derivatives(&csv, &posters).await;
+        }
+    });
 
     let public_stop = stop.subscribe();
     servers.spawn(async move {
@@ -552,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_layer_records_resolved_address() {
-        use axum::{extract::connect_info::MockConnectInfo, routing::get};
+        use axum::{Extension, extract::connect_info::MockConnectInfo, routing::get};
 
         async fn echo(Extension(client::ClientIp(ip)): Extension<client::ClientIp>) -> String {
             ip.to_string()
@@ -647,6 +663,10 @@ mod tests {
             staff_service,
             catalog,
             limiter,
+            staff::Derivatives {
+                csv: Arc::new(CsvCache::new(root.path().to_path_buf())),
+                posters: PosterCache::default(),
+            },
             access.trusted_proxies.as_slice().into(),
             access.staff_origin.as_deref().unwrap(),
             access.attribution_days,

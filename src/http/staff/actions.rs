@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::chrono::{DateTime, Utc};
 use uuid::Uuid;
 use zero_host::{
-    catalog::{HoldDeadline, ModerationError, Outcome},
+    catalog::{HoldDeadline, ModerationError, Outcome, PurgeRecord},
     staff::{
         AuditReason,
         impact::{self, ActionError, ActionKind, Impact, Request, Selection},
@@ -16,8 +16,8 @@ use zero_host::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_mutation, files::AliasView, json_response,
-    read_json_body, reject_unexpected_query,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_session, files::AliasView,
+    json_response, read_json_body, reject_unexpected_query,
 };
 
 #[derive(Deserialize)]
@@ -112,6 +112,9 @@ impl From<ActionError> for StaffHttpError {
                 ModerationError::NotFound => Self::NotFound,
                 ModerationError::NoPresentGeneration => Self::Conflict("no stored object to hold"),
                 ModerationError::PurgePending => Self::Conflict("purge pending"),
+                ModerationError::Protected => {
+                    Self::Conflict("hold or protected operation prevents purge")
+                }
                 ModerationError::Conflict => Self::Conflict("state conflict"),
                 ModerationError::Absent | ModerationError::Integrity => {
                     Self::Conflict("stored object failed verification")
@@ -228,6 +231,8 @@ impl From<&Outcome> for OutcomeView {
 #[derive(Serialize)]
 struct ApplyResponse {
     results: Vec<OutcomeView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purge_status: Option<&'static str>,
 }
 
 pub async fn preview(
@@ -290,7 +295,7 @@ async fn handle_apply(
     let reason = parse_reason(&payload.reason)?;
     let confirmation = parse_id(&payload.confirmation)?;
 
-    let outcomes = impact::apply(
+    let applied = impact::apply(
         &state.catalog,
         &principal,
         &request,
@@ -300,10 +305,92 @@ async fn handle_apply(
         state.attribution_days,
     )
     .await?;
+    let mut purge_status = None;
+    if let Some(confirmed) = applied.purge {
+        let status = state.catalog.purge(&principal, confirmed).await;
+        retire_derivatives(state).await;
+        purge_status = Some(status.map_err(ActionError::from)?.as_str());
+    }
     json_response(
         StatusCode::OK,
         &ApplyResponse {
-            results: outcomes.iter().map(OutcomeView::from).collect(),
+            results: applied.outcomes.iter().map(OutcomeView::from).collect(),
+            purge_status,
         },
     )
+}
+
+/// Evicts this replica's derivatives at once; other replicas find out on their own sweep.
+async fn retire_derivatives(state: &StaffState) {
+    state
+        .catalog
+        .retire_derivatives(&state.derivatives.csv, &state.derivatives.posters)
+        .await;
+}
+
+#[derive(Serialize)]
+struct PurgeView {
+    subject: String,
+    status: &'static str,
+    initiated_at: String,
+    completed_at: Option<String>,
+}
+
+fn purge_response(record: &PurgeRecord) -> Result<Response, StaffHttpError> {
+    json_response(
+        StatusCode::OK,
+        &PurgeView {
+            subject: record.subject.to_string(),
+            status: record.status.as_str(),
+            initiated_at: record.initiated_at.to_rfc3339(),
+            completed_at: record.completed_at.map(|ts| ts.to_rfc3339()),
+        },
+    )
+}
+
+pub async fn purge_status(
+    State(state): State<StaffState>,
+    Path(subject): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        reject_unexpected_query(&uri)?;
+        let principal = authenticate_session(&state, &headers).await?;
+        let record = state
+            .catalog
+            .purge_status(&principal, parse_id(&subject)?)
+            .await
+            .map_err(ActionError::from)?;
+        purge_response(&record)
+    }
+    .await;
+    result.unwrap_or_else(StaffHttpError::into_response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRequest {}
+
+pub async fn retry_purge(
+    State(state): State<StaffState>,
+    Path(subject): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let result = async {
+        reject_unexpected_query(&uri)?;
+        let principal = authenticate_mutation(&state, &headers).await?;
+        let EmptyRequest {} = read_json_body(body).await?;
+        let record = state
+            .catalog
+            .retry_purge(&principal, parse_id(&subject)?)
+            .await
+            .map_err(ActionError::from)?;
+        retire_derivatives(&state).await;
+        purge_response(&record)
+    }
+    .await;
+    result.unwrap_or_else(StaffHttpError::into_response)
 }

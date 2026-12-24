@@ -1004,7 +1004,11 @@ async fn cached_csv_skips_admission_while_miss_gates_expensive_work(pool: PgPool
     assert_eq!(cached_hit.status(), StatusCode::OK);
 
     // Fresh router with empty CsvCache triggers a cache miss -> 429 + Retry-After!
-    let fresh_app = public_for_test(state.clone());
+    let mut fresh = state.clone();
+    fresh.csv_cache = std::sync::Arc::new(zero_host::csv::CsvCache::new(
+        state.settings.scratch_dir().to_path_buf(),
+    ));
+    let fresh_app = public_for_test(fresh);
     let cache_miss = fresh_app
         .oneshot(
             Request::builder()

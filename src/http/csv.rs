@@ -149,7 +149,7 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
 
     // Step 4: Look up opaque generation/revision cache; only on cache miss reserve
     // a shared ExpensiveWork permit and acquire a per-worker indexer permit.
-    let index = match cache.get(&resolved.cache_version, resolved.facts.revision) {
+    let index = match cache.get(resolved.generation(), resolved.facts.revision) {
         Some(index) => index,
         None => {
             let Some(&ClientIp(ip)) = head.extensions.get::<ClientIp>() else {
@@ -235,7 +235,7 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
                 return map_catalog_error(err, accept, Surface::Csv, is_head);
             }
             cache.insert(
-                resolved.cache_version.clone(),
+                resolved.generation(),
                 resolved.facts.revision,
                 std::sync::Arc::clone(&built),
             );
@@ -247,7 +247,7 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
     // index validity, and backing object existence/size check.
     if headers::if_none_match(headers.get(header::IF_NONE_MATCH), &etag) {
         if let Err(err) = state.catalog.verify_resolved(&resolved).await {
-            cache.remove(&resolved.cache_version, resolved.facts.revision);
+            cache.remove(resolved.generation(), resolved.facts.revision);
             return map_catalog_error(err, accept, Surface::Csv, is_head);
         }
         return not_modified(etag);
@@ -261,7 +261,7 @@ pub async fn serve(state: &PublicState, cache: &CsvCache, path: &str, head: Part
                 err,
                 CsvError::Restricted | CsvError::NotFound | CsvError::Integrity
             ) {
-                cache.remove(&resolved.cache_version, resolved.facts.revision);
+                cache.remove(resolved.generation(), resolved.facts.revision);
             }
             return map_csv_error(err, accept, is_head);
         }

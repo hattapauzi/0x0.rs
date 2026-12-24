@@ -81,6 +81,8 @@ pub enum ModerationError {
     NotFound,
     NoPresentGeneration,
     PurgePending,
+    /// An unresolved hold or protected operation vetoes a purge.
+    Protected,
     Conflict,
     Absent,
     Integrity,
@@ -96,6 +98,7 @@ impl fmt::Display for ModerationError {
             Self::NotFound => "moderation: target not found",
             Self::NoPresentGeneration => "moderation: no present ordinary generation for hold",
             Self::PurgePending => "moderation: pending purge prevents unblocking digest",
+            Self::Protected => "moderation: hold or protected operation prevents purge",
             Self::Conflict => "moderation: concurrent state conflict",
             Self::Absent => "moderation: backing object absent",
             Self::Integrity => "moderation: backing object integrity check failed",
@@ -227,8 +230,8 @@ pub(crate) async fn lock_digest_mod(
 
 /// Checks whether a digest currently has a pending purge.
 ///
-/// Must be called under the digest lock (`lock_digest`).
-/// Task 9 (`0011_purge.sql`) wires durable purge state (`fhost.purges`) here.
+/// Must be called under the digest lock (`lock_digest`). The column is set and cleared
+/// with the `fhost.purges` row, only in `catalog::purge`.
 pub(super) async fn has_pending_purge_tx(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
@@ -260,7 +263,7 @@ async fn recompute_link_restricted_tx(
     Ok(restricted)
 }
 
-async fn recompute_payload_blocked_tx(
+pub(super) async fn recompute_payload_blocked_tx(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
 ) -> Result<bool, ModerationError> {
@@ -364,7 +367,7 @@ async fn visible_links_remaining_tx(
     Ok(visible)
 }
 
-async fn insert_digest_restriction_tx(
+pub(super) async fn insert_digest_restriction_tx(
     tx: &mut Transaction<'_, Postgres>,
     kind: &str,
     digest: [u8; 32],
