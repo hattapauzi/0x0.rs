@@ -72,6 +72,8 @@ chmod 0644 "$SECRETS_DIR/db_password" "$SECRETS_DIR/database_url"
 services=$(dc config --services)
 grep -qx worker <<<"$services"
 grep -qx scheduler <<<"$services"
+grep -qx clamav <<<"$services"
+grep -qx policy <<<"$services"
 rc=0
 grep -qx scrub-attribution <<<"$services" || rc=$?
 [[ $rc -eq 1 ]]
@@ -84,6 +86,11 @@ assert_no_secret_in_file "image history" "$TMP_CHECK"
 rc=0
 dc run --rm --no-deps -e PUBLIC_ORIGIN=ftp://invalid app serve || rc=$?
 [[ $rc -eq 2 ]]
+# The scanning setting set but empty is refused too, never read as off.
+rc=0
+SCAN_VIRUS='' dc run --rm --no-deps policy >"$TMP_CHECK" 2>&1 || rc=$?
+[[ $rc -eq 2 ]]
+grep -q SCAN_VIRUS "$TMP_CHECK"
 for service in migrate app worker; do
     dc run --rm --no-deps "$service" check
     dc run --rm --no-deps --entrypoint /bin/sh "$service" -ec \
@@ -109,7 +116,7 @@ limits=(
 for limit in "${limits[@]}"; do
     unset "${limit%%=*}"
 done
-unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS
+unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS SCAN_VIRUS SCAN_RESCAN_DAYS SCAN_MAX_BYTES
 # The server first: the worker deletes nothing until the server has marked the storage.
 dc up -d --wait --wait-timeout 90 app
 marked=""
@@ -121,7 +128,7 @@ for _ in $(seq 1 60); do
     sleep 1
 done
 [[ -n $marked ]] || { echo "ERROR: the server did not mark its storage" >&2; exit 1; }
-dc up -d --wait --wait-timeout 90
+dc up -d --wait --wait-timeout 300
 for limit in "${limits[@]}"; do
     rc=0
     dc exec -T app printenv "${limit%%=*}" >/dev/null || rc=$?
@@ -131,10 +138,20 @@ done
 rc=0
 dc exec -T worker printenv ACCESS_ATTRIBUTION_DAYS >/dev/null || rc=$?
 [[ $rc -eq 1 ]]
-# The scheduler and worker do their work: every job kind reaches a first success.
+# Scanning is on from the first start: one rule, and no new one on a restart.
+policies() {
+    dc exec -T db psql -U fhost -d fhost -Atc \
+        "SELECT count(*) || ' ' || (array_agg(virus ORDER BY revision DESC))[1] FROM fhost.scan_policies"
+}
+[[ $(policies) == "1 true" ]]
+# The scheduler and worker do their work: every job kind reaches a first success. The scans job
+# alone may fail until FreshClam has fetched signatures, which needs the internet.
 healthy=""
 for _ in $(seq 1 60); do
-    if dc exec -T worker 0x0 maintenance status >"$TMP_CHECK" 2>&1; then
+    dc exec -T worker 0x0 maintenance status >"$TMP_CHECK" 2>&1 || true
+    if [[ $(grep -cE '^[a-z]+ .* health=(ok|working)$' "$TMP_CHECK") -ge 5 ]] &&
+        ! grep -v '^scans ' "$TMP_CHECK" | grep -qvE 'health=(ok|working)$' &&
+        grep -qE '^scans .*(health=(ok|working)$|failure=scanner )' "$TMP_CHECK"; then
         healthy=yes
         break
     fi
@@ -143,19 +160,19 @@ done
 [[ -n $healthy ]] || { cat "$TMP_CHECK" >&2; exit 1; }
 # Maintenance settings reach the worker from an env file (read as .env is) and from the shell.
 printf 'MAINTENANCE_EXPIRED_LINK_DAYS=45\nACCESS_ATTRIBUTION_DAYS=3\n' >"$TMP_ENV"
-dc --env-file "$TMP_ENV" up -d --wait --wait-timeout 90
+dc --env-file "$TMP_ENV" up -d --wait --wait-timeout 300
 [[ $(dc exec -T worker printenv MAINTENANCE_EXPIRED_LINK_DAYS) == 45 ]]
 [[ $(dc exec -T worker printenv ACCESS_ATTRIBUTION_DAYS) == 3 ]]
-MAINTENANCE_EXPIRED_LINK_DAYS=90 ACCESS_ATTRIBUTION_DAYS=4 dc up -d --wait --wait-timeout 90
+MAINTENANCE_EXPIRED_LINK_DAYS=90 ACCESS_ATTRIBUTION_DAYS=4 dc up -d --wait --wait-timeout 300
 [[ $(dc exec -T worker printenv MAINTENANCE_EXPIRED_LINK_DAYS) == 90 ]]
 [[ $(dc exec -T worker printenv ACCESS_ATTRIBUTION_DAYS) == 4 ]]
 # A changed limit reaches the running container.
 export "${limits[@]}"
-dc up -d --wait --wait-timeout 90
+dc up -d --wait --wait-timeout 300
 for limit in "${limits[@]}"; do
     [[ $(dc exec -T app printenv "${limit%%=*}") == "${limit#*=}" ]]
 done
-for service in migrate app scheduler worker; do
+for service in migrate policy app scheduler worker; do
     cid=$(dc ps -aq "$service")
     [[ $(docker inspect -f '{{.Config.User}}' "$cid") == 10001:10001 ]]
     docker inspect -f '{{json .Config.Env}} {{json .Args}} {{json .Config.Cmd}}' "$cid" > "$TMP_CHECK"
@@ -175,9 +192,14 @@ for service in scheduler worker; do
     [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.Config.StopTimeout}}' "$cid") == "unless-stopped 45" ]]
 done
 [[ $(mounts scheduler) == "/run/secrets/database_url " ]]
-[[ $(mounts worker) == "/run/secrets/database_url /var/lib/0x0/data /var/lib/0x0/scratch " ]]
+[[ $(mounts worker) == "/run/clamav /run/secrets/database_url /var/lib/0x0/data /var/lib/0x0/scratch " ]]
+# The scanner: unprivileged, no published port, and on a network of its own.
+cid=$(dc ps -q clamav)
+[[ $(docker inspect -f '{{.Config.User}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}}' "$cid") == 'clamav ["ALL"] ["no-new-privileges:true"]' ]]
+[[ $(docker inspect -f '{{json .HostConfig.PortBindings}}' "$cid") == '{}' ]]
+[[ $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$cid") == "${project}_clamav " ]]
 rc=0
-dc exec -T scheduler sh -c 'env | grep -qE "^(STORAGE|ACCESS|MAINTENANCE)_"' || rc=$?
+dc exec -T scheduler sh -c 'env | grep -qE "^(STORAGE|ACCESS|MAINTENANCE|SCAN)_"' || rc=$?
 [[ $rc -eq 1 ]]
 [[ $(dc exec -T app printenv PUBLIC_ORIGIN) == "http://127.0.0.1:$PUBLIC_PORT" ]]
 [[ $(dc exec -T app stat -c '%u:%g:%a' /var/lib/0x0/data) == 10001:10001:700 ]]
@@ -200,6 +222,34 @@ curl -fsS "http://127.0.0.1:$ADMIN_PORT/readyz"
 for port in "$PUBLIC_PORT" "$ADMIN_PORT"; do
     [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/v1/me") == 404 ]]
 done
+# Scanning turned off, the way the README says, and on again. An upload made while it was off
+# downloads throughout, with or without a scanner.
+upload() { # content; sets `code`, and the answer is in TMP_CHECK
+    code=$(printf '%s\n' "$1" | curl -q -s --noproxy '*' -o "$TMP_CHECK" -w '%{http_code}' \
+        -F 'file=@-;filename=smoke.txt' "http://127.0.0.1:$PUBLIC_PORT/")
+}
+downloads() { [[ $(curl -q -fsS --noproxy '*' "http://127.0.0.1:$PUBLIC_PORT/download/${link##*/}") == unscanned ]]; }
+SCAN_VIRUS=off dc up -d --wait --wait-timeout 300 --scale clamav=0
+[[ $(policies) == "2 false" && -z $(dc ps -q clamav) ]]
+upload unscanned
+[[ $code == 200 ]]
+link=$(<"$TMP_CHECK")
+downloads
+dc up -d --wait --wait-timeout 90 app
+[[ $(policies) == "3 true" ]]
+upload 'no scanner'
+[[ $code == 503 ]]
+downloads
+dc up -d --wait --wait-timeout 300
+# 200 if FreshClam has fetched signatures by now, otherwise 503 until it has. Nothing else:
+# the smoke test must not depend on the download.
+upload 'with a scanner'
+[[ $code == 200 || $code == 503 ]]
+if [[ $code == 503 ]]; then
+    # The server did reach clamd.
+    dc logs app | grep -q 'scanner signatures are out of date'
+fi
+downloads
 # Bootstrap needs database credentials only.
 openssl rand -hex 24 | dc run --rm --no-deps -T app staff bootstrap --name admin --password-stdin >/dev/null
 dc exec -T db psql -U fhost -d fhost -v ON_ERROR_STOP=1 -c 'CREATE TABLE fhost.restart_marker (id int)'
@@ -212,7 +262,7 @@ for service in scheduler worker; do
     [[ $(docker inspect -f '{{.State.ExitCode}}' "$cid") == 0 ]]
 done
 dc down
-dc up -d --wait --wait-timeout 90
+dc up -d --wait --wait-timeout 300
 [[ $(dc exec -T db psql -U fhost -d fhost -Atc "SELECT to_regclass('fhost.restart_marker') IS NOT NULL") == t ]]
 [[ $(dc exec -T app cat /var/lib/0x0/data/volume_marker) == persist ]]
 dc exec -T app rm /var/lib/0x0/data/volume_marker

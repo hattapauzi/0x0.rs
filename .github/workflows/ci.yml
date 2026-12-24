@@ -72,6 +72,14 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/maintenance-contract.sh
 
+      - name: Run scanner tests against the pinned clamd
+        run: bash tests/clamd.sh
+
+      - name: Run scan contract (real clamd and fresh signatures, two replicas and a worker, local and S3)
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: bash tests/scan-contract.sh
+
       - name: Run media sandbox verification (host bwrap and Compose sidecar)
         run: bash tests/media-sandbox.sh
 

@@ -3,7 +3,7 @@
 [Unit]
 Description=0x0 scheduled maintenance
 Wants=network-online.target
-After=network-online.target postgresql.service
+After=network-online.target postgresql.service clamav-daemon.service
 
 [Service]
 # A run that is still going is never started a second time: the timer's next start is ignored.
@@ -11,7 +11,8 @@ After=network-online.target postgresql.service
 Type=oneshot
 User=zero-host
 Group=zero-host
-# Holds the database URL and the storage settings. Never put secrets on a command line.
+# Holds the database URL, the storage settings and the SCAN_* settings of the scanner. Never put
+# secrets on a command line.
 EnvironmentFile=/etc/0x0/maintenance.env
 ExecStart=/usr/local/bin/0x0 scheduler --once
 ExecStart=/usr/local/bin/0x0 worker --drain

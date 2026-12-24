@@ -33,6 +33,62 @@ services:
     secrets:
       - database_url
 
+  # Stores the scanning rule in the database: `required` unless SCAN_VIRUS=off is in the shell or
+  # .env. Set but empty is passed on, and refused. The same setting again changes nothing.
+  policy:
+    build:
+      context: .
+      target: runtime
+    command: ["policy", "apply"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+      SCAN_VIRUS: ${SCAN_VIRUS-required}
+      # 7 when unset.
+      SCAN_RESCAN_DAYS:
+    secrets:
+      - database_url
+
+  # clamd and FreshClam. It reaches the internet for signature updates and nothing else of this
+  # stack; app and worker reach it only through the socket. Until the signatures are fresh,
+  # uploads answer 503. The measured peak while FreshClam tests an update is about 1.8 GiB.
+  clamav:
+    image: clamav/clamav-debian:1.5.5@sha256:cae7b04f62d66416f2355847b4b300df1d6c18244a15cc6ec1733665eafac9a4
+    restart: unless-stopped
+    # The image's own start script needs root. These two programs do not. A clamd that dies ends
+    # the container, so Docker restarts it.
+    user: clamav
+    # FreshClam waits for clamd, or an early update would not reach it for ten minutes.
+    entrypoint: ["sh", "-c", "(clamdscan --ping 900:1 >/dev/null 2>&1 && exec freshclam --daemon --foreground --stdout --checks=12) & exec clamd --foreground"]
+    init: true
+    environment:
+      # clamd reports the signature date in its local time.
+      TZ: UTC
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 3g
+    pids_limit: 64
+    networks:
+      - clamav
+    volumes:
+      # A new volume starts with the image's signatures, which are too old to be accepted.
+      - clamav_db:/var/lib/clamav
+      - clamav_run:/run/clamav
+      - ./packaging/clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+    healthcheck:
+      test: ["CMD", "clamdscan", "--ping", "1"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 5m
+
   media:
     build:
       context: .
@@ -73,6 +129,9 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      # No upload before the scanning rule is stored. The scanner itself is not waited for.
+      policy:
+        condition: service_completed_successfully
       media:
         condition: service_started
     environment:
@@ -84,6 +143,9 @@ services:
       STORAGE_ROOT: /var/lib/0x0/data
       STORAGE_SCRATCH: /var/lib/0x0/scratch
       MEDIA_SANDBOX_SOCKET: /run/0x0-media/sandbox.sock
+      SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
+      # 512 MiB when unset. Keep it equal to the sizes in packaging/clamav/clamd.conf.
+      SCAN_MAX_BYTES:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
       ACCESS_STAFF_ORIGIN:
       ACCESS_TRUSTED_PROXIES:
@@ -100,6 +162,7 @@ services:
     volumes:
       - appdata:/var/lib/0x0/data
       - media_ipc:/run/0x0-media
+      - clamav_run:/run/clamav:ro
     tmpfs:
       - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
     ports:
@@ -152,12 +215,15 @@ services:
       STORAGE_BACKEND: local
       STORAGE_ROOT: /var/lib/0x0/data
       STORAGE_SCRATCH: /var/lib/0x0/scratch
+      SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
+      SCAN_MAX_BYTES:
       # Passed through only when set in the shell or .env.
       ACCESS_ATTRIBUTION_DAYS:
       # 30 when unset. Set but empty is passed on, and refused at startup.
       MAINTENANCE_EXPIRED_LINK_DAYS: ${MAINTENANCE_EXPIRED_LINK_DAYS-30}
     volumes:
       - appdata:/var/lib/0x0/data
+      - clamav_run:/run/clamav:ro
     tmpfs:
       - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
     secrets:
@@ -169,6 +235,16 @@ volumes:
   pgdata: {}
   appdata: {}
   media_ipc: {}
+  clamav_db: {}
+  # The socket's directory, in memory and owned by clamav.
+  clamav_run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0755
+
+networks:
+  clamav: {}
 
 secrets:
   db_password:

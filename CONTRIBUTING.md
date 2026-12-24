@@ -13,6 +13,7 @@ Before approving or merging any pull request, reviewers must verify and record e
    - The `runtime` stage installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), with **no** `ffmpeg`, Node.js, or Playwright.
    - The `media` sidecar stage installs only **`ffmpeg`** (`--no-install-recommends`, Debian Bookworm candidate **`7:5.1.9-0+deb12u1`**; provides `ffmpeg` and `ffprobe`), isolated in a read-only, networkless, secretless container. For native host deployments on Debian Bookworm, **`bubblewrap`** (`0.12.0-1~deb12u1`) provides `bwrap` namespace isolation (verified on host with `bubblewrap 0.13.1` and `ffmpeg n9.1`).
    - **FFmpeg GPL/LGPL corresponding-source obligation:** Debian's `ffmpeg` binary package is compiled with optional GPLv2+/GPLv3+/LGPLv2.1+ libraries (such as `libx264`). It is executed solely as an external isolated subprocess in the separate `media` container/process (never linked into the MIT-licensed `0x0` Rust binary). Anyone redistributing a built `media` container image must comply with Debian's `/usr/share/doc/ffmpeg/copyright` and the applicable GPL/LGPL corresponding-source obligations.
+   - The Compose `clamav` service runs the official `clamav/clamav-debian` image, pinned by digest and unmodified, as its own container. ClamAV is GPLv2: the `0x0` binary only talks to `clamd` over a socket and must never link `libclamav`.
    - Reviewers must audit any addition or change to OS packages or base images for license compatibility, minimal package footprint, and notice obligations.
 5. **Secret hygiene:** Never commit `.env` files or credentials, and never expose database URIs or passwords in `argv`, logs, diagnostics, or container layers.
 
@@ -62,6 +63,8 @@ DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/public-contract.
 bash tests/compose.sh
 bash tests/staff-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/maintenance-contract.sh
+bash tests/clamd.sh
+DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/scan-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost npm test --prefix tests/browser
 git diff --check main...HEAD
 ```
@@ -69,6 +72,10 @@ git diff --check main...HEAD
 `tests/staff-contract.sh` needs Docker, OpenSSL, curl and Python 3, but no `DATABASE_URL`. It builds the runtime image, runs PostgreSQL, two replicas and an Nginx TLS proxy on a private network with random loopback ports and throwaway credentials, drives them with the host-built CLI, and removes only what it created.
 
 `tests/maintenance-contract.sh` needs Docker, OpenSSL, curl, Python 3, `psql` and a disposable `DATABASE_URL` whose role may create databases. It checks the units in `packaging/systemd` (with `systemd-analyze verify` when available) and the Compose services, then runs a server, two schedulers and two workers on local and private S3 storage, and kills one worker in the middle of a run.
+
+`tests/clamd.sh` runs the ignored scanner tests against the pinned ClamAV image with `packaging/clamav/clamd.conf`; it needs Docker and Python 3, and no network. `tests/scan-contract.sh` needs what the maintenance contract needs, and access to `database.clamav.net`: it runs two servers, a worker and a real `clamd` on local and private S3 storage. It keeps the signatures in the Docker volume `zero-scan-signatures`, updates them when they are older than a day, and fails if it cannot get any younger than 48 hours. Both need about 1.1 GiB of memory for `clamd` (more while signatures update), so do not run them side by side, or next to `tests/compose.sh`, which starts `clamd` too.
+
+`tests/compose.sh` does not depend on the signature download: it expects an upload with the scanner to answer `200`, or `503` while the signatures are not current.
 
 ### Storage parity and recovery
 

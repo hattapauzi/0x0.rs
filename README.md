@@ -1,8 +1,8 @@
 # 0x0.rs
 
-Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
+Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.5).** Do **not** deploy v0.5 to the public internet yet. ClamAV malware scanning (v0.6) and NSFW scanning are not implemented yet. Run only on loopback or trusted private test networks until subsequent safety milestones land. See [v0.5 limits](#v05-limits).
+> **Warning — NOT production-ready (v0.6).** Do **not** deploy v0.6 to the public internet yet: the v1.0 release gates are not met, and NSFW scanning is not implemented. A clean [malware scan](#malware-scanning) is no guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.6 limits](#v06-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -40,15 +40,16 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `414` | Request URI (path + query) exceeds 4096 bytes |
 | `415` | Unsupported content/media type |
 | `416` | Unsatisfiable `Range` header |
-| `422` | Empty uploaded file |
+| `422` | Empty uploaded file, or a file beyond the [malware scan limits](#what-a-scan-can-and-cannot-do) |
 | `429` | Client over its upload budget or concurrency limit (`Retry-After` set) |
-| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of banned or restricted content, or upload from a banned network |
+| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of malware, banned or restricted content, or upload from a banned network |
 | `500` | Storage integrity mismatch |
-| `503` | Storage/database unavailable or sandbox busy (`Retry-After` set) |
+| `503` | Storage/database unavailable, sandbox busy, or the malware scanner not ready (`Retry-After` set) |
 
 ### Limits
 
 - **Uploads:** `512 MiB` (`536,870,912` bytes) payload default (`PUBLIC_MAX_BYTES`), `1 MiB` multipart framing overhead, `16 KiB` part headers, `1` part (`file` only), `30 s` idle timeout, `15 min` total upload timeout.
+- **Malware scan:** `512 MiB` per file (`SCAN_MAX_BYTES`), `1 GiB` unpacked from an archive, at most `5 min` of waiting for the result.
 - **Plain text & Markdown previews:** `2 MiB` input cap, `8 MiB` output cap, `2 s` render budget.
 - **Mermaid diagrams:** `64 KiB` source cap, `2 s` render budget, rendered inside an opaque-origin `<iframe sandbox="allow-scripts">` with strict CSP (`default-src 'none'`), `securityLevel: 'stricter'`, and vendored `mermaid` `13.0.0` (zero remote loads). Directives (`%%{...}%%`) and YAML frontmatter are rejected.
 - **CSV grids:** `200 × 50` row/column tiles, `16 MiB` max row, `1 MiB` max cell, `16,384` max columns, `8 MiB` max JSON page response, `30 s` indexing budget, `2` concurrent indexers, `32`-entry / `64 MiB` cache.
@@ -62,16 +63,17 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 Local Compose file secrets preserve host file permissions inside the container mount instead of remapping `uid`, `gid`, or `mode`. Keep the parent directory private (`0700`, owned by the operator, with no shared parent access through alternate paths), and mount only the two individual files (`0644`) so the non-root container user (`10001:10001`) can read `/run/secrets/database_url` while `db` reads `/run/secrets/db_password`.
 
 ```bash
-umask 077
-mkdir -p secrets
-chmod 0700 secrets
+(
+  umask 077
+  mkdir -p secrets
+  chmod 0700 secrets
 
-password=$(openssl rand -hex 32)
-printf '%s\n' "$password" > secrets/db_password
-printf 'postgresql://fhost:%s@db:5432/fhost\n' "$password" > secrets/database_url
-unset password
+  password=$(openssl rand -hex 32)
+  printf '%s\n' "$password" > secrets/db_password
+  printf 'postgresql://fhost:%s@db:5432/fhost\n' "$password" > secrets/database_url
 
-chmod 0644 secrets/db_password secrets/database_url
+  chmod 0644 secrets/db_password secrets/database_url
+)
 ```
 
 If you supply your own password instead of generating a hex string, store the raw password in `secrets/db_password` and percent-encode reserved URI characters in `secrets/database_url`. Override `./secrets` by setting `SECRETS_DIR` to another `0700` directory before running Compose.
@@ -82,22 +84,126 @@ If you supply your own password instead of generating a hex string, store the ra
 docker compose up -d --build
 ```
 
-This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance).
+This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance), and `clamav`, which [scans uploads](#malware-scanning).
+
+The scanner needs, on top of the rest of the stack:
+
+- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB. Give the host at least 4 GiB.
+- **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
+- **Internet:** `clamav` downloads signatures from `database.clamav.net`.
+
+**The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why.
 
 Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) are served **only** on the admin port and return `404` on the public port.
 
 ```bash
 curl -fsS http://127.0.0.1:8082/readyz
 curl -fsS http://127.0.0.1:8081/
+docker compose exec worker 0x0 policy status
 ```
 
 ### Rotating database credentials
 
 `POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later without deleting `pgdata`, open an interactive `psql` session (`docker compose exec db psql -U fhost -d fhost`), run `\password fhost`, update both `db_password` (raw password) and `database_url` (percent-encoded if needed), and run `docker compose up -d --force-recreate app worker scheduler`.
 
+## Malware scanning
+
+No file gets a link before ClamAV has checked it. A detection answers `451` and the content is [blocked](#blocked-malware). If the scanner cannot vouch for a file (it is down, or its signatures are older than 48 hours), the upload answers `503`; try again later. Downloads never need the scanner.
+
+The `worker` also scans what is already stored: files that were never scanned, and every clean file again after 7 days. A file found infected then is blocked on every server at once.
+
+### Status
+
+```bash
+docker compose exec worker 0x0 policy status
+```
+
+```text
+revision 1: virus required, rescan every 7 days
+clean=3 never_scanned=0 overdue=0 too_large=0 failing=0 infected=1
+```
+
+It counts every stored file. `overdue` files wait for their rescan, `too_large` ones are beyond the scan limits, `failing` ones could not be scanned (storage or scanner errors; they are retried, waiting longer each time). It exits `1` if files are failing, or if one has been waiting for more than a day. `0x0 policy retry` makes failed and too-large files due again at once:
+
+```bash
+docker compose exec worker 0x0 policy retry
+```
+
+The `scans` line of [`maintenance status`](#reading-maintenance-status) shows whether the background scan is running.
+
+### Turning scanning off
+
+Add this line to `.env`:
+
+```ini
+SCAN_VIRUS=off
+```
+
+```bash
+docker compose up -d --scale clamav=0   # without --scale, clamav keeps running
+```
+
+**Off means not scanned:** new uploads are published without any check, and nothing is rescanned. Blocked content stays blocked. To turn scanning on again, remove the line and run `docker compose up -d`; the `worker` then scans every file without a current result, starting within the hour (`0x0 prune --job scans` starts it at once). Keep `--scale clamav=0` on every later `up` for as long as scanning is off.
+
+### Settings
+
+| Setting | Default | Who reads it |
+| --- | --- | --- |
+| `SCAN_VIRUS` (`[scan] virus`) | none; Compose sets `required` | `0x0 policy apply` only. `required` or `off`. |
+| `SCAN_RESCAN_DAYS` (`[scan] rescan_days`) | `7` | `0x0 policy apply` only. 1 to 30. |
+| `SCAN_CLAMD_SOCKET` (`[scan] clamd_socket`, `--scan-clamd-socket`) | none | server and worker |
+| `SCAN_MAX_BYTES` (`[scan] max_bytes`) | `536870912` | server and worker |
+
+The rule lives in the database, so every server follows the same one. `SCAN_VIRUS` and `SCAN_RESCAN_DAYS` do nothing until `0x0 policy apply` stores them; Compose runs it at every `docker compose up -d`, and the same values again change nothing. Without a stored rule nothing is scanned.
+
+Compose passes `SCAN_VIRUS`, `SCAN_RESCAN_DAYS` and `SCAN_MAX_BYTES` from the shell or `.env`. `SCAN_MAX_BYTES` must not be lower than `PUBLIC_MAX_BYTES`. If you change it, change `StreamMaxLength` and `MaxFileSize` in `packaging/clamav/clamd.conf` to the same number, and `MaxScanSize` to at least that. `clamav` reads that file from your checkout, so it must be readable by others (`chmod 644`).
+
+The signature age is judged by the database clock. Keep the database host and the scanner host [synchronised](#keep-the-clock-synchronised).
+
+### What a scan can and cannot do
+
+A clean result is **no guarantee**. ClamAV misses new malware, cannot look into encrypted archives or documents, and does not understand every format.
+
+A file larger than 512 MiB, or one that unpacks to more than 1 GiB or takes too long to scan, is refused with `422`: trying again does not help.
+
+### Natively (Debian)
+
+These steps follow Debian's packages; adapt them elsewhere. The shipped `clamd.conf` also works with Debian's ClamAV 1.4.
+
+```bash
+sudo apt install clamav-daemon clamav-freshclam
+sed 's|/run/clamav/clamd.sock|/run/clamav/clamd.ctl|' packaging/clamav/clamd.conf | sudo tee /etc/clamav/clamd.conf >/dev/null
+sudo systemctl edit clamav-daemon     # add the two lines below
+sudo systemctl restart clamav-daemon clamav-freshclam
+```
+
+```ini
+[Service]
+Environment=TZ=UTC
+```
+
+- `clamd` reports the date of its signatures in local time, so it must run with `TZ=UTC`.
+- `clamd.ctl` is the path that Debian's `clamav-daemon.socket` listens on.
+- With your own `clamd.conf`, keep `AlertExceedsMax yes`: without it a file beyond a limit counts as clean. Keep the sizes as described under [Settings](#settings).
+- Anyone who reaches the socket can use `clamd`, and stop it. To keep it private, add these lines to the `[Service]` section above, run `sudo usermod -aG clamav zero-host` (the user of the server and the worker), and restart them:
+
+  ```ini
+  ExecStartPre=/bin/chown clamav:clamav /run/clamav
+  ExecStartPre=/bin/chmod 750 /run/clamav
+  ```
+
+- `clamav-freshclam` keeps the signatures current.
+
+Give the server `SCAN_CLAMD_SOCKET=/run/clamav/clamd.ctl`, and put the same line in [`/etc/0x0/maintenance.env`](#with-a-systemd-timer) for the worker. Then store the rule once, after `0x0 migrate`:
+
+```bash
+SCAN_VIRUS=required 0x0 policy apply   # needs only DATABASE_URL or DATABASE_URL_FILE
+0x0 policy status
+```
+
 ## Reverse-Proxy Example (Nginx)
 
-Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), and match the `15 min` upload timeout budget:
+Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min`:
 
 ```nginx
 location / {
@@ -105,7 +211,7 @@ location / {
     proxy_request_buffering off;
     proxy_buffering off;
     proxy_http_version 1.1;
-    proxy_read_timeout 960s;
+    proxy_read_timeout 330s;
     proxy_send_timeout 960s;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -129,13 +235,13 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 
 A native install also needs [scheduled maintenance](#scheduled-maintenance).
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--scan-clamd-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `SCAN_*`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
 
 ## Scheduled Maintenance
 
-Maintenance deletes what has run out. A scheduler queues jobs in PostgreSQL and a worker runs them.
+Maintenance deletes what has run out and rescans stored files. A scheduler queues jobs in PostgreSQL and a worker runs them.
 
 | Job | Every | What it does |
 | --- | --- | --- |
@@ -143,6 +249,7 @@ Maintenance deletes what has run out. A scheduler queues jobs in PostgreSQL and 
 | `attribution` | hour | Deletes upload addresses older than `attribution_days`. |
 | `bans` | hour | Removes network bans that have ended. |
 | `purges` | 15 minutes | Moves pending purges forward. |
+| `scans` | hour | [Scans](#malware-scanning) stored files that have no current result. |
 | `housekeeping` | day | Deletes expired staff sessions and confirmations, and job records older than 30 days. |
 
 Pick **one** of the two ways to run it: Compose or a systemd timer. Running both is safe but pointless: they share one queue.
@@ -192,6 +299,9 @@ DATABASE_URL=postgresql://fhost:PASSWORD@127.0.0.1:5432/fhost
 STORAGE_BACKEND=local
 STORAGE_ROOT=/var/lib/0x0/data
 STORAGE_SCRATCH=/var/lib/0x0/scratch
+# The scanner; see "Malware scanning".
+SCAN_CLAMD_SOCKET=/run/clamav/clamd.ctl
+#SCAN_MAX_BYTES=536870912
 # Set these only if you want other values than the defaults:
 #ACCESS_ATTRIBUTION_DAYS=7
 #MAINTENANCE_EXPIRED_LINK_DAYS=30
@@ -237,13 +347,16 @@ Exit code `0` means every job is `ok`. Exit code `1` means something needs atten
 | `health` | Meaning |
 | --- | --- |
 | `ok` | It succeeded within the last two intervals. |
+| `working` | `scans` only: a pass is running and getting results, however long it takes. |
 | `never-succeeded` | No run has succeeded yet. Normal for a moment after installing. If it stays, check that a scheduler and a worker are running. |
 | `overdue` | The last success is older than two intervals. Check that a scheduler and a worker are running. A job with a very large backlog can also show this while it is still working, and during a long systemd pass other jobs can show it too. |
-| `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database` or `internal`. A new run is queued at the next interval. |
+| `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database`, `internal` or `scanner`. A new run is queued at the next interval. |
 | `stalled` | The worker running it stopped reporting. Another worker takes it over. If it stays, no worker is running. |
 | `clock-jumped` | The database clock went backwards. Nothing new is queued for this job until the clock catches up. |
 
 `failure=storage` means that nothing was deleted, or not everything: storage refused or could not be reached, or the worker's storage is not the server's. The second case includes a server that has not started since the upgrade to v0.5.1. The worker log says which. Fix the cause; the next run tries again.
+
+`failure=scanner` means that `clamd` could not be reached or its signatures are too old. A `scans` job gives up at once then, and the next one comes within the hour; `0x0 prune --job scans` queues it now.
 
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
@@ -268,6 +381,26 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links that were purged;
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
+
+### Upgrading from v0.5
+
+Stop the old servers and workers **first**, then migrate and start. A v0.5 server that is still running cannot publish once scanning is on, and a v0.5 worker does not know the `scans` job.
+
+With Compose:
+
+```bash
+git pull
+docker compose build
+docker compose stop app worker scheduler
+docker compose up -d
+```
+
+Scanning is on afterwards. To upgrade without it, put [`SCAN_VIRUS=off`](#turning-scanning-off) in `.env` first. Natively: stop the server and the timer (let a running pass end), set up [`clamd`](#natively-debian), run `0x0 migrate` and `0x0 policy apply`, then start the new server and timer.
+
+- Uploads answer `503` until the signatures are downloaded. Downloads work, and files that were stored before stay available while they wait to be scanned.
+- The `worker` then scans every stored file, one at a time. If it tried before the scanner was ready, it tries again within the hour. To start as soon as uploads work: `docker compose exec worker 0x0 prune --job scans`.
+- How long it takes depends on your files and disks. Measured on one machine: 27 files per second for small files (300,000 take about 3 hours), and about 18 s for a 512 MiB file. `0x0 policy status` shows the progress; it exits `1` while files have waited for more than a day.
+- A stored file that is found infected is [blocked at once](#blocked-malware) and deleted after 30 days.
 
 ### Upgrading to v0.5.1
 
@@ -401,7 +534,7 @@ A detection blocks the content at once: every link answers `451`, and the same b
 0x0 staff action apply restore --reason false_positive --restriction <id>
 ```
 
-The server scans the stored file again first, so it needs a working scanner with current signatures, and it needs the file: once the bytes are deleted, the block cannot be released. Release large files one at a time. Expired links stay expired, other restrictions and the hold stay.
+The server scans the stored file again first, so it needs a working scanner with current signatures, and it needs the file: once the bytes are deleted, the block cannot be released. Release large files one at a time. A refused upload that was never stored has no bytes left, so a false alarm on it cannot be released. Expired links stay expired, other restrictions and the hold stay.
 
 ### Roles and revocation
 
@@ -422,8 +555,10 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.5 limits
+### v0.6 limits
 
+- A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
+- A false alarm on a refused new upload cannot be released, because the file is gone. See [blocked malware](#blocked-malware).
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
