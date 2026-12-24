@@ -41,7 +41,8 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `415` | Unsupported content/media type |
 | `416` | Unsatisfiable `Range` header |
 | `422` | Empty uploaded file |
-| `451` | Restricted alias (takes precedence even when expired or conditional headers are present) |
+| `429` | Client over its upload budget or concurrency limit (`Retry-After` set) |
+| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of banned or restricted content, or upload from a banned network |
 | `500` | Storage integrity mismatch |
 | `503` | Storage/database unavailable or sandbox busy (`Retry-After` set) |
 
@@ -105,9 +106,12 @@ location / {
     proxy_read_timeout 960s;
     proxy_send_timeout 960s;
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_pass http://127.0.0.1:8081;
 }
 ```
+
+The app sees only the proxy unless you list it in `ACCESS_TRUSTED_PROXIES` (the address the app sees it connect from). Without that, every visitor shares one identity: rate limits, network bans and attribution hit everyone at once. That one setting covers both the public and the staff listener, so **every** proxy it trusts must set `X-Forwarded-For` itself, as above; nginx otherwise passes a client's own header through, and an uploader could forge their address.
 
 Do **not** expose `127.0.0.1:8082` (the private admin listener) through a public reverse proxy.
 
@@ -141,6 +145,8 @@ The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in up
 | `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
 | `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
 | `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
+
+Compose passes these settings (except `development`) through when they are set in the shell or `.env`. Leave one unset to keep its default; a number set to an empty value is rejected at startup.
 
 ## Staff API and CLI
 
@@ -194,6 +200,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff token list
 0x0 staff token revoke <id>
 0x0 staff file list
+0x0 staff file find https://files.example/<id><ext>  # or just <id><ext>
 0x0 staff file inspect <subject>
 0x0 staff action preview quarantine --reason abuse --subject <subject>
 0x0 staff action apply ban --reason malware --subject <subject> --subject <subject>
@@ -209,6 +216,8 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff purge retry <subject>
 ```
 
+`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. Its `restricted` means the public is currently refused. The API form is `GET /api/v1/files?link=<id><ext>`.
+
 Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 
 ### Roles and revocation
@@ -216,7 +225,7 @@ Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or 
 | Role | May |
 | --- | --- |
 | Admin | Everything, including accounts, fetch tokens and purge |
-| Moderator | List and inspect files, preview and apply non-purge actions, manage network bans, read audit |
+| Moderator | Find, list and inspect files, preview and apply non-purge actions (except lifting the ban on purged content), manage network bans, read audit |
 
 Disabling an account, changing its role or password, or `token revoke` takes effect on every replica at once; sessions also expire after 8 hours. The last enabled administrator cannot be disabled or demoted. Fetch tokens are only for later fetch features and are never accepted as staff credentials.
 
@@ -240,7 +249,7 @@ It needs database credentials only, so it is limited to whoever holds them. Scru
 - A purge takes at least 15 minutes to complete and, until v0.5, advances only when someone runs apply, `purge status` or `purge retry`. Downloads are refused from the moment it is applied.
 - An interrupted upload of purged bytes can leave a private copy, even after the purge reports `complete`; `purge retry` removes it.
 - An upload interrupted before its digest is recorded waits for v0.5 cleanup.
-- The ban left by a purge can be lifted with `restore`, but the purged link stays `451`.
+- An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
 - Network bulk previews cover at most 100 links at a time.
 
 ## Storage, Permissions, and Media Isolation
