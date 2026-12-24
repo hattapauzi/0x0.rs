@@ -1,3 +1,7 @@
+-- Uploads of a running server keep writing while this runs. Take every lock the indexes
+-- need before building any, in the order an upload writes (links, then generations), so
+-- that the two cannot deadlock. Writers wait until the migration commits; readers do not.
+LOCK TABLE fhost.links, fhost.restrictions, fhost.generations IN SHARE MODE;
 -- Reclaim pages unfinished generations by primary key; the recovery index is
 -- ordered by lease time, which a row changes as it is processed.
 CREATE INDEX generations_recovery_id ON fhost.generations (generation)

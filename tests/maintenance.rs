@@ -2269,3 +2269,39 @@ async fn a_file_another_worker_deleted_is_not_missing(pool: PgPool) {
         server.abort();
     }
 }
+
+/// An upload that has written links goes on to generations while the indexes are built.
+#[sqlx::test]
+async fn the_index_migration_does_not_deadlock_with_writers(pool: PgPool) {
+    // In the order each request path writes them: uploads, then link removal and restore.
+    for [first, then] in [["links", "generations"], ["links", "restrictions"]] {
+        exec(
+            &pool,
+            "DROP INDEX fhost.generations_recovery_id, fhost.links_active_expiry,
+                 fhost.links_forgettable, fhost.restrictions_link_idx",
+        )
+        .await;
+        let mut writer = session(&pool).await;
+        let holder = pid(&mut writer).await;
+        let mut tx = writer.begin().await.unwrap();
+        let write = |table| format!("DELETE FROM fhost.{table} WHERE false");
+        sqlx::query(&write(first)).execute(&mut *tx).await.unwrap();
+        let migration = async {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(include_str!("../migrations/0015_reclaim.sql"))
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        };
+        let upload = async {
+            wait_for_blocker(&pool, holder).await;
+            sqlx::query(&write(then)).execute(&mut *tx).await?;
+            tx.commit().await
+        };
+        let (migrated, wrote) = timeout(WAIT, async { tokio::join!(migration, upload) })
+            .await
+            .unwrap();
+        wrote.unwrap();
+        migrated.unwrap();
+    }
+}
