@@ -17,7 +17,7 @@ use sqlx::{
 use support::{WAIT, catalog, session, wait_for_blocker};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::Barrier,
     time::{sleep, timeout},
 };
@@ -96,14 +96,6 @@ fn database_url_for(db_name: &str) -> String {
     }
 }
 
-async fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 async fn spawn_replica(pool: &PgPool, extra_env: &[(&str, &str)]) -> Replica {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("data");
@@ -117,8 +109,7 @@ async fn spawn_replica(pool: &PgPool, extra_env: &[(&str, &str)]) -> Replica {
         .unwrap();
     let db_url = database_url_for(&db_name);
 
-    let public_addr = free_addr().await;
-    let admin_addr = free_addr().await;
+    let (public_addr, admin_addr) = support::replica::server_addrs();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_0x0"));
     cmd.args([
@@ -145,35 +136,14 @@ async fn spawn_replica(pool: &PgPool, extra_env: &[(&str, &str)]) -> Replica {
     .stderr(Stdio::null());
 
     let child = cmd.spawn().expect("spawn 0x0 serve");
-    timeout(WAIT, async {
-        loop {
-            if let Ok(mut stream) = TcpStream::connect(admin_addr).await {
-                let _ = stream
-                    .write_all(
-                        b"GET /readyz HTTP/1.1\r\nHost: internal\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let mut buf = [0u8; 64];
-                if let Ok(n) = stream.read(&mut buf).await
-                    && std::str::from_utf8(&buf[..n])
-                        .unwrap_or("")
-                        .starts_with("HTTP/1.1 200")
-                {
-                    return;
-                }
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("replica did not become ready");
-
-    Replica {
+    let mut replica = Replica {
         child,
         public_addr,
         admin_addr,
         _dir: dir,
-    }
+    };
+    support::replica::wait_ready(&mut replica.child, admin_addr).await;
+    replica
 }
 
 async fn send_raw(

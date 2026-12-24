@@ -102,14 +102,6 @@ async fn send_raw(addr: SocketAddr, req: &[u8]) -> RawResponse {
     try_send_raw(addr, req).await.unwrap()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn db_url_for_pool(base_url: &str, db_name: &str) -> String {
     let (prefix, query) = match base_url.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -130,11 +122,8 @@ async fn spawn_server(
     scratch_dir: &Path,
     extra_env: &[(&str, &str)],
 ) -> ServerGuard {
-    let public_port = free_port();
-    let admin_port = free_port();
-    let public_addr: SocketAddr = format!("127.0.0.1:{public_port}").parse().unwrap();
-    let admin_addr: SocketAddr = format!("127.0.0.1:{admin_port}").parse().unwrap();
-    let origin = format!("http://127.0.0.1:{public_port}");
+    let (public_addr, admin_addr) = support::replica::server_addrs();
+    let origin = format!("http://{public_addr}");
     let db_name: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(pool)
         .await
@@ -216,8 +205,7 @@ async fn upload_multipart(
     body.extend_from_slice(data);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let req_head = format!(
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        addr.port(),
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut req = req_head.into_bytes();

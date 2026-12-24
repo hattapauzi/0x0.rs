@@ -1,9 +1,10 @@
 //! Spawned `0x0 serve` replicas and a raw-HTTP staff client shared by staff API tests.
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     time::{sleep, timeout},
 };
 use zero_host::{
@@ -94,8 +95,7 @@ impl Site {
             .split_once('?')
             .map(|(_, q)| format!("?{q}"))
             .unwrap_or_default();
-        let public = free_addr().await;
-        let admin = free_addr().await;
+        let (public, admin) = server_addrs();
         let child = Command::new(env!("CARGO_BIN_EXE_0x0"))
             .args([
                 "serve",
@@ -124,24 +124,12 @@ impl Site {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn 0x0 serve");
-        let replica = Replica {
+        let mut replica = Replica {
             child,
             public,
             admin,
         };
-        timeout(WAIT, async {
-            loop {
-                if TcpStream::connect(admin).await.is_ok() {
-                    let (status, _) = raw(admin, "GET", "/readyz", &[], "").await;
-                    if status == 200 {
-                        return;
-                    }
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("replica did not become ready");
+        wait_ready(&mut replica.child, admin).await;
         replica
     }
 
@@ -215,12 +203,45 @@ impl Site {
     }
 }
 
-pub async fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// Public and admin addresses for one spawned server, on a loopback address of
+/// its own (Linux routes all of 127/8). Nothing else can take them: no port is
+/// picked and released, and both ports are below the ephemeral range.
+pub fn server_addrs() -> (SocketAddr, SocketAddr) {
+    static NEXT: AtomicU32 = AtomicU32::new(2);
+    let host = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        host <= 254,
+        "out of loopback addresses for this test process"
+    );
+    let [.., a, b] = std::process::id().to_be_bytes();
+    let ip = Ipv4Addr::new(127, a, b, host as u8);
+    ((ip, 18080).into(), (ip, 18082).into())
+}
+
+/// Waits until `/readyz` answers 200, failing at once if the server has exited.
+pub async fn wait_ready(child: &mut Child, admin: SocketAddr) {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("0x0 serve exited early with {status}");
+            }
+            if let Ok(mut stream) = TcpStream::connect(admin).await {
+                let _ = stream
+                    .write_all(
+                        b"GET /readyz HTTP/1.1\r\nHost: internal\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut head = Vec::new();
+                if stream.read_to_end(&mut head).await.is_ok() && head.starts_with(b"HTTP/1.1 200")
+                {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("server did not become ready");
 }
 
 pub async fn raw(

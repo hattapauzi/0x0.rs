@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs,
     net::SocketAddr,
@@ -14,7 +16,7 @@ use sqlx::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     time::{sleep, timeout},
 };
 use zero_host::{
@@ -50,14 +52,6 @@ fn database_url_for(db_name: &str) -> String {
     }
 }
 
-async fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 async fn spawn_server_with_env(
     pool: &PgPool,
     origin: &str,
@@ -77,8 +71,7 @@ async fn spawn_server_with_env(
         .unwrap();
     let db_url = database_url_for(&db_name);
 
-    let public_addr = free_addr().await;
-    let admin_addr = free_addr().await;
+    let (public_addr, admin_addr) = support::replica::server_addrs();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_0x0"));
     cmd.args([
@@ -107,15 +100,13 @@ async fn spawn_server_with_env(
     .stderr(Stdio::null());
 
     let child = cmd.spawn().expect("spawn 0x0 serve");
-    wait_ready(admin_addr).await;
-    (
-        Server {
-            child,
-            public_addr,
-            _dir: dir,
-        },
-        root,
-    )
+    let mut server = Server {
+        child,
+        public_addr,
+        _dir: dir,
+    };
+    support::replica::wait_ready(&mut server.child, admin_addr).await;
+    (server, root)
 }
 
 async fn spawn_server(
@@ -125,26 +116,6 @@ async fn spawn_server(
     retention: &str,
 ) -> (Server, std::path::PathBuf) {
     spawn_server_with_env(pool, origin, max_bytes, retention, &[]).await
-}
-
-async fn wait_ready(admin_addr: SocketAddr) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        if let Ok(mut stream) = TcpStream::connect(admin_addr).await {
-            let _ = stream
-                .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await;
-            let mut buf = Vec::new();
-            if stream.read_to_end(&mut buf).await.is_ok() && buf.starts_with(b"HTTP/1.1 200") {
-                return;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "server did not become ready on {admin_addr}"
-        );
-        sleep(Duration::from_millis(25)).await;
-    }
 }
 
 struct HttpResponse {
