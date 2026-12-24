@@ -425,3 +425,99 @@ fn public_config_invalid_fails_before_bind() {
     assert!(!missing_data.exists());
     assert!(!missing_scratch.exists());
 }
+
+#[test]
+fn staff_origin_is_validated_without_disclosure() {
+    const DB: (&str, &str) = ("DATABASE_URL", "postgres://user:fixture@127.0.0.1:1/db");
+    let dir = tempfile::tempdir().unwrap();
+    let run = |public: &str, staff: &str, development: &str| {
+        let mut vars = vec![DB, ("ACCESS_STAFF_ORIGIN", staff)];
+        if !public.is_empty() {
+            vars.push(("PUBLIC_ORIGIN", public));
+        }
+        if !development.is_empty() {
+            vars.push(("ACCESS_DEVELOPMENT", development));
+        }
+        check(dir.path(), &vars)
+    };
+    for (case, public, staff, development, code) in [
+        ("remote https", "", "https://staff.example", "", 0),
+        (
+            "same host other port",
+            "https://example.test",
+            "https://example.test:8443",
+            "",
+            2,
+        ),
+        (
+            "credentials",
+            "",
+            "https://user:sentinel-secret@staff.example",
+            "",
+            2,
+        ),
+        ("path", "", "https://staff.example/admin", "", 2),
+        ("remote http", "", "http://staff.example", "", 2),
+        (
+            "remote http in development",
+            "",
+            "http://staff.example",
+            "true",
+            2,
+        ),
+        (
+            "loopback http without development",
+            "",
+            "http://localhost:8082",
+            "",
+            2,
+        ),
+        (
+            "loopback http in development",
+            "",
+            "http://localhost:8082",
+            "true",
+            0,
+        ),
+        (
+            "same loopback host",
+            "http://localhost:8080",
+            "http://localhost:8082",
+            "true",
+            2,
+        ),
+        (
+            "same loopback address",
+            "",
+            "http://127.0.0.1:8082",
+            "true",
+            2,
+        ),
+    ] {
+        let output = run(public, staff, development);
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("sentinel-secret"), "{case}");
+        if code == 2 {
+            assert!(stderr.contains("access:"), "{case}: {stderr}");
+        }
+    }
+
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        "[access]\nstaff_origin = \"https://toml.staff.example\"\n",
+    )
+    .unwrap();
+    assert_eq!(check(dir.path(), &[DB]).status.code(), Some(0));
+    let env_wins = check(
+        dir.path(),
+        &[DB, ("ACCESS_STAFF_ORIGIN", "http://staff.example")],
+    );
+    assert_eq!(env_wins.status.code(), Some(2));
+    let host_bits = check(dir.path(), &[DB, ("ACCESS_TRUSTED_PROXIES", "10.0.0.1/8")]);
+    assert_eq!(host_bits.status.code(), Some(2));
+    fs::write(&config, "[bogus]\n").unwrap();
+    let unknown = check(dir.path(), &[DB]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("[access]"));
+}

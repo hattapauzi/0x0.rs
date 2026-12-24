@@ -28,7 +28,7 @@ use crate::{
         PublicState,
         errors::{PublicError, Surface},
         headers::{self, RangeError},
-        public,
+        public_for_test,
     },
 };
 
@@ -355,7 +355,7 @@ async fn stream_failure_after_headers_terminates_without_error_body(pool: PgPool
         },
     };
     let state = PublicState::for_test(catalog, Arc::new(settings));
-    let app = public(state);
+    let app = public_for_test(state);
 
     // First call succeeds cleanly.
     let ok = app
@@ -439,7 +439,7 @@ async fn canonical_ignores_range_and_health_paths_stay_404_all_methods(pool: PgP
             scratch: dir.path().join("scratch"),
         },
     };
-    let app = public(PublicState::for_test(catalog, Arc::new(settings)));
+    let app = public_for_test(PublicState::for_test(catalog, Arc::new(settings)));
 
     // Canonical surface emits Accept-Ranges: none and serves full 200.
     let resp = app

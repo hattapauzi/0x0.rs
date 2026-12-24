@@ -1,3 +1,4 @@
+mod client;
 mod errors;
 mod files;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use ipnet::IpNet;
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use zero_host::{
@@ -30,7 +32,10 @@ use zero_host::{
     media::{PosterCache, sandbox::SandboxConfig},
 };
 
-use crate::{config::PublicSettings, db};
+use crate::{
+    config::{AccessSettings, PublicSettings},
+    db,
+};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,6 +43,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct PublicState {
     pub catalog: Catalog,
     pub settings: Arc<PublicSettings>,
+    pub access: Arc<AccessSettings>,
     pub media_config: Arc<SandboxConfig>,
     pub poster_cache: PosterCache,
 }
@@ -53,12 +59,27 @@ impl PublicState {
                 settings.scratch_dir().to_path_buf(),
             )),
             settings,
+            access: Arc::default(),
             poster_cache: PosterCache::default(),
         }
     }
 }
 
+/// Peer injected by router tests that bypass the listener.
+#[cfg(test)]
+pub(crate) const TEST_PEER: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9)),
+    50000,
+);
+
+/// The public router with the socket identity a real listener would provide.
+#[cfg(test)]
+pub(crate) fn public_for_test(state: PublicState) -> Router {
+    public(state).layer(axum::extract::connect_info::MockConnectInfo(TEST_PEER))
+}
+
 pub fn public(state: PublicState) -> Router {
+    let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
     let csv_cache = Arc::new(CsvCache::new(state.settings.scratch_dir().to_path_buf()));
     Router::new()
         .route(
@@ -82,6 +103,7 @@ pub fn public(state: PublicState) -> Router {
         .layer(Extension(csv_cache))
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(trusted, client::layer))
 }
 
 async fn grid_js() -> Response {
@@ -185,6 +207,18 @@ pub async fn serve(
             "invalid public settings",
         ));
     }
+    if state.access.validate(&state.settings.origin).is_err()
+        || state
+            .access
+            .validate_upload_budget(state.settings.max_bytes)
+            .is_err()
+    {
+        tracing::error!("invalid access settings");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid access settings",
+        ));
+    }
 
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
@@ -224,17 +258,23 @@ pub async fn serve(
 
     let public_stop = stop.subscribe();
     servers.spawn(async move {
-        axum::serve(public_listener, public(state))
-            .with_graceful_shutdown(wait_for_stop(public_stop))
-            .await
+        axum::serve(
+            public_listener,
+            public(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_stop(public_stop))
+        .await
     });
 
     let admin_stop = stop.subscribe();
     let admin_pool = pool.clone();
     servers.spawn(async move {
-        axum::serve(admin_listener, internal(admin_pool))
-            .with_graceful_shutdown(wait_for_stop(admin_stop))
-            .await
+        axum::serve(
+            admin_listener,
+            internal(admin_pool).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_stop(admin_stop))
+        .await
     });
 
     supervise(servers, stop, shutdown, pool).await
@@ -422,7 +462,7 @@ mod tests {
         let (state, _dir) = test_public_state(&pool);
         for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
             assert_eq!(
-                status(public(state.clone()), path).await,
+                status(public_for_test(state.clone()), path).await,
                 StatusCode::NOT_FOUND
             );
         }
@@ -444,6 +484,154 @@ mod tests {
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             assert!(body.is_empty());
         }
+    }
+
+    fn trusting(mut state: PublicState, nets: &[&str]) -> PublicState {
+        state.access = Arc::new(AccessSettings {
+            trusted_proxies: nets.iter().map(|net| net.parse().unwrap()).collect(),
+            ..AccessSettings::default()
+        });
+        state
+    }
+
+    async fn get_with_xff(app: Router, xff: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .uri("/assets/public.css")
+                .header("x-forwarded-for", xff)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_layer_records_resolved_address() {
+        use axum::{extract::connect_info::MockConnectInfo, routing::get};
+
+        async fn echo(Extension(client::ClientIp(ip)): Extension<client::ClientIp>) -> String {
+            ip.to_string()
+        }
+        let trusted: Arc<[IpNet]> = ["10.0.0.0/8".parse().unwrap()].as_slice().into();
+        let app = |peer: &str| {
+            Router::new()
+                .route("/assets/public.css", get(echo))
+                .layer(axum::middleware::from_fn_with_state(
+                    trusted.clone(),
+                    client::layer,
+                ))
+                .layer(MockConnectInfo(SocketAddr::new(
+                    peer.parse().unwrap(),
+                    4000,
+                )))
+        };
+        let body = |response: Response| async {
+            String::from_utf8(to_bytes(response.into_body(), 64).await.unwrap().to_vec()).unwrap()
+        };
+        let forwarded = get_with_xff(app("10.0.0.2"), "192.0.2.9, 198.51.100.4, 10.0.0.1").await;
+        assert_eq!(body(forwarded).await, "198.51.100.4");
+        let spoofed = get_with_xff(app("198.51.100.77"), "192.0.2.9").await;
+        assert_eq!(body(spoofed).await, "198.51.100.77");
+        let mapped = get_with_xff(app("::ffff:10.0.0.2"), "192.0.2.9").await;
+        assert_eq!(body(mapped).await, "192.0.2.9");
+    }
+
+    #[sqlx::test]
+    async fn public_requests_require_socket_identity(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let response = get_response(public(state.clone()), "/assets/public.css").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let response = get_response(public_for_test(state), "/assets/public.css").await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[sqlx::test]
+    async fn malformed_forwarding_only_matters_from_trusted_peers(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let trusted = trusting(state.clone(), &["203.0.113.0/24"]);
+        let untrusted = trusting(state, &["192.0.2.0/24"]);
+        for xff in ["garbage", ",", "192.0.2.1,,10.0.0.1"] {
+            let rejected = get_with_xff(public_for_test(trusted.clone()), xff).await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{xff}");
+            assert_eq!(rejected.headers()[header::CACHE_CONTROL], "no-store");
+            let ignored = get_with_xff(public_for_test(untrusted.clone()), xff).await;
+            assert_eq!(ignored.status(), StatusCode::OK, "{xff}");
+        }
+        let oversized = "192.0.2.1, ".repeat(client::MAX_HOPS + 1);
+        let rejected = get_with_xff(public_for_test(trusted), &oversized).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[sqlx::test]
+    async fn internal_probes_need_no_client_resolution(pool: PgPool) {
+        // No ConnectInfo and a malformed forwarding header: probes never consult either.
+        let response = internal(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-forwarded-for", "garbage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(status(internal(pool), "/readyz").await, StatusCode::OK);
+    }
+
+    async fn raw_get(addr: SocketAddr, path: &str, extra: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+            return String::new();
+        };
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{extra}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    }
+
+    #[sqlx::test]
+    async fn real_sockets_resolve_peers_on_both_listeners(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
+        let state = trusting(state, &["127.0.0.0/8"]);
+        let public_addr = free_addr().await;
+        let admin_addr = free_addr().await;
+        let server = tokio::spawn(serve(public_addr, admin_addr, pool, state));
+        let mut ready = String::new();
+        for _ in 0..100 {
+            ready = raw_get(admin_addr, "/healthz", "").await;
+            if ready.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+        // The loopback peer is trusted, so its malformed chain is rejected on the public port...
+        let rejected = raw_get(
+            public_addr,
+            "/assets/public.css",
+            "X-Forwarded-For: bogus\r\n",
+        )
+        .await;
+        assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+        let accepted = raw_get(
+            public_addr,
+            "/assets/public.css",
+            "X-Forwarded-For: 198.51.100.4\r\n",
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        // ...while the private probes and the readiness check ignore forwarding entirely.
+        let probe = raw_get(admin_addr, "/readyz", "X-Forwarded-For: bogus\r\n").await;
+        assert!(probe.starts_with("HTTP/1.1 200"), "{probe}");
+        server.abort();
     }
 
     #[sqlx::test]

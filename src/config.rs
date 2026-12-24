@@ -9,8 +9,10 @@ use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 
+mod access;
 mod public;
 
+pub use access::AccessSettings;
 pub use public::PublicSettings;
 #[cfg(test)]
 pub use public::StorageSettings;
@@ -52,6 +54,32 @@ pub struct Cli {
     storage_region: Option<String>,
     #[arg(long, global = true)]
     media_sandbox_socket: Option<String>,
+    #[arg(long, global = true)]
+    access_trusted_proxies: Option<String>,
+    #[arg(long, global = true)]
+    access_staff_origin: Option<String>,
+    #[arg(long, global = true)]
+    access_development: Option<bool>,
+    #[arg(long, global = true)]
+    access_attribution_days: Option<u32>,
+    #[arg(long, global = true)]
+    access_login_attempts: Option<u32>,
+    #[arg(long, global = true)]
+    access_login_window_minutes: Option<u32>,
+    #[arg(long, global = true)]
+    access_account_login_attempts: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_starts_per_hour: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_bytes_per_hour: Option<u64>,
+    #[arg(long, global = true)]
+    access_uploads_per_client: Option<u32>,
+    #[arg(long, global = true)]
+    access_costly_jobs_per_client: Option<u32>,
+    #[arg(long, global = true)]
+    access_uploads_global: Option<u32>,
+    #[arg(long, global = true)]
+    access_costly_jobs_global: Option<u32>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -96,6 +124,7 @@ pub struct Settings {
     pub admin_bind: SocketAddr,
     pub database: PgConnectOptions,
     pub public: PublicSettings,
+    pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
 }
 
@@ -129,6 +158,7 @@ struct FileConfig {
     public: public::PublicFileConfig,
     storage: public::StorageFileConfig,
     media: MediaFileConfig,
+    access: access::AccessFileConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -156,7 +186,7 @@ impl Settings {
         let file = match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], [storage], and [media] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], [media], and [access] fields",
                 )
             })?,
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
@@ -203,6 +233,8 @@ impl Settings {
             file.database.url,
         )?;
         let public = public::load_public(cli, file.public, file.storage, &lookup)?;
+        let access =
+            access::load_access(cli, file.access, &lookup, &public.origin, public.max_bytes)?;
         let media_sandbox_socket = cli
             .media_sandbox_socket
             .clone()
@@ -222,6 +254,7 @@ impl Settings {
             admin_bind,
             database,
             public,
+            access,
             media_sandbox_socket,
         })
     }

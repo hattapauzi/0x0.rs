@@ -30,7 +30,7 @@ use crate::{
             preview::{self, Representation},
             text::{self, PreviewError, TextKind},
         },
-        public,
+        public_for_test,
     },
 };
 
@@ -350,7 +350,7 @@ async fn preview_choose_enforces_verified_text_and_safe_extensions(pool: PgPool)
 #[sqlx::test]
 async fn text_boundary_input_output_and_invalid_utf8(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     // 1. Exact 2 MiB plain ASCII input renders HTML preview.
     let exact_in = vec![b'a'; text::MAX_INPUT_BYTES];
@@ -755,7 +755,7 @@ async fn markdown_raw_html_does_not_desync_tag_state() {
 #[sqlx::test]
 async fn preview_csp_nonce_no_304_head_and_filename_escaping(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     let evil_name = "<script>alert(\"name\")</script>.txt";
     let link = publish_with_facts(
@@ -905,7 +905,7 @@ async fn preview_csp_nonce_no_304_head_and_filename_escaping(pool: PgPool) {
 #[sqlx::test]
 async fn disguised_active_documents_remain_attachments_on_both_routes(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     let cases: &[(&[u8], &str, &str, FileFacts)] = &[
         (
@@ -1289,7 +1289,7 @@ async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
         .unwrap();
         let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
         let settings = test_settings(dir.path().join("data"), dir.path().join("scratch"));
-        let app = public(PublicState::for_test(catalog, settings));
+        let app = public_for_test(PublicState::for_test(catalog, settings));
 
         let generation = uuid::Uuid::new_v4();
         let mut hasher_id = uuid::Uuid::new_v4().simple().to_string();
@@ -1425,7 +1425,7 @@ async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
 #[sqlx::test]
 async fn media_html_shell_verifies_backing_object(pool: PgPool) {
     let (dir, catalog, settings) = setup_catalog(&pool).await;
-    let app = public(PublicState::for_test(catalog.clone(), settings));
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
 
     let png_facts = FileFacts {
         kind: ByteKind::Binary,

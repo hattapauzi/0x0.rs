@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "zero-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "askama",
  "axum",
@@ -3410,6 +3410,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "image",
+ "ipnet",
  "libc",
  "num-bigint",
  "object_store",

@@ -141,6 +141,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
     let state = PublicState {
         catalog,
         settings: Arc::new(settings.public),
+        access: Arc::new(settings.access),
         media_config,
         poster_cache: media::PosterCache::default(),
     };

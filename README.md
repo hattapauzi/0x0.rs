@@ -121,9 +121,26 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 0x0 serve     # Serve public traffic and private health endpoints
 ```
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--access-*`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `ACCESS_*`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
+
+## Client Addresses and Access Settings
+
+Every public request is tied to its TCP peer. `X-Forwarded-For` is honoured **only** when the peer is listed in `trusted_proxies`; the chain is then validated in full (at most 16 entries and 1 KiB in total, bare IPs or `ip:port`, no empty entries) and read right to left, so the client is the first entry not appended by a trusted hop. If every entry is trusted, the leftmost one is used. A malformed or oversized chain from a trusted peer gets `400`; headers from any other peer are ignored. IPv4-mapped IPv6 addresses are treated as IPv4, and only throttling groups IPv6 clients by `/64`. Forwarded `Host` and scheme headers are never trusted: terminate TLS on the private reverse proxy and have it set `X-Forwarded-For` itself (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+
+The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in upper case) holds:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `trusted_proxies` | none | Comma-separated (TOML: array) IPs or CIDRs of proxies allowed to set `X-Forwarded-For`; CIDRs with host bits (`10.0.0.1/8`) are rejected. |
+| `staff_origin` | unset | Origin of the private staff API. Needs its own hostname (not just another port, even on loopback: `127.0.0.1` vs `localhost`), no credentials or path, and HTTPS unless `development` is true and the host is loopback. |
+| `development` | `false` | Allows an HTTP loopback `staff_origin`. |
+| `attribution_days` | `7` | Days to keep upload attribution; `0` disables it (maximum `3650`). |
+| `login_attempts`, `login_window_minutes`, `account_login_attempts` | `10`, `15`, `10` | Staff login throttling per client and per account. |
+| `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
+| `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
+| `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
 
 ## Storage, Permissions, and Media Isolation
 

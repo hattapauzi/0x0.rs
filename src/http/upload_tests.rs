@@ -31,7 +31,7 @@ use zero_host::{
 use super::{
     PublicState,
     multipart::{self, MultipartLimits},
-    public,
+    public_for_test,
     upload::UploadError,
 };
 
@@ -313,7 +313,7 @@ async fn filename_bytes_and_rfc5987_and_header_rejections(pool: PgPool) {
     );
 
     // End-to-end POST / rejects non-UTF-8 filename with 400 and leaks no raw bytes.
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -612,7 +612,7 @@ async fn cancel_while_db_lock_held_does_not_publish(pool: PgPool) {
         .unwrap();
 
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-    let app = public(state);
+    let app = public_for_test(state);
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_clone = Arc::clone(&cancelled);
 
@@ -674,7 +674,7 @@ async fn cancel_while_db_lock_held_does_not_publish(pool: PgPool) {
 async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
     let (state, _dir) = test_state(&pool, 1024, Retention::default());
 
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -695,7 +695,7 @@ async fn prohibited_extension_and_public_route_isolation(pool: PgPool) {
 
     // Public router still exposes none of the internal routes.
     for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -735,7 +735,7 @@ async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
         ("payload.class", mp4_bytes),
         ("payload.exe", mp4_bytes),
     ] {
-        let resp = public(state.clone())
+        let resp = public_for_test(state.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -773,7 +773,7 @@ async fn prohibited_extension_and_mismatch_skip_media_validation(pool: PgPool) {
 
     // Mismatched extension: valid PNG bytes named payload.txt must upload as attachment
     // WITHOUT decoding/persisting MediaFacts.
-    let resp = public(state.clone())
+    let resp = public_for_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
