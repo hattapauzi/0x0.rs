@@ -1,0 +1,1014 @@
+//! Staff file inspection and the preview/confirm path for moderation actions.
+//!
+//! A preview stores a single-use confirmation bound to the staff session, the typed request,
+//! its reason and a fingerprint of the affected rows. Apply takes, in order, the actor/session,
+//! confirmation, IP policy, digest (ascending bytes), link and generation locks, resolves the
+//! selection again and refuses to run unless the fingerprint is unchanged.
+
+use std::collections::HashMap;
+
+use sqlx::{
+    PgPool, Postgres, Row, Transaction,
+    postgres::PgRow,
+    types::chrono::{DateTime, Utc},
+};
+use uuid::Uuid;
+
+use super::{
+    Permission, Principal, StaffError,
+    audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
+    sessions,
+};
+use crate::catalog::{
+    Attribution, Catalog, HoldDeadline, ModerationError, Outcome, attribution,
+    moderation::{self, RestoreStep, Verification},
+};
+
+/// Maximum explicit or network-resolved targets in one atomic batch.
+pub const MAX_SELECTION: usize = 100;
+/// Maximum rows returned in one inspection page, and aliases listed by one preview.
+pub const MAX_FILE_PAGE_LIMIT: u32 = 100;
+
+const CONFIRMATION_SECONDS: i32 = 300;
+/// Each pass verifies every generation it found it needs, so a few passes always settle.
+const APPLY_ATTEMPTS: usize = 8;
+
+/// Stored operation, reason, resolved hold and impact fingerprint.
+type StoredConfirmation = (String, String, Option<DateTime<Utc>>, Vec<u8>);
+
+/// Confirmable operations. Add a variant here to put another operation behind a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    RemoveLink,
+    Quarantine,
+    Ban,
+    SetHold,
+    Restore,
+}
+
+impl ActionKind {
+    const ALL: [Self; 5] = [
+        Self::RemoveLink,
+        Self::Quarantine,
+        Self::Ban,
+        Self::SetHold,
+        Self::Restore,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoveLink => "remove_link",
+            Self::Quarantine => "quarantine",
+            Self::Ban => "ban",
+            Self::SetHold => "set_hold",
+            Self::Restore => "restore",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    /// The restriction a network selection skips because the link already carries it.
+    const fn restriction_kind(self) -> Option<&'static str> {
+        match self {
+            Self::RemoveLink => Some("link_remove"),
+            Self::Quarantine => Some("quarantine"),
+            Self::Ban => Some("ban"),
+            Self::SetHold | Self::Restore => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Link or content subject IDs; restriction IDs for [`ActionKind::Restore`].
+    Ids(Vec<Uuid>),
+    /// Links attributed to a network ban.
+    Network(Uuid),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    kind: ActionKind,
+    selection: Selection,
+    hold: Option<HoldDeadline>,
+}
+
+impl Request {
+    pub fn new(
+        kind: ActionKind,
+        mut selection: Selection,
+        hold: Option<HoldDeadline>,
+    ) -> Result<Self, ActionError> {
+        match &mut selection {
+            Selection::Ids(ids) => {
+                if ids.is_empty() || ids.len() > MAX_SELECTION {
+                    return Err(ActionError::InvalidSelection);
+                }
+                ids.sort_unstable();
+                ids.dedup();
+            }
+            Selection::Network(_) if kind.restriction_kind().is_none() => {
+                return Err(ActionError::InvalidTarget);
+            }
+            Selection::Network(_) => {}
+        }
+        let hold_allowed = match kind {
+            ActionKind::Quarantine => true,
+            ActionKind::SetHold => hold.is_some(),
+            _ => hold.is_none(),
+        };
+        if !hold_allowed {
+            return Err(ActionError::InvalidTarget);
+        }
+        Ok(Self {
+            kind,
+            selection,
+            hold,
+        })
+    }
+
+    /// Canonical stored form: apply must present exactly the previewed request.
+    fn operation(&self) -> String {
+        let selection = match &self.selection {
+            Selection::Ids(ids) => {
+                let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+                format!("ids:{}", ids.join(","))
+            }
+            Selection::Network(id) => format!("network:{id}"),
+        };
+        let hold = match self.hold {
+            None => "none".to_owned(),
+            Some(HoldDeadline::At(at)) => format!("at:{}", at.timestamp_micros()),
+            Some(HoldDeadline::DurationSeconds(secs)) => format!("seconds:{secs}"),
+        };
+        format!("{} {selection} {hold}", self.kind.as_str())
+    }
+
+    fn is_bulk(&self) -> bool {
+        match &self.selection {
+            Selection::Ids(ids) => ids.len() > 1,
+            Selection::Network(_) => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionError {
+    InvalidSelection,
+    InvalidTarget,
+    NothingSelected,
+    ConsentRequired,
+    /// The request or reason differs from the previewed one.
+    Mismatch,
+    /// Unknown, expired, used or foreign confirmation, or the impact changed.
+    Stale,
+    Moderation(ModerationError),
+}
+
+impl From<ModerationError> for ActionError {
+    fn from(err: ModerationError) -> Self {
+        Self::Moderation(err)
+    }
+}
+
+impl From<StaffError> for ActionError {
+    fn from(err: StaffError) -> Self {
+        Self::Moderation(err.into())
+    }
+}
+
+impl From<sqlx::Error> for ActionError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Moderation(err.into())
+    }
+}
+
+impl From<crate::catalog::Error> for ActionError {
+    fn from(err: crate::catalog::Error) -> Self {
+        Self::Moderation(err.into())
+    }
+}
+
+/// A link as shown to staff; never carries digests or storage identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alias {
+    pub subject: Uuid,
+    pub content_subject: Uuid,
+    pub id: String,
+    pub extension: String,
+    pub canonical_name: String,
+    pub state: String,
+    pub restricted: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn alias(row: &PgRow) -> Alias {
+    Alias {
+        subject: row.get("subject_id"),
+        content_subject: row.get("content_subject"),
+        id: row.get("id"),
+        extension: row.get("extension"),
+        canonical_name: row.get("canonical_name"),
+        state: row.get("state"),
+        restricted: row.get("restricted"),
+        expires_at: row.get("expires_at"),
+    }
+}
+
+/// What a previewed action would touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Affected {
+    /// Link, content or restriction IDs the batch will act on.
+    pub targets: Vec<Uuid>,
+    /// First [`MAX_FILE_PAGE_LIMIT`] affected aliases.
+    pub aliases: Vec<Alias>,
+    pub alias_count: i64,
+    /// The network selection holds more links than one batch.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deadlines {
+    /// Exact hold this action requests.
+    pub hold_until: Option<DateTime<Utc>>,
+    /// Holds currently protecting each affected content subject.
+    pub content: Vec<(Uuid, Option<DateTime<Utc>>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Impact {
+    pub confirmation: Uuid,
+    pub expires_at: DateTime<Utc>,
+    pub affected: Affected,
+    pub scope: &'static str,
+    pub reversible: bool,
+    /// Lasts until explicitly lifted.
+    pub permanent: bool,
+    pub rename_bypass: bool,
+    pub irreversible: Vec<&'static str>,
+    pub deadlines: Deadlines,
+    pub future_uploads: &'static str,
+    pub requires_bulk_consent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Target {
+    // Field order makes batches run in digest order.
+    digest: [u8; 32],
+    link_id: Option<String>,
+    subject: Uuid,
+}
+
+struct Selected {
+    targets: Vec<Target>,
+    more: bool,
+}
+
+/// Locked, re-resolved state of a request.
+struct Locked {
+    selected: Selected,
+    digests: Vec<Vec<u8>>,
+    /// Affected links are these IDs plus every alias of `alias_digests`.
+    link_ids: Vec<String>,
+    alias_digests: Vec<Vec<u8>>,
+    fingerprint: Vec<u8>,
+}
+
+fn digest_of(bytes: Vec<u8>) -> Result<[u8; 32], ModerationError> {
+    bytes.try_into().map_err(|_| ModerationError::Integrity)
+}
+
+async fn resolve(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &Request,
+    attribution_days: u32,
+) -> Result<Selected, ActionError> {
+    let mut targets = Vec::new();
+    let mut more = false;
+    match (&request.selection, request.kind) {
+        (Selection::Network(ban_id), kind) => {
+            let restriction = kind.restriction_kind().ok_or(ActionError::InvalidTarget)?;
+            let now = clock(tx).await?;
+            let mut links = attribution::network_selection_tx(
+                tx,
+                *ban_id,
+                restriction,
+                attribution_days,
+                now,
+                MAX_SELECTION as i64 + 1,
+            )
+            .await?
+            .ok_or(ModerationError::NotFound)?;
+            more = links.len() > MAX_SELECTION;
+            links.truncate(MAX_SELECTION);
+            for link in links {
+                let (subject, link_id) = if kind == ActionKind::RemoveLink {
+                    (link.link_subject, Some(link.link_id))
+                } else {
+                    (link.content_subject, None)
+                };
+                targets.push(Target {
+                    digest: digest_of(link.digest)?,
+                    link_id,
+                    subject,
+                });
+            }
+        }
+        (Selection::Ids(ids), ActionKind::RemoveLink) => {
+            let rows: Vec<(Vec<u8>, String, Uuid)> = sqlx::query_as(
+                "SELECT digest, id, subject_id FROM fhost.links WHERE subject_id = ANY($1)",
+            )
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await?;
+            if rows.len() != ids.len() {
+                return Err(ModerationError::NotFound.into());
+            }
+            for (digest, link_id, subject) in rows {
+                targets.push(Target {
+                    digest: digest_of(digest)?,
+                    link_id: Some(link_id),
+                    subject,
+                });
+            }
+        }
+        (Selection::Ids(ids), ActionKind::Restore) => {
+            let rows: Vec<(Vec<u8>, Option<String>, Uuid)> = sqlx::query_as(
+                "SELECT digest, link_id, id FROM fhost.restrictions WHERE id = ANY($1)",
+            )
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await?;
+            if rows.len() != ids.len() {
+                return Err(ModerationError::NotFound.into());
+            }
+            for (digest, link_id, subject) in rows {
+                targets.push(Target {
+                    digest: digest_of(digest)?,
+                    link_id,
+                    subject,
+                });
+            }
+        }
+        (Selection::Ids(ids), _) => {
+            for id in ids {
+                let (digest, subject) =
+                    moderation::resolve_digest_subject_unlocked(tx, *id).await?;
+                targets.push(Target {
+                    digest,
+                    link_id: None,
+                    subject,
+                });
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        return Err(ActionError::NothingSelected);
+    }
+    Ok(Selected { targets, more })
+}
+
+async fn clock(tx: &mut Transaction<'_, Postgres>) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// Takes the digest, link and generation locks, then resolves and checks the selection again.
+/// The caller already holds the actor, confirmation and IP policy locks.
+async fn lock_impact(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &Request,
+    attribution_days: u32,
+) -> Result<Locked, ActionError> {
+    let observed = resolve(tx, request, attribution_days).await?;
+    let mut ordered: Vec<[u8; 32]> = observed.targets.iter().map(|t| t.digest).collect();
+    ordered.dedup();
+    for digest in &ordered {
+        moderation::lock_digest_mod(tx, *digest).await?;
+    }
+    let digests: Vec<Vec<u8>> = ordered.iter().map(|d| d.to_vec()).collect();
+    sqlx::query("SELECT id FROM fhost.links WHERE digest = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&digests)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "SELECT g.generation FROM fhost.payloads p
+         JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+         WHERE p.digest = ANY($1)
+         ORDER BY p.digest FOR UPDATE OF g",
+    )
+    .bind(&digests)
+    .execute(&mut **tx)
+    .await?;
+
+    let selected = resolve(tx, request, attribution_days).await?;
+    if selected
+        .targets
+        .iter()
+        .any(|t| !ordered.contains(&t.digest))
+    {
+        return Err(ActionError::Stale);
+    }
+    check_preconditions(tx, request, &digests).await?;
+
+    let (mut link_ids, mut alias_digests) = (Vec::new(), Vec::new());
+    for target in &selected.targets {
+        match &target.link_id {
+            Some(id) => link_ids.push(id.clone()),
+            None => alias_digests.push(target.digest.to_vec()),
+        }
+    }
+    let subjects: Vec<Uuid> = selected.targets.iter().map(|t| t.subject).collect();
+    let now = clock(tx).await?;
+    let fingerprint: Vec<u8> = sqlx::query_scalar(
+        "SELECT sha256(convert_to(COALESCE(string_agg(line, ';' ORDER BY line COLLATE \"C\"), ''), 'UTF8'))
+         FROM (
+             SELECT concat_ws('|', 'payload', p.subject_id, p.blocked, p.purge_pending,
+                              g.generation, extract(epoch FROM g.hold_until)) AS line
+             FROM fhost.payloads p
+             LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+                  AND g.state = 'present' AND g.zone = 'ordinary'
+             WHERE p.digest = ANY($1)
+             UNION ALL
+             SELECT concat_ws('|', 'link', subject_id, state, restricted,
+                              extract(epoch FROM expires_at),
+                              expires_at IS NULL OR expires_at > $4)
+             FROM fhost.links
+             WHERE id = ANY($2) OR digest = ANY($3)
+             UNION ALL
+             SELECT concat_ws('|', 'restriction', id)
+             FROM fhost.restrictions
+             WHERE lifted_at IS NULL
+               AND (link_id = ANY($2) OR (scope = 'digest' AND digest = ANY($1)) OR digest = ANY($3))
+             UNION ALL
+             SELECT concat_ws('|', 'target', target) FROM unnest($5::uuid[]) AS target
+         ) AS impact",
+    )
+    .bind(&digests)
+    .bind(&link_ids)
+    .bind(&alias_digests)
+    .bind(now)
+    .bind(&subjects)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(Locked {
+        selected,
+        digests,
+        link_ids,
+        alias_digests,
+        fingerprint,
+    })
+}
+
+async fn check_preconditions(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &Request,
+    digests: &[Vec<u8>],
+) -> Result<(), ActionError> {
+    if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
+        let rows: Vec<(bool, String, bool)> = sqlx::query_as(
+            "SELECT r.lifted_at IS NOT NULL, r.source, r.scope = 'digest' AND p.purge_pending
+             FROM fhost.restrictions r JOIN fhost.payloads p ON p.digest = r.digest
+             WHERE r.id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (lifted, source, purging) in rows {
+            if lifted {
+                return Err(ModerationError::Conflict.into());
+            }
+            if source != "manual" {
+                return Err(ModerationError::Forbidden.into());
+            }
+            if purging {
+                return Err(ModerationError::PurgePending.into());
+            }
+        }
+    }
+    if request.hold.is_some() {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM fhost.payloads p
+             JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+             WHERE p.digest = ANY($1) AND g.state = 'present' AND g.zone = 'ordinary'",
+        )
+        .bind(digests)
+        .fetch_one(&mut **tx)
+        .await?;
+        if present != digests.len() as i64 {
+            return Err(ModerationError::NoPresentGeneration.into());
+        }
+    }
+    Ok(())
+}
+
+async fn moderator_tx<'a>(
+    pool: &'a PgPool,
+    principal: &Principal,
+) -> Result<Transaction<'a, Postgres>, StaffError> {
+    principal.require(Permission::Moderate)?;
+    let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
+    let (role, _) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
+    if !role.allows(Permission::Moderate) {
+        return Err(StaffError::Forbidden);
+    }
+    Ok(tx)
+}
+
+async fn lock_network_policy(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM fhost.network_policy WHERE id = 1 FOR SHARE")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn audit_attribution(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    subject: Uuid,
+) -> Result<(), StaffError> {
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(principal.account_id()),
+            subject,
+            AuditAction::AttributionRead,
+            AuditReason::Investigation,
+        ),
+    )
+    .await
+}
+
+/// Reports the impact of `request` and stores a five-minute single-use confirmation for it.
+pub async fn preview(
+    catalog: &Catalog,
+    principal: &Principal,
+    request: &Request,
+    reason: AuditReason,
+    attribution_days: u32,
+) -> Result<Impact, ActionError> {
+    let mut tx = moderator_tx(catalog.pool(), principal).await?;
+    sqlx::query(
+        "DELETE FROM fhost.action_confirmations WHERE id IN (
+             SELECT id FROM fhost.action_confirmations
+             WHERE expires_at <= clock_timestamp()
+             LIMIT 100 FOR UPDATE SKIP LOCKED
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    lock_network_policy(&mut tx).await?;
+    let locked = lock_impact(&mut tx, request, attribution_days).await?;
+
+    let now = clock(&mut tx).await?;
+    let hold_until = request
+        .hold
+        .map(|deadline| moderation::resolve_hold_timestamp(deadline, now))
+        .transpose()?;
+
+    let rows = sqlx::query(
+        "SELECT l.subject_id, p.subject_id AS content_subject, l.id, l.extension,
+                l.canonical_name, l.state, l.restricted, l.expires_at, count(*) OVER () AS total
+         FROM fhost.links l JOIN fhost.payloads p ON p.digest = l.digest
+         WHERE l.id = ANY($1) OR l.digest = ANY($2)
+         ORDER BY l.subject_id
+         LIMIT $3",
+    )
+    .bind(&locked.link_ids)
+    .bind(&locked.alias_digests)
+    .bind(i64::from(MAX_FILE_PAGE_LIMIT))
+    .fetch_all(&mut *tx)
+    .await?;
+    let alias_count = rows.first().map_or(0, |row| row.get("total"));
+    let content: Vec<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT p.subject_id, g.hold_until
+         FROM fhost.payloads p
+         LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+              AND g.state = 'present' AND g.zone = 'ordinary'
+         WHERE p.digest = ANY($1)
+         ORDER BY p.subject_id",
+    )
+    .bind(&locked.digests)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if let Selection::Network(ban_id) = request.selection {
+        audit_attribution(&mut tx, principal, ban_id).await?;
+    }
+
+    let confirmation = Uuid::new_v4();
+    let expires_at: DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO fhost.action_confirmations
+             (id, account_id, session_id, operation, reason, hold_until, impact_hash,
+              created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8 + make_interval(secs => $9))
+         RETURNING expires_at",
+    )
+    .bind(confirmation)
+    .bind(principal.account_id())
+    .bind(principal.session_id())
+    .bind(request.operation())
+    .bind(reason.as_str())
+    .bind(hold_until)
+    .bind(&locked.fingerprint)
+    .bind(now)
+    .bind(f64::from(CONFIRMATION_SECONDS))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let held = hold_until.is_some();
+    let (scope, reversible, permanent, rename_bypass, irreversible, future_uploads) =
+        match request.kind {
+            ActionKind::RemoveLink => (
+                "link",
+                true,
+                true,
+                true,
+                vec!["expired_links_are_not_revived"],
+                "same_name_and_bytes_blocked",
+            ),
+            ActionKind::Quarantine | ActionKind::Ban => {
+                let mut irreversible = vec!["link_expiry_continues"];
+                if held {
+                    irreversible.push("hold_cannot_be_shortened");
+                }
+                (
+                    "digest",
+                    true,
+                    true,
+                    false,
+                    irreversible,
+                    "identical_bytes_blocked",
+                )
+            }
+            ActionKind::SetHold => (
+                "digest",
+                false,
+                false,
+                false,
+                vec!["hold_cannot_be_shortened"],
+                "unchanged",
+            ),
+            ActionKind::Restore => (
+                "restriction",
+                true,
+                false,
+                false,
+                vec!["expired_links_are_not_revived"],
+                "allowed_unless_other_restrictions_remain",
+            ),
+        };
+
+    Ok(Impact {
+        confirmation,
+        expires_at,
+        affected: Affected {
+            targets: locked.selected.targets.iter().map(|t| t.subject).collect(),
+            aliases: rows.iter().map(alias).collect(),
+            alias_count,
+            more: locked.selected.more,
+        },
+        scope,
+        reversible,
+        permanent,
+        rename_bypass,
+        irreversible,
+        deadlines: Deadlines {
+            hold_until,
+            content,
+        },
+        future_uploads,
+        requires_bulk_consent: request.is_bulk(),
+    })
+}
+
+/// Applies a previewed request atomically, consuming its confirmation.
+pub async fn apply(
+    catalog: &Catalog,
+    principal: &Principal,
+    request: &Request,
+    reason: AuditReason,
+    confirmation: Uuid,
+    confirm_bulk: bool,
+    attribution_days: u32,
+) -> Result<Vec<Outcome>, ActionError> {
+    let mut verified: Vec<Verification> = Vec::new();
+    for _ in 0..APPLY_ATTEMPTS {
+        let mut tx = moderator_tx(catalog.pool(), principal).await?;
+        let found: Option<StoredConfirmation> = sqlx::query_as(
+            "SELECT operation, reason, hold_until, impact_hash
+             FROM fhost.action_confirmations
+             WHERE id = $1 AND account_id = $2 AND session_id = $3 AND consumed_at IS NULL
+             FOR UPDATE",
+        )
+        .bind(confirmation)
+        .bind(principal.account_id())
+        .bind(principal.session_id())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((operation, stored_reason, hold_until, impact_hash)) = found else {
+            return Err(ActionError::Stale);
+        };
+        // Read the clock only once the row lock is held.
+        let expired: bool = sqlx::query_scalar(
+            "SELECT expires_at <= clock_timestamp() FROM fhost.action_confirmations WHERE id = $1",
+        )
+        .bind(confirmation)
+        .fetch_one(&mut *tx)
+        .await?;
+        if expired {
+            return Err(ActionError::Stale);
+        }
+        if operation != request.operation() || stored_reason != reason.as_str() {
+            return Err(ActionError::Mismatch);
+        }
+        if request.is_bulk() && !confirm_bulk {
+            return Err(ActionError::ConsentRequired);
+        }
+
+        lock_network_policy(&mut tx).await?;
+        // A target that vanished or changed state since the preview means a fresh preview.
+        let locked = match lock_impact(&mut tx, request, attribution_days).await {
+            Err(
+                ActionError::NothingSelected
+                | ActionError::Moderation(
+                    ModerationError::NotFound
+                    | ModerationError::Conflict
+                    | ModerationError::NoPresentGeneration
+                    | ModerationError::PurgePending,
+                ),
+            ) => return Err(ActionError::Stale),
+            other => other?,
+        };
+        if locked.fingerprint != impact_hash {
+            return Err(ActionError::Stale);
+        }
+
+        let now = clock(&mut tx).await?;
+        if hold_until.is_some_and(|deadline| deadline <= now) {
+            return Err(ActionError::Stale);
+        }
+        let hold = hold_until.map(HoldDeadline::At);
+        let actor = principal.account_id();
+        let mut outcomes = Vec::with_capacity(locked.selected.targets.len());
+        let mut needed = Vec::new();
+        for target in &locked.selected.targets {
+            let Target {
+                digest, subject, ..
+            } = *target;
+            let outcome = match request.kind {
+                ActionKind::RemoveLink => {
+                    moderation::remove_link_tx(&mut tx, actor, digest, subject, reason, now).await?
+                }
+                ActionKind::Quarantine => {
+                    moderation::quarantine_tx(&mut tx, actor, digest, subject, reason, hold, now)
+                        .await?
+                }
+                ActionKind::Ban => {
+                    moderation::ban_tx(&mut tx, actor, digest, subject, reason, now).await?
+                }
+                ActionKind::SetHold => {
+                    let deadline = hold.ok_or(ActionError::InvalidTarget)?;
+                    moderation::set_hold_tx(&mut tx, actor, digest, subject, deadline, reason, now)
+                        .await?
+                }
+                ActionKind::Restore => {
+                    match moderation::restore_tx(&mut tx, actor, subject, digest, reason, &verified)
+                        .await?
+                    {
+                        RestoreStep::Verify(verification) => {
+                            needed.push(verification);
+                            continue;
+                        }
+                        RestoreStep::Done(outcome) => outcome,
+                    }
+                }
+            };
+            outcomes.push(outcome);
+        }
+
+        if !needed.is_empty() {
+            // Release all SQL locks, including the confirmation, before touching storage.
+            tx.rollback().await?;
+            needed.sort_unstable();
+            needed.dedup();
+            for verification in needed {
+                catalog.verify_generation_for_restore(verification).await?;
+                verified.push(verification);
+            }
+            continue;
+        }
+
+        sqlx::query(
+            "UPDATE fhost.action_confirmations SET consumed_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(confirmation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(outcomes);
+    }
+    Err(ModerationError::Conflict.into())
+}
+
+/// One content subject as listed to staff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSummary {
+    pub subject: Uuid,
+    pub size: Option<i64>,
+    pub kind: Option<String>,
+    pub blocked: bool,
+    /// An ordinary generation is present.
+    pub stored: bool,
+    pub hold_until: Option<DateTime<Utc>>,
+    pub link_count: i64,
+    pub restriction_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePage {
+    pub files: Vec<FileSummary>,
+    pub next_after: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestrictionSummary {
+    pub id: Uuid,
+    pub scope: String,
+    pub source: String,
+    pub kind: String,
+    pub link_subject: Option<Uuid>,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDetail {
+    pub file: FileSummary,
+    /// One page of aliases with attribution, masked once outside the window.
+    pub links: Vec<(Alias, Option<Attribution>)>,
+    /// Active digest restrictions plus those of the listed links.
+    pub restrictions: Vec<RestrictionSummary>,
+    pub next_after: Option<Uuid>,
+}
+
+const SUMMARY_SQL: &str = "
+    SELECT p.subject_id, p.size, p.kind, p.blocked, g.generation IS NOT NULL AS stored,
+           g.hold_until,
+           (SELECT count(*) FROM fhost.links l WHERE l.digest = p.digest) AS link_count,
+           (SELECT count(*) FROM fhost.restrictions r
+             WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count
+    FROM fhost.payloads p
+    LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+         AND g.state = 'present' AND g.zone = 'ordinary'";
+
+fn summary(row: &PgRow) -> FileSummary {
+    FileSummary {
+        subject: row.get("subject_id"),
+        size: row.get("size"),
+        kind: row.get("kind"),
+        blocked: row.get("blocked"),
+        stored: row.get("stored"),
+        hold_until: row.get("hold_until"),
+        link_count: row.get("link_count"),
+        restriction_count: row.get("restriction_count"),
+    }
+}
+
+/// Keyset page of content subjects.
+pub async fn list_files(
+    pool: &PgPool,
+    principal: &Principal,
+    after: Option<Uuid>,
+    limit: u32,
+) -> Result<FilePage, StaffError> {
+    if limit == 0 || limit > MAX_FILE_PAGE_LIMIT {
+        return Err(StaffError::InvalidInput);
+    }
+    let mut tx = moderator_tx(pool, principal).await?;
+    let rows = sqlx::query(&format!(
+        "{SUMMARY_SQL} WHERE $1::uuid IS NULL OR p.subject_id > $1 ORDER BY p.subject_id LIMIT $2"
+    ))
+    .bind(after)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+
+    let has_more = rows.len() > limit as usize;
+    let files: Vec<FileSummary> = rows.iter().take(limit as usize).map(summary).collect();
+    let next_after = files.last().filter(|_| has_more).map(|f| f.subject);
+    Ok(FilePage { files, next_after })
+}
+
+/// Inspects a content or link subject. Disclosing attribution is audited in the same transaction.
+pub async fn get_file(
+    pool: &PgPool,
+    principal: &Principal,
+    subject: Uuid,
+    after: Option<Uuid>,
+    limit: u32,
+    attribution_days: u32,
+) -> Result<FileDetail, StaffError> {
+    if limit == 0 || limit > MAX_FILE_PAGE_LIMIT {
+        return Err(StaffError::InvalidInput);
+    }
+    let unavailable = |_: sqlx::Error| StaffError::Unavailable;
+    let mut tx = moderator_tx(pool, principal).await?;
+    let digest: Vec<u8> = sqlx::query_scalar(
+        "SELECT digest FROM fhost.payloads WHERE subject_id = $1
+         UNION ALL
+         SELECT digest FROM fhost.links WHERE subject_id = $1
+         LIMIT 1",
+    )
+    .bind(subject)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(StaffError::NotFound)?;
+
+    let file = sqlx::query(&format!("{SUMMARY_SQL} WHERE p.digest = $1"))
+        .bind(&digest)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    let file = summary(&file);
+
+    let rows = sqlx::query(
+        "SELECT subject_id, $1::uuid AS content_subject, id, extension, canonical_name, state,
+                restricted, expires_at
+         FROM fhost.links
+         WHERE digest = $2 AND ($3::uuid IS NULL OR subject_id > $3)
+         ORDER BY subject_id
+         LIMIT $4",
+    )
+    .bind(file.subject)
+    .bind(&digest)
+    .bind(after)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    let has_more = rows.len() > limit as usize;
+    let aliases: Vec<Alias> = rows.iter().take(limit as usize).map(alias).collect();
+    let next_after = aliases.last().filter(|_| has_more).map(|a| a.subject);
+    let link_ids: Vec<String> = aliases.iter().map(|a| a.id.clone()).collect();
+
+    let restrictions = sqlx::query(
+        "SELECT r.id, r.scope, r.source, r.kind, l.subject_id AS link_subject, r.reason,
+                r.created_at
+         FROM fhost.restrictions r
+         LEFT JOIN fhost.links l ON l.id = r.link_id
+         WHERE r.digest = $1 AND r.lifted_at IS NULL
+           AND (r.scope = 'digest' OR r.link_id = ANY($2))
+         ORDER BY r.created_at, r.id",
+    )
+    .bind(&digest)
+    .bind(&link_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .iter()
+    .map(|row| RestrictionSummary {
+        id: row.get("id"),
+        scope: row.get("scope"),
+        source: row.get("source"),
+        kind: row.get("kind"),
+        link_subject: row.get("link_subject"),
+        reason: row.get("reason"),
+        created_at: row.get("created_at"),
+    })
+    .collect();
+
+    let now = clock(&mut tx).await.map_err(unavailable)?;
+    let mut attributed: HashMap<String, Attribution> =
+        attribution::link_attribution_tx(&mut tx, &link_ids, attribution_days, now)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+    if !attributed.is_empty() {
+        audit_attribution(&mut tx, principal, file.subject).await?;
+    }
+    tx.commit().await.map_err(unavailable)?;
+
+    let links = aliases
+        .into_iter()
+        .map(|a| {
+            let creator = attributed.remove(&a.id);
+            (a, creator)
+        })
+        .collect();
+    Ok(FileDetail {
+        file,
+        links,
+        restrictions,
+        next_after,
+    })
+}

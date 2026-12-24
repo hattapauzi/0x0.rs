@@ -163,7 +163,7 @@ fn validate_hold_pre(deadline: HoldDeadline) -> Result<(), ModerationError> {
     Ok(())
 }
 
-fn resolve_hold_timestamp(
+pub(crate) fn resolve_hold_timestamp(
     deadline: HoldDeadline,
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, ModerationError> {
@@ -190,7 +190,7 @@ fn resolve_hold_timestamp(
     Ok(target)
 }
 
-async fn resolve_digest_subject_unlocked(
+pub(crate) async fn resolve_digest_subject_unlocked(
     tx: &mut Transaction<'_, Postgres>,
     subject_id: Uuid,
 ) -> Result<([u8; 32], Uuid), ModerationError> {
@@ -218,7 +218,7 @@ async fn resolve_digest_subject_unlocked(
     Ok((digest, payload_subject_id))
 }
 
-async fn lock_digest_mod(
+pub(crate) async fn lock_digest_mod(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
 ) -> Result<(), ModerationError> {
@@ -446,6 +446,491 @@ async fn check_generation_facts_tx(
     Ok(())
 }
 
+/// Restricts one link. The caller holds the digest lock and has revalidated the actor.
+pub(crate) async fn remove_link_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let link_row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, canonical_name, extension
+         FROM fhost.links
+         WHERE subject_id = $1 AND digest = $2
+         FOR UPDATE",
+    )
+    .bind(subject_id)
+    .bind(digest.as_slice())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((link_id, canonical_name, extension)) = link_row else {
+        return Err(ModerationError::NotFound);
+    };
+
+    // Mark elapsed link expired while keeping its restriction scope active.
+    sqlx::query(
+        "UPDATE fhost.links
+         SET state = 'expired'
+         WHERE id = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
+    )
+    .bind(&link_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let new_id = Uuid::new_v4();
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO fhost.restrictions (
+             id, scope, source, kind, digest, link_id, canonical_name, extension,
+             reason, created_by_kind, created_by, created_at
+         )
+         VALUES ($1, 'link', 'manual', 'link_remove', $2, $3, $4, $5, $6, 'staff', $7, $8)
+         ON CONFLICT (link_id, kind) WHERE lifted_at IS NULL AND scope = 'link'
+         DO NOTHING
+         RETURNING id",
+    )
+    .bind(new_id)
+    .bind(digest.as_slice())
+    .bind(&link_id)
+    .bind(&canonical_name)
+    .bind(&extension)
+    .bind(reason.as_str())
+    .bind(actor_id)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let (restriction_id, changed) = if let Some(id) = inserted {
+        (id, true)
+    } else {
+        let existing: Uuid = sqlx::query_scalar(
+            "SELECT id FROM fhost.restrictions
+             WHERE link_id = $1 AND scope = 'link' AND kind = 'link_remove' AND lifted_at IS NULL",
+        )
+        .bind(&link_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        (existing, false)
+    };
+
+    let link_restricted = recompute_link_restricted_tx(tx, &link_id).await?;
+    let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
+    let hold_until = current_hold_tx(tx, digest).await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    if changed {
+        audit::append(
+            tx,
+            AuditEvent::new(
+                AuditActor::Staff(actor_id),
+                subject_id,
+                AuditAction::LinkRemove,
+                reason,
+            ),
+        )
+        .await?;
+    }
+
+    Ok(Outcome {
+        subject_id,
+        restriction_id: Some(restriction_id),
+        link_restricted: Some(link_restricted),
+        digest_blocked,
+        hold_until,
+        visible_links_remaining,
+    })
+}
+
+/// Quarantines a digest. The caller holds the digest lock and has revalidated the actor.
+pub(crate) async fn quarantine_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    hold: Option<HoldDeadline>,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let mut hold_changed = false;
+    let hold_until = if let Some(deadline) = hold {
+        let requested = resolve_hold_timestamp(deadline, now)?;
+        let (resulting_hold, changed) = apply_hold_tx(tx, digest, requested).await?;
+        hold_changed = changed;
+        Some(resulting_hold)
+    } else {
+        current_hold_tx(tx, digest).await?
+    };
+
+    let (restriction_id, inserted) =
+        insert_digest_restriction_tx(tx, "quarantine", digest, reason, actor_id, now).await?;
+
+    let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    if inserted || hold_changed {
+        audit::append(
+            tx,
+            AuditEvent::new(
+                AuditActor::Staff(actor_id),
+                payload_subject_id,
+                AuditAction::ContentQuarantine,
+                reason,
+            ),
+        )
+        .await?;
+    }
+
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: Some(restriction_id),
+        link_restricted: None,
+        digest_blocked,
+        hold_until,
+        visible_links_remaining,
+    })
+}
+
+/// Bans a digest. The caller holds the digest lock and has revalidated the actor.
+pub(crate) async fn ban_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let (restriction_id, inserted) =
+        insert_digest_restriction_tx(tx, "ban", digest, reason, actor_id, now).await?;
+
+    let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
+    let hold_until = current_hold_tx(tx, digest).await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    if inserted {
+        audit::append(
+            tx,
+            AuditEvent::new(
+                AuditActor::Staff(actor_id),
+                payload_subject_id,
+                AuditAction::ContentBan,
+                reason,
+            ),
+        )
+        .await?;
+    }
+
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: Some(restriction_id),
+        link_restricted: None,
+        digest_blocked,
+        hold_until,
+        visible_links_remaining,
+    })
+}
+
+/// Extends the investigation hold. The caller holds the digest lock and has revalidated the actor.
+pub(crate) async fn set_hold_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    deadline: HoldDeadline,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let requested = resolve_hold_timestamp(deadline, now)?;
+    let (hold_until, _) = apply_hold_tx(tx, digest, requested).await?;
+
+    let digest_blocked: bool =
+        sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE digest = $1")
+            .bind(digest.as_slice())
+            .fetch_one(&mut **tx)
+            .await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(actor_id),
+            payload_subject_id,
+            AuditAction::HoldSet,
+            reason,
+        ),
+    )
+    .await?;
+
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: None,
+        link_restricted: None,
+        digest_blocked,
+        hold_until: Some(hold_until),
+        visible_links_remaining,
+    })
+}
+
+/// Generation identity, size and digest that restore must verify in storage.
+pub(crate) type Verification = (Uuid, u64, [u8; 32]);
+
+pub(crate) enum RestoreStep {
+    /// Nothing was changed; roll back, verify outside SQL locks and run again.
+    Verify(Verification),
+    Done(Outcome),
+}
+
+/// Lifts one restriction. The caller holds the digest lock and has revalidated the actor.
+pub(crate) async fn restore_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    restriction_id: Uuid,
+    digest: [u8; 32],
+    reason: AuditReason,
+    verified: &[Verification],
+) -> Result<RestoreStep, ModerationError> {
+    let r_row = sqlx::query(
+        "SELECT r.scope, r.source, r.link_id, r.lifted_at,
+                p.subject_id AS payload_subject_id,
+                p.generation AS payload_generation,
+                p.size AS payload_size,
+                p.kind AS payload_kind,
+                p.blocked AS payload_blocked
+         FROM fhost.restrictions r
+         JOIN fhost.payloads p ON p.digest = r.digest
+         WHERE r.id = $1 AND r.digest = $2
+         FOR UPDATE OF r",
+    )
+    .bind(restriction_id)
+    .bind(digest.as_slice())
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(r_row) = r_row else {
+        return Err(ModerationError::NotFound);
+    };
+
+    let scope: String = r_row.get("scope");
+    let source: String = r_row.get("source");
+    let link_id: Option<String> = r_row.get("link_id");
+    let lifted_at: Option<DateTime<Utc>> = r_row.get("lifted_at");
+    let payload_subject_id: Uuid = r_row.get("payload_subject_id");
+    let payload_generation: Option<Uuid> = r_row.get("payload_generation");
+    let payload_size: Option<i64> = r_row.get("payload_size");
+    let payload_kind: Option<String> = r_row.get("payload_kind");
+    let payload_blocked: bool = r_row.get("payload_blocked");
+
+    if lifted_at.is_some() {
+        return Err(ModerationError::Conflict);
+    }
+    if source != "manual" {
+        return Err(ModerationError::Forbidden);
+    }
+    if scope == "digest" && has_pending_purge_tx(tx, digest).await? {
+        return Err(ModerationError::PurgePending);
+    }
+
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?;
+
+    // Lock link rows before generation row to respect lock order.
+    let (audit_subject_id, any_unblocked_unexpired_link) = if scope == "link" {
+        let target_link_id = link_id.as_deref().ok_or(ModerationError::Integrity)?;
+        let link_row = sqlx::query(
+            "SELECT subject_id, state, expires_at
+             FROM fhost.links
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(target_link_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(ModerationError::Integrity)?;
+
+        let link_subject_id: Uuid = link_row.get("subject_id");
+        let state: String = link_row.get("state");
+        let expires_at: Option<DateTime<Utc>> = link_row.get("expires_at");
+        let is_unexpired = state == "active" && expires_at.is_none_or(|exp| exp > now);
+
+        let other_link_restriction: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM fhost.restrictions r
+                 WHERE r.link_id = $1 AND r.scope = 'link' AND r.id <> $2 AND r.lifted_at IS NULL
+             )",
+        )
+        .bind(target_link_id)
+        .bind(restriction_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let any_digest_restriction: bool = payload_blocked
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                     SELECT 1 FROM fhost.restrictions r
+                     WHERE r.digest = $1 AND r.scope = 'digest' AND r.lifted_at IS NULL
+                 )",
+            )
+            .bind(digest.as_slice())
+            .fetch_one(&mut **tx)
+            .await?;
+
+        (
+            link_subject_id,
+            is_unexpired && !other_link_restriction && !any_digest_restriction,
+        )
+    } else {
+        let link_rows = sqlx::query(
+            "SELECT id, state, expires_at, restricted
+             FROM fhost.links
+             WHERE digest = $1
+             ORDER BY id
+             FOR UPDATE",
+        )
+        .bind(digest.as_slice())
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let other_digest_restriction: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM fhost.restrictions r
+                 WHERE r.digest = $1 AND r.scope = 'digest' AND r.id <> $2 AND r.lifted_at IS NULL
+             )",
+        )
+        .bind(digest.as_slice())
+        .bind(restriction_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let mut any_live_unrestricted = false;
+        if !other_digest_restriction {
+            for lr in link_rows {
+                let lid: String = lr.get("id");
+                let state: String = lr.get("state");
+                let expires_at: Option<DateTime<Utc>> = lr.get("expires_at");
+                let restricted_flag: bool = lr.get("restricted");
+                if state == "active" && expires_at.is_none_or(|exp| exp > now) && !restricted_flag {
+                    let active_link_r: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM fhost.restrictions r
+                             WHERE r.link_id = $1 AND r.scope = 'link' AND r.lifted_at IS NULL
+                         )",
+                    )
+                    .bind(&lid)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    if !active_link_r {
+                        any_live_unrestricted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        (payload_subject_id, any_live_unrestricted)
+    };
+
+    let present_gen: Option<(Uuid, i64)> = if let Some(gen_id) = payload_generation {
+        sqlx::query_as(
+            "SELECT generation, size
+             FROM fhost.generations
+             WHERE generation = $1 AND digest = $2 AND state = 'present' AND zone = 'ordinary'
+             FOR UPDATE",
+        )
+        .bind(gen_id)
+        .bind(digest.as_slice())
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        None
+    };
+
+    if any_unblocked_unexpired_link && let Some((gen_id, gen_size)) = present_gen {
+        let expected_size = u64::try_from(gen_size)
+            .ok()
+            .filter(|&s| s > 0 && payload_size == Some(gen_size))
+            .ok_or(ModerationError::Integrity)?;
+        check_generation_facts_tx(tx, gen_id, payload_kind.as_deref()).await?;
+
+        let needed = (gen_id, expected_size, digest);
+        if !verified.contains(&needed) {
+            return Ok(RestoreStep::Verify(needed));
+        }
+    }
+
+    // Mark elapsed links expired before removing the final restriction flag.
+    if scope == "link" {
+        let target_link_id = link_id.as_deref().ok_or(ModerationError::Integrity)?;
+        sqlx::query(
+            "UPDATE fhost.links
+             SET state = 'expired'
+             WHERE id = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
+        )
+        .bind(target_link_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE fhost.links
+             SET state = 'expired'
+             WHERE digest = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
+        )
+        .bind(digest.as_slice())
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    let updated = sqlx::query(
+        "UPDATE fhost.restrictions
+         SET lifted_by_kind = 'staff',
+             lifted_by = $2,
+             lifted_at = $3,
+             lift_reason = $4
+         WHERE id = $1 AND lifted_at IS NULL",
+    )
+    .bind(restriction_id)
+    .bind(actor_id)
+    .bind(now)
+    .bind(reason.as_str())
+    .execute(&mut **tx)
+    .await?;
+
+    if updated.rows_affected() != 1 {
+        return Err(ModerationError::Conflict);
+    }
+
+    let link_restricted = if let Some(target_link_id) = link_id.as_deref() {
+        Some(recompute_link_restricted_tx(tx, target_link_id).await?)
+    } else {
+        None
+    };
+    let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
+    let hold_until = current_hold_tx(tx, digest).await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(actor_id),
+            audit_subject_id,
+            AuditAction::RestrictionRestore,
+            reason,
+        ),
+    )
+    .await?;
+
+    Ok(RestoreStep::Done(Outcome {
+        subject_id: audit_subject_id,
+        restriction_id: Some(restriction_id),
+        link_restricted,
+        digest_blocked,
+        hold_until,
+        visible_links_remaining,
+    }))
+}
+
 impl Catalog {
     /// Applies a typed moderation action using opaque target IDs (`subject_id` or restriction UUID).
     ///
@@ -518,93 +1003,17 @@ impl Catalog {
             .fetch_one(&mut *tx)
             .await?;
 
-        let link_row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT id, canonical_name, extension
-             FROM fhost.links
-             WHERE subject_id = $1 AND digest = $2
-             FOR UPDATE",
-        )
-        .bind(subject_id)
-        .bind(digest.as_slice())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((link_id, canonical_name, extension)) = link_row else {
-            return Err(ModerationError::NotFound);
-        };
-
-        // Mark elapsed link expired while keeping its restriction scope active.
-        sqlx::query(
-            "UPDATE fhost.links
-             SET state = 'expired'
-             WHERE id = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
-        )
-        .bind(&link_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
-        let new_id = Uuid::new_v4();
-        let inserted: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO fhost.restrictions (
-                 id, scope, source, kind, digest, link_id, canonical_name, extension,
-                 reason, created_by_kind, created_by, created_at
-             )
-             VALUES ($1, 'link', 'manual', 'link_remove', $2, $3, $4, $5, $6, 'staff', $7, $8)
-             ON CONFLICT (link_id, kind) WHERE lifted_at IS NULL AND scope = 'link'
-             DO NOTHING
-             RETURNING id",
-        )
-        .bind(new_id)
-        .bind(digest.as_slice())
-        .bind(&link_id)
-        .bind(&canonical_name)
-        .bind(&extension)
-        .bind(reason.as_str())
-        .bind(principal.account_id())
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let (restriction_id, changed) = if let Some(id) = inserted {
-            (id, true)
-        } else {
-            let existing: Uuid = sqlx::query_scalar(
-                "SELECT id FROM fhost.restrictions
-                 WHERE link_id = $1 AND scope = 'link' AND kind = 'link_remove' AND lifted_at IS NULL",
-            )
-            .bind(&link_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            (existing, false)
-        };
-
-        let link_restricted = recompute_link_restricted_tx(&mut tx, &link_id).await?;
-        let digest_blocked = recompute_payload_blocked_tx(&mut tx, digest).await?;
-        let hold_until = current_hold_tx(&mut tx, digest).await?;
-        let visible_links_remaining = visible_links_remaining_tx(&mut tx, digest, now).await?;
-
-        if changed {
-            audit::append(
-                &mut tx,
-                AuditEvent::new(
-                    AuditActor::Staff(principal.account_id()),
-                    subject_id,
-                    AuditAction::LinkRemove,
-                    reason,
-                ),
-            )
-            .await?;
-        }
-
-        tx.commit().await?;
-        Ok(Outcome {
+        let outcome = remove_link_tx(
+            &mut tx,
+            principal.account_id(),
+            digest,
             subject_id,
-            restriction_id: Some(restriction_id),
-            link_restricted: Some(link_restricted),
-            digest_blocked,
-            hold_until,
-            visible_links_remaining,
-        })
+            reason,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     async fn apply_quarantine(
@@ -631,51 +1040,18 @@ impl Catalog {
             .fetch_one(&mut *tx)
             .await?;
 
-        let mut hold_changed = false;
-        let hold_until = if let Some(deadline) = hold {
-            let requested = resolve_hold_timestamp(deadline, now)?;
-            let (resulting_hold, changed) = apply_hold_tx(&mut tx, digest, requested).await?;
-            hold_changed = changed;
-            Some(resulting_hold)
-        } else {
-            current_hold_tx(&mut tx, digest).await?
-        };
-
-        let (restriction_id, inserted) = insert_digest_restriction_tx(
+        let outcome = quarantine_tx(
             &mut tx,
-            "quarantine",
-            digest,
-            reason,
             principal.account_id(),
+            digest,
+            payload_subject_id,
+            reason,
+            hold,
             now,
         )
         .await?;
-
-        let digest_blocked = recompute_payload_blocked_tx(&mut tx, digest).await?;
-        let visible_links_remaining = visible_links_remaining_tx(&mut tx, digest, now).await?;
-
-        if inserted || hold_changed {
-            audit::append(
-                &mut tx,
-                AuditEvent::new(
-                    AuditActor::Staff(principal.account_id()),
-                    payload_subject_id,
-                    AuditAction::ContentQuarantine,
-                    reason,
-                ),
-            )
-            .await?;
-        }
-
         tx.commit().await?;
-        Ok(Outcome {
-            subject_id: payload_subject_id,
-            restriction_id: Some(restriction_id),
-            link_restricted: None,
-            digest_blocked,
-            hold_until,
-            visible_links_remaining,
-        })
+        Ok(outcome)
     }
 
     async fn apply_ban(
@@ -697,42 +1073,17 @@ impl Catalog {
             .fetch_one(&mut *tx)
             .await?;
 
-        let (restriction_id, inserted) = insert_digest_restriction_tx(
+        let outcome = ban_tx(
             &mut tx,
-            "ban",
-            digest,
-            reason,
             principal.account_id(),
+            digest,
+            payload_subject_id,
+            reason,
             now,
         )
         .await?;
-
-        let digest_blocked = recompute_payload_blocked_tx(&mut tx, digest).await?;
-        let hold_until = current_hold_tx(&mut tx, digest).await?;
-        let visible_links_remaining = visible_links_remaining_tx(&mut tx, digest, now).await?;
-
-        if inserted {
-            audit::append(
-                &mut tx,
-                AuditEvent::new(
-                    AuditActor::Staff(principal.account_id()),
-                    payload_subject_id,
-                    AuditAction::ContentBan,
-                    reason,
-                ),
-            )
-            .await?;
-        }
-
         tx.commit().await?;
-        Ok(Outcome {
-            subject_id: payload_subject_id,
-            restriction_id: Some(restriction_id),
-            link_restricted: None,
-            digest_blocked,
-            hold_until,
-            visible_links_remaining,
-        })
+        Ok(outcome)
     }
 
     async fn apply_set_hold(
@@ -757,36 +1108,18 @@ impl Catalog {
             .fetch_one(&mut *tx)
             .await?;
 
-        let requested = resolve_hold_timestamp(deadline, now)?;
-        let (hold_until, _) = apply_hold_tx(&mut tx, digest, requested).await?;
-
-        let digest_blocked: bool =
-            sqlx::query_scalar("SELECT blocked FROM fhost.payloads WHERE digest = $1")
-                .bind(digest.as_slice())
-                .fetch_one(&mut *tx)
-                .await?;
-        let visible_links_remaining = visible_links_remaining_tx(&mut tx, digest, now).await?;
-
-        audit::append(
+        let outcome = set_hold_tx(
             &mut tx,
-            AuditEvent::new(
-                AuditActor::Staff(principal.account_id()),
-                payload_subject_id,
-                AuditAction::HoldSet,
-                reason,
-            ),
+            principal.account_id(),
+            digest,
+            payload_subject_id,
+            deadline,
+            reason,
+            now,
         )
         .await?;
-
         tx.commit().await?;
-        Ok(Outcome {
-            subject_id: payload_subject_id,
-            restriction_id: None,
-            link_restricted: None,
-            digest_blocked,
-            hold_until: Some(hold_until),
-            visible_links_remaining,
-        })
+        Ok(outcome)
     }
 
     async fn apply_restore(
@@ -795,7 +1128,7 @@ impl Catalog {
         restriction_id: Uuid,
         reason: AuditReason,
     ) -> Result<Outcome, ModerationError> {
-        let mut verified_gen: Option<(Uuid, u64, [u8; 32])> = None;
+        let mut verified = Vec::new();
 
         for _ in 0..RESTORE_ATTEMPTS {
             let mut tx = self.pool.begin().await?;
@@ -818,263 +1151,35 @@ impl Catalog {
 
             lock_digest_mod(&mut tx, digest).await?;
 
-            let r_row = sqlx::query(
-                "SELECT r.scope, r.source, r.link_id, r.lifted_at,
-                        p.subject_id AS payload_subject_id,
-                        p.generation AS payload_generation,
-                        p.size AS payload_size,
-                        p.kind AS payload_kind,
-                        p.blocked AS payload_blocked
-                 FROM fhost.restrictions r
-                 JOIN fhost.payloads p ON p.digest = r.digest
-                 WHERE r.id = $1 AND r.digest = $2
-                 FOR UPDATE OF r",
+            match restore_tx(
+                &mut tx,
+                principal.account_id(),
+                restriction_id,
+                digest,
+                reason,
+                &verified,
             )
-            .bind(restriction_id)
-            .bind(digest.as_slice())
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            let Some(r_row) = r_row else {
-                return Err(ModerationError::NotFound);
-            };
-
-            let scope: String = r_row.get("scope");
-            let source: String = r_row.get("source");
-            let link_id: Option<String> = r_row.get("link_id");
-            let lifted_at: Option<DateTime<Utc>> = r_row.get("lifted_at");
-            let payload_subject_id: Uuid = r_row.get("payload_subject_id");
-            let payload_generation: Option<Uuid> = r_row.get("payload_generation");
-            let payload_size: Option<i64> = r_row.get("payload_size");
-            let payload_kind: Option<String> = r_row.get("payload_kind");
-            let payload_blocked: bool = r_row.get("payload_blocked");
-
-            if lifted_at.is_some() {
-                return Err(ModerationError::Conflict);
-            }
-            if source != "manual" {
-                return Err(ModerationError::Forbidden);
-            }
-            if scope == "digest" && has_pending_purge_tx(&mut tx, digest).await? {
-                return Err(ModerationError::PurgePending);
-            }
-
-            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-                .fetch_one(&mut *tx)
-                .await?;
-
-            // Lock link rows before generation row to respect lock order.
-            let (audit_subject_id, any_unblocked_unexpired_link) = if scope == "link" {
-                let target_link_id = link_id.as_deref().ok_or(ModerationError::Integrity)?;
-                let link_row = sqlx::query(
-                    "SELECT subject_id, state, expires_at
-                     FROM fhost.links
-                     WHERE id = $1
-                     FOR UPDATE",
-                )
-                .bind(target_link_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(ModerationError::Integrity)?;
-
-                let link_subject_id: Uuid = link_row.get("subject_id");
-                let state: String = link_row.get("state");
-                let expires_at: Option<DateTime<Utc>> = link_row.get("expires_at");
-                let is_unexpired = state == "active" && expires_at.is_none_or(|exp| exp > now);
-
-                let other_link_restriction: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM fhost.restrictions r
-                         WHERE r.link_id = $1 AND r.scope = 'link' AND r.id <> $2 AND r.lifted_at IS NULL
-                     )",
-                )
-                .bind(target_link_id)
-                .bind(restriction_id)
-                .fetch_one(&mut *tx)
-                .await?;
-
-                let any_digest_restriction: bool = payload_blocked
-                    || sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM fhost.restrictions r
-                             WHERE r.digest = $1 AND r.scope = 'digest' AND r.lifted_at IS NULL
-                         )",
-                    )
-                    .bind(digest.as_slice())
-                    .fetch_one(&mut *tx)
-                    .await?;
-
-                (
-                    link_subject_id,
-                    is_unexpired && !other_link_restriction && !any_digest_restriction,
-                )
-            } else {
-                let link_rows = sqlx::query(
-                    "SELECT id, state, expires_at, restricted
-                     FROM fhost.links
-                     WHERE digest = $1
-                     ORDER BY id
-                     FOR UPDATE",
-                )
-                .bind(digest.as_slice())
-                .fetch_all(&mut *tx)
-                .await?;
-
-                let other_digest_restriction: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM fhost.restrictions r
-                         WHERE r.digest = $1 AND r.scope = 'digest' AND r.id <> $2 AND r.lifted_at IS NULL
-                     )",
-                )
-                .bind(digest.as_slice())
-                .bind(restriction_id)
-                .fetch_one(&mut *tx)
-                .await?;
-
-                let mut any_live_unrestricted = false;
-                if !other_digest_restriction {
-                    for lr in link_rows {
-                        let lid: String = lr.get("id");
-                        let state: String = lr.get("state");
-                        let expires_at: Option<DateTime<Utc>> = lr.get("expires_at");
-                        let restricted_flag: bool = lr.get("restricted");
-                        if state == "active"
-                            && expires_at.is_none_or(|exp| exp > now)
-                            && !restricted_flag
-                        {
-                            let active_link_r: bool = sqlx::query_scalar(
-                                "SELECT EXISTS (
-                                     SELECT 1 FROM fhost.restrictions r
-                                     WHERE r.link_id = $1 AND r.scope = 'link' AND r.lifted_at IS NULL
-                                 )",
-                            )
-                            .bind(&lid)
-                            .fetch_one(&mut *tx)
-                            .await?;
-                            if !active_link_r {
-                                any_live_unrestricted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                (payload_subject_id, any_live_unrestricted)
-            };
-
-            let present_gen: Option<(Uuid, i64)> = if let Some(gen_id) = payload_generation {
-                sqlx::query_as(
-                    "SELECT generation, size
-                     FROM fhost.generations
-                     WHERE generation = $1 AND digest = $2 AND state = 'present' AND zone = 'ordinary'
-                     FOR UPDATE",
-                )
-                .bind(gen_id)
-                .bind(digest.as_slice())
-                .fetch_optional(&mut *tx)
-                .await?
-            } else {
-                None
-            };
-
-            if any_unblocked_unexpired_link && let Some((gen_id, gen_size)) = present_gen {
-                let expected_size = u64::try_from(gen_size)
-                    .ok()
-                    .filter(|&s| s > 0 && payload_size == Some(gen_size))
-                    .ok_or(ModerationError::Integrity)?;
-                check_generation_facts_tx(&mut tx, gen_id, payload_kind.as_deref()).await?;
-
-                if verified_gen != Some((gen_id, expected_size, digest)) {
+            .await?
+            {
+                RestoreStep::Verify(needed) => {
                     // Release all SQL locks before verifying generation bytes in storage.
                     tx.rollback().await?;
-                    self.verify_generation_for_restore(gen_id, expected_size, digest)
-                        .await?;
-                    verified_gen = Some((gen_id, expected_size, digest));
-                    continue;
+                    self.verify_generation_for_restore(needed).await?;
+                    verified.push(needed);
+                }
+                RestoreStep::Done(outcome) => {
+                    tx.commit().await?;
+                    return Ok(outcome);
                 }
             }
-
-            // Mark elapsed links expired before removing the final restriction flag.
-            if scope == "link" {
-                let target_link_id = link_id.as_deref().ok_or(ModerationError::Integrity)?;
-                sqlx::query(
-                    "UPDATE fhost.links
-                     SET state = 'expired'
-                     WHERE id = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
-                )
-                .bind(target_link_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE fhost.links
-                     SET state = 'expired'
-                     WHERE digest = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
-                )
-                .bind(digest.as_slice())
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
-
-            let updated = sqlx::query(
-                "UPDATE fhost.restrictions
-                 SET lifted_by_kind = 'staff',
-                     lifted_by = $2,
-                     lifted_at = $3,
-                     lift_reason = $4
-                 WHERE id = $1 AND lifted_at IS NULL",
-            )
-            .bind(restriction_id)
-            .bind(principal.account_id())
-            .bind(now)
-            .bind(reason.as_str())
-            .execute(&mut *tx)
-            .await?;
-
-            if updated.rows_affected() != 1 {
-                return Err(ModerationError::Conflict);
-            }
-
-            let link_restricted = if let Some(target_link_id) = link_id.as_deref() {
-                Some(recompute_link_restricted_tx(&mut tx, target_link_id).await?)
-            } else {
-                None
-            };
-            let digest_blocked = recompute_payload_blocked_tx(&mut tx, digest).await?;
-            let hold_until = current_hold_tx(&mut tx, digest).await?;
-            let visible_links_remaining = visible_links_remaining_tx(&mut tx, digest, now).await?;
-
-            audit::append(
-                &mut tx,
-                AuditEvent::new(
-                    AuditActor::Staff(principal.account_id()),
-                    audit_subject_id,
-                    AuditAction::RestrictionRestore,
-                    reason,
-                ),
-            )
-            .await?;
-
-            tx.commit().await?;
-            return Ok(Outcome {
-                subject_id: audit_subject_id,
-                restriction_id: Some(restriction_id),
-                link_restricted,
-                digest_blocked,
-                hold_until,
-                visible_links_remaining,
-            });
         }
 
         Err(ModerationError::Conflict)
     }
 
-    async fn verify_generation_for_restore(
+    pub(crate) async fn verify_generation_for_restore(
         &self,
-        generation: Uuid,
-        size: u64,
-        digest: [u8; 32],
+        (generation, size, digest): Verification,
     ) -> Result<(), ModerationError> {
         // v0.6 scanner checks for visibility restoration will also execute here outside SQL.
         tokio::time::timeout(

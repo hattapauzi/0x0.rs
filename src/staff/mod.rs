@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod audit;
+pub mod impact;
 pub mod sessions;
 pub mod tokens;
 

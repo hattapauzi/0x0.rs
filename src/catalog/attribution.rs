@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt,
     net::IpAddr,
     str::FromStr,
@@ -233,6 +234,128 @@ pub(super) async fn record_creator_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The original creator of a link while still inside the disclosure window.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attribution {
+    pub client_ip: String,
+    pub created_at: DateTime<Utc>,
+    pub disclosure_until: DateTime<Utc>,
+}
+
+impl fmt::Debug for Attribution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attribution")
+            .field("client_ip", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("disclosure_until", &self.disclosure_until)
+            .finish()
+    }
+}
+
+/// Unexpired attribution for `link_ids`; expired rows are omitted even before scrubbing.
+/// Callers must audit any disclosure.
+pub(crate) async fn link_attribution_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    link_ids: &[String],
+    attribution_days: u32,
+    now: DateTime<Utc>,
+) -> Result<HashMap<String, Attribution>, Error> {
+    if attribution_days == 0 {
+        return Ok(HashMap::new());
+    }
+    let days = checked_attribution_days(attribution_days)?;
+    let rows = sqlx::query(
+        "SELECT link_id, host(client_ip) AS client_ip, created_at, disclosure_until
+         FROM fhost.link_attribution
+         WHERE link_id = ANY($1)
+           AND disclosure_until > $2
+           AND created_at > $2 - make_interval(days => $3)",
+    )
+    .bind(link_ids)
+    .bind(now)
+    .bind(days)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get("link_id"),
+                Attribution {
+                    client_ip: row.get("client_ip"),
+                    created_at: row.get("created_at"),
+                    disclosure_until: row.get("disclosure_until"),
+                },
+            )
+        })
+        .collect())
+}
+
+/// One link attributed to a banned network.
+pub(crate) struct AttributedLink {
+    pub link_id: String,
+    pub link_subject: Uuid,
+    pub content_subject: Uuid,
+    pub digest: Vec<u8>,
+}
+
+/// Oldest-first links attributed to the network of ban `ban_id` that do not yet carry an active
+/// restriction of `kind`, at most `limit` of them. `None` when the ban does not exist.
+pub(crate) async fn network_selection_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    ban_id: Uuid,
+    kind: &str,
+    attribution_days: u32,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Option<Vec<AttributedLink>>, Error> {
+    let network: Option<String> =
+        sqlx::query_scalar("SELECT network::text FROM fhost.network_bans WHERE id = $1 FOR SHARE")
+            .bind(ban_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(network) = network else {
+        return Ok(None);
+    };
+    if attribution_days == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let days = checked_attribution_days(attribution_days)?;
+    let rows = sqlx::query(
+        "SELECT l.id, l.subject_id, l.digest, p.subject_id AS content_subject
+         FROM fhost.link_attribution la
+         JOIN fhost.links l ON l.id = la.link_id
+         JOIN fhost.payloads p ON p.digest = l.digest
+         WHERE la.client_ip <<= $1::cidr
+           AND la.disclosure_until > $2
+           AND la.created_at > $2 - make_interval(days => $3)
+           AND NOT EXISTS (
+               SELECT 1 FROM fhost.restrictions r
+               WHERE r.lifted_at IS NULL AND r.kind = $4 AND r.digest = l.digest
+                 AND (r.scope = 'digest' OR r.link_id = l.id)
+           )
+         ORDER BY la.created_at, l.id
+         LIMIT $5",
+    )
+    .bind(&network)
+    .bind(now)
+    .bind(days)
+    .bind(kind)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(Some(
+        rows.into_iter()
+            .map(|row| AttributedLink {
+                link_id: row.get("id"),
+                link_subject: row.get("subject_id"),
+                content_subject: row.get("content_subject"),
+                digest: row.get("digest"),
+            })
+            .collect(),
+    ))
 }
 
 impl Catalog {

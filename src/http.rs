@@ -248,6 +248,7 @@ pub async fn serve(
             let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
             let built = staff::StaffState::new(
                 staff_service,
+                state.catalog.clone(),
                 state.limiter.clone(),
                 trusted,
                 origin,
@@ -635,8 +636,16 @@ mod tests {
             ..AccessSettings::default()
         };
         let limiter = Limiter::new(pool.clone(), access.limit_config());
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(
+            pool.clone(),
+            zero_host::storage::Store::local(root.path()).unwrap(),
+            zero_host::catalog::Limits::default(),
+        )
+        .unwrap();
         let staff_state = staff::StaffState::new(
             staff_service,
+            catalog,
             limiter,
             access.trusted_proxies.as_slice().into(),
             access.staff_origin.as_deref().unwrap(),

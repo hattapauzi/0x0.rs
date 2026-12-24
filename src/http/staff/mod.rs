@@ -1,5 +1,7 @@
 pub mod accounts;
+pub mod actions;
 pub mod auth;
+pub mod files;
 pub mod networks;
 
 use std::{
@@ -20,7 +22,7 @@ use ipnet::IpNet;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 use zero_host::{
-    catalog::NetworkError,
+    catalog::{Catalog, NetworkError},
     limits::Limiter,
     staff::{Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError},
 };
@@ -48,6 +50,7 @@ const CREDENTIAL_QUERY_KEYS: &[&str] = &[
 #[derive(Clone)]
 pub struct StaffState {
     pub staff: Staff,
+    pub catalog: Catalog,
     pub limiter: Limiter,
     pub trusted_proxies: Arc<[IpNet]>,
     pub attribution_days: u32,
@@ -65,6 +68,7 @@ struct OriginAuthority {
 impl StaffState {
     pub fn new(
         staff: Staff,
+        catalog: Catalog,
         limiter: Limiter,
         trusted_proxies: Arc<[IpNet]>,
         staff_origin: &str,
@@ -73,6 +77,7 @@ impl StaffState {
         let origin = OriginAuthority::parse(staff_origin)?;
         Ok(Self {
             staff,
+            catalog,
             limiter,
             trusted_proxies,
             attribution_days,
@@ -184,6 +189,11 @@ pub fn router(state: StaffState) -> Router {
         )
         .route("/networks/{id}", delete(networks::delete_network))
         .route("/networks/{id}/links", get(networks::list_network_links))
+        .route("/files", get(files::list_files))
+        .route("/files/{subject}", get(files::get_file))
+        .route("/audit", get(files::list_audit))
+        .route("/actions/preview", post(actions::preview))
+        .route("/actions/apply", post(actions::apply))
         .fallback(staff_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -8,8 +8,8 @@ mod publish;
 mod read;
 
 pub use attribution::{
-    MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink, NetworkBan,
-    NetworkBanPage, NetworkError, NetworkExpiry, UploadContext,
+    Attribution, MAX_NETWORK_LINKS_LIMIT, MAX_NETWORK_PAGE_LIMIT, NetworkAssociatedLink,
+    NetworkBan, NetworkBanPage, NetworkError, NetworkExpiry, UploadContext,
 };
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
