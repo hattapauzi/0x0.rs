@@ -424,8 +424,8 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
   1. Stop the server **and** the worker (or the timer, and let a running pass end). A server left running keeps taking uploads and purges that the copy misses.
   2. Copy every object.
   3. Run `DELETE FROM fhost.storage_marker;` in `psql`.
-  4. Change the storage settings of both.
-  5. Start the server, then the worker.
+  4. Change the storage settings of both. With the systemd timer and another local directory, change `ReadWritePaths=` in the unit too.
+  5. Start the server, then the worker. With Compose, use `docker compose up -d`; `docker compose start` would keep the old settings.
 
   With no row, the server writes a new marker on the new storage, so a worker still on the old place is refused. **If you skip the `DELETE`**, the copied marker stays valid in both places and a worker left on the old one is still trusted.
 - **"storage marker was missing; wrote a new one":** The server did not find its marker and marked the storage it has now. If you did not move storage, stop the worker and check the server's storage path or mount.
