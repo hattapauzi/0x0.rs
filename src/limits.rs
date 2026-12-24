@@ -16,7 +16,7 @@ type HmacSha256 = Hmac<Sha256>;
 const EPOCH_ADVISORY_LOCK_ID: i64 = 7_418_293_105_912_347;
 const MAX_RETRY_ATTEMPTS: usize = 4;
 const MAX_DROP_TASKS: usize = 256;
-const DROP_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_KEYS_PER_SCOPE: usize = 65_536;
 const DEFAULT_PRUNE_BATCH: usize = 64;
 const DEFAULT_CHARGE_BLOCK_BYTES: u64 = 512 * 1024;
@@ -671,15 +671,17 @@ impl Limiter {
                     lease_ttl: Some(lease_ttl),
                     credit_remaining: 0,
                     credit_hmac: None,
+                    charged_start: None,
                     last_renewed: Instant::now(),
                 }),
             }));
         }
 
         // Window-only class (e.g. Login).
+        let mut charged_start = None;
         if let Some(window_dur) = policy.window {
             let window_ms = to_millis(window_dur)?;
-            record_window_start(
+            let expires_at = record_window_start(
                 &mut tx,
                 policy.scope,
                 &h_curr,
@@ -690,6 +692,7 @@ impl Limiter {
                 window_ms,
             )
             .await?;
+            charged_start = Some((h_curr, expires_at));
         }
 
         tx.commit().await.map_err(|_| LimitError::Unavailable)?;
@@ -703,6 +706,7 @@ impl Limiter {
                 lease_ttl: None,
                 credit_remaining: 0,
                 credit_hmac: None,
+                charged_start,
                 last_renewed: Instant::now(),
             }),
         }))
@@ -736,6 +740,8 @@ struct PermitInner {
     lease_ttl: Option<Duration>,
     credit_remaining: u64,
     credit_hmac: Option<[u8; 32]>,
+    /// Window row (key and expiry) holding the start of a window-only class.
+    charged_start: Option<([u8; 32], DateTime<Utc>)>,
     last_renewed: Instant,
 }
 
@@ -804,6 +810,37 @@ impl Permit {
         inner.release_async().await
     }
 
+    /// Takes back the start charged by a window-only class, so that only attempts which are
+    /// never refunded count. Dropping the permit keeps the charge; consuming it here makes
+    /// the refund happen at most once.
+    ///
+    /// Only the charged window is touched: after expiry the same key gets a new one with a
+    /// different expiry, and after key rotation a different row. A window left with nothing
+    /// charged ends, so the next attempt opens a full one. It is dated in the past, not now:
+    /// a reservation waiting on the row already read its clock and must see it as ended.
+    pub async fn refund(mut self) -> Result<(), LimitError> {
+        let Some(inner) = self.inner.take() else {
+            return Ok(());
+        };
+        let Some((key_hmac, expires_at)) = inner.charged_start else {
+            return Ok(());
+        };
+        let update = sqlx::query(
+            "UPDATE fhost.rate_windows
+             SET starts = starts - 1,
+                 expires_at = CASE WHEN starts = 1 THEN to_timestamp(0) ELSE expires_at END
+             WHERE scope = $1 AND key_hmac = $2 AND expires_at = $3 AND starts > 0",
+        )
+        .bind(inner.scope)
+        .bind(key_hmac.as_slice())
+        .bind(expires_at)
+        .execute(&inner.limiter.pool);
+        match tokio::time::timeout(RELEASE_TIMEOUT, update).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(LimitError::Unavailable),
+        }
+    }
+
     /// Exposes the fenced slot UUID for lifetime tests.
     pub fn slot_id_for_test(&self) -> Option<Uuid> {
         self.inner.as_ref().and_then(|inner| inner.slot_id)
@@ -824,7 +861,7 @@ impl Drop for Permit {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _task_permit = task_permit;
-                let _ = tokio::time::timeout(DROP_RELEASE_TIMEOUT, inner.release_async()).await;
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, inner.release_async()).await;
             });
         }
     }
@@ -1198,34 +1235,32 @@ async fn record_window_start(
     max_keys_per_scope: usize,
     now: DateTime<Utc>,
     window_ms: i64,
-) -> Result<(), LimitError> {
-    match curr_row_state {
-        Some(true) => {
-            sqlx::query(
-                "UPDATE fhost.rate_windows
+) -> Result<DateTime<Utc>, LimitError> {
+    let expires_at = match curr_row_state {
+        Some(true) => sqlx::query_scalar(
+            "UPDATE fhost.rate_windows
                  SET starts = starts + 1
-                 WHERE scope = $1 AND key_hmac = $2",
-            )
-            .bind(scope)
-            .bind(h_curr.as_slice())
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| LimitError::Unavailable)?;
-        }
-        Some(false) => {
-            sqlx::query(
-                "UPDATE fhost.rate_windows
+                 WHERE scope = $1 AND key_hmac = $2
+                 RETURNING expires_at",
+        )
+        .bind(scope)
+        .bind(h_curr.as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| LimitError::Unavailable)?,
+        Some(false) => sqlx::query_scalar(
+            "UPDATE fhost.rate_windows
                  SET starts = 1, bytes = 0, expires_at = $3 + $4::bigint * interval '1 millisecond'
-                 WHERE scope = $1 AND key_hmac = $2",
-            )
-            .bind(scope)
-            .bind(h_curr.as_slice())
-            .bind(now)
-            .bind(window_ms)
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| LimitError::Unavailable)?;
-        }
+                 WHERE scope = $1 AND key_hmac = $2
+                 RETURNING expires_at",
+        )
+        .bind(scope)
+        .bind(h_curr.as_slice())
+        .bind(now)
+        .bind(window_ms)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| LimitError::Unavailable)?,
         None => {
             let max_keys = i32::try_from(max_keys_per_scope).unwrap_or(i32::MAX);
             if key_count >= max_keys {
@@ -1243,20 +1278,21 @@ async fn record_window_start(
             .await
             .map_err(|_| LimitError::Unavailable)?;
 
-            sqlx::query(
+            sqlx::query_scalar(
                 "INSERT INTO fhost.rate_windows (scope, key_hmac, starts, bytes, expires_at)
-                 VALUES ($1, $2, 1, 0, $3 + $4::bigint * interval '1 millisecond')",
+                 VALUES ($1, $2, 1, 0, $3 + $4::bigint * interval '1 millisecond')
+                 RETURNING expires_at",
             )
             .bind(scope)
             .bind(h_curr.as_slice())
             .bind(now)
             .bind(window_ms)
-            .execute(&mut **tx)
+            .fetch_one(&mut **tx)
             .await
-            .map_err(|_| LimitError::Unavailable)?;
+            .map_err(|_| LimitError::Unavailable)?
         }
-    }
-    Ok(())
+    };
+    Ok(expires_at)
 }
 
 fn compute_hmac(secret: &[u8; 32], class: Class, key: &RateKey) -> [u8; 32] {

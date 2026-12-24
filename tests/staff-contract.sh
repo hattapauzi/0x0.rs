@@ -89,8 +89,6 @@ STORAGE_SCRATCH=/var/lib/0x0/scratch
 ACCESS_STAFF_ORIGIN=$staff_origin
 ACCESS_TRUSTED_PROXIES=$proxy_ip/32
 ACCESS_UPLOAD_STARTS_PER_HOUR=12
-ACCESS_LOGIN_ATTEMPTS=80
-ACCESS_ACCOUNT_LOGIN_ATTEMPTS=80
 ENV
 
 docker volume create "$run" >/dev/null
@@ -331,13 +329,15 @@ admin audit
 [[ $(sql 'SELECT count(*) FROM fhost.staff_sessions WHERE revoked_at IS NULL') == 0 ]] ||
     fail "a CLI invocation left a session"
 limited=""
-for _ in $(seq 1 90); do
+# Every command above signed in under the default limit of 10: only failures are counted.
+for _ in $(seq 1 11); do
     if ! cli admin wrong-password audit && grep -q 429 "$tmp/err"; then
         limited=yes
         break
     fi
 done
 [[ -n $limited ]] || fail "logins were never throttled"
+denied 429 admin "$admin_password" audit
 
 echo "== captured diagnostics hold no credentials or addresses"
 for name in app1 app2 proxy; do

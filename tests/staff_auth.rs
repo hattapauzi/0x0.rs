@@ -1983,3 +1983,174 @@ async fn sql_and_error_redaction(pool: PgPool) {
         );
     }
 }
+
+async fn attempt(addr: SocketAddr, ip: &str, name: &str, password: &str) -> RawResponse {
+    send_raw(
+        addr,
+        "POST",
+        "/api/v1/sessions",
+        &[
+            ("Host", STAFF_HOST),
+            ("Origin", STAFF_ORIGIN),
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", ip),
+        ],
+        format!(r#"{{"name":"{name}","password":"{password}"}}"#).as_bytes(),
+    )
+    .await
+}
+
+/// Two replicas sharing one database, with the given client and account limits.
+async fn limited_pair(pool: &PgPool, client: &str, account: &str) -> [Replica; 2] {
+    let env = [
+        ("ACCESS_TRUSTED_PROXIES", "127.0.0.0/8"),
+        ("ACCESS_LOGIN_ATTEMPTS", client),
+        ("ACCESS_ACCOUNT_LOGIN_ATTEMPTS", account),
+    ];
+    [
+        spawn_replica(pool, Some(STAFF_ORIGIN), &env).await,
+        spawn_replica(pool, Some(STAFF_ORIGIN), &env).await,
+    ]
+}
+
+async fn bootstrapped(pool: &PgPool) -> Staff {
+    let staff = Staff::new(pool.clone());
+    staff
+        .bootstrap("admin", Secret::new("initial-password".into()))
+        .await
+        .unwrap();
+    staff
+}
+
+async fn charged_starts(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE(sum(starts), 0)::bigint FROM fhost.rate_windows")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn successful_logins_do_not_count(pool: PgPool) {
+    bootstrapped(&pool).await;
+    let replicas = limited_pair(&pool, "10", "10").await;
+    for i in 0..25 {
+        let response = attempt(
+            replicas[i % 2].admin_addr,
+            "198.51.100.1",
+            "admin",
+            "initial-password",
+        )
+        .await;
+        assert_eq!(response.status, 201, "login {i}");
+    }
+    assert_eq!(charged_starts(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn only_failures_throttle_and_successes_do_not_reset(pool: PgPool) {
+    bootstrapped(&pool).await;
+    // First the client bucket, then the account bucket, is the tight one.
+    for (client, account) in [("3", "100"), ("100", "3")] {
+        sqlx::query("TRUNCATE fhost.rate_windows")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replicas = limited_pair(&pool, client, account).await;
+        // The client bucket holds the address still; the account bucket sees new ones.
+        let address = |i: usize| match client {
+            "3" => "198.51.100.2".to_owned(),
+            _ => format!("198.51.100.{}", 10 + i),
+        };
+        for i in 0..3 {
+            let failed = replicas[i % 2].admin_addr;
+            let response = attempt(failed, &address(2 * i), "admin", "wrong-password").await;
+            assert_eq!(response.status, 401, "{client}/{account} failure {i}");
+            if i < 2 {
+                let other = replicas[(i + 1) % 2].admin_addr;
+                let response =
+                    attempt(other, &address(2 * i + 1), "admin", "initial-password").await;
+                assert_eq!(response.status, 201, "{client}/{account} success {i}");
+            }
+        }
+        // Over the limit, the right password is refused too.
+        for replica in &replicas {
+            let response =
+                attempt(replica.admin_addr, &address(9), "admin", "initial-password").await;
+            assert_eq!(response.status, 429, "{client}/{account}");
+            assert!(response.header("retry-after").is_some());
+        }
+    }
+}
+
+#[sqlx::test]
+async fn concurrent_wrong_guesses_cannot_exceed_the_limit(pool: PgPool) {
+    bootstrapped(&pool).await;
+    let replicas = limited_pair(&pool, "4", "100").await;
+    let guesses = (0..16).map(|i| {
+        let addr = replicas[i % 2].admin_addr;
+        tokio::spawn(async move {
+            attempt(addr, "198.51.100.3", "admin", "wrong-password")
+                .await
+                .status
+        })
+    });
+    let mut statuses = Vec::new();
+    for guess in guesses.collect::<Vec<_>>() {
+        statuses.push(guess.await.unwrap());
+    }
+    assert_eq!(statuses.iter().filter(|s| **s == 401).count(), 4);
+    assert_eq!(statuses.iter().filter(|s| **s == 429).count(), 12);
+}
+
+#[sqlx::test]
+async fn refused_logins_stay_charged_and_a_failed_refund_is_harmless(pool: PgPool) {
+    let staff = bootstrapped(&pool).await;
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+    let login = async |name: &str, password: &str| {
+        staff
+            .login(&limiter, ip, name, Secret::new(password.into()))
+            .await
+    };
+
+    login("admin", "initial-password").await.unwrap();
+    assert_eq!(charged_starts(&pool).await, 0);
+
+    // Client and account charges stay for a wrong password, an unknown and a disabled account.
+    for (round, name, password) in [
+        (1, "admin", "wrong-password"),
+        (2, "absent", "initial-password"),
+        (3, "admin", "initial-password"),
+    ] {
+        if round == 3 {
+            sqlx::query("UPDATE fhost.staff_accounts SET enabled = false")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            login(name, password).await,
+            Err(StaffError::Unauthenticated)
+        ));
+        assert_eq!(charged_starts(&pool).await, 2 * round);
+    }
+    // A name no account can have is charged to the client only.
+    assert!(login("not a name!", "initial-password").await.is_err());
+    assert_eq!(charged_starts(&pool).await, 7);
+
+    sqlx::query("UPDATE fhost.staff_accounts SET enabled = true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION fhost.refuse_refund() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse_refund BEFORE UPDATE ON fhost.rate_windows FOR EACH ROW
+             WHEN (NEW.starts < OLD.starts) EXECUTE FUNCTION fhost.refuse_refund();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    login("admin", "initial-password").await.unwrap();
+    assert_eq!(charged_starts(&pool).await, 9);
+}

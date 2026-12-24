@@ -208,7 +208,8 @@ pub(crate) async fn login(
     name: &str,
     password: Secret,
 ) -> Result<LoginResult, StaffError> {
-    limiter
+    // Charged before hashing so that concurrent guesses stay bounded; only a success is refunded.
+    let client_charge = limiter
         .reserve(RateKey::client(client_ip), Class::Login)
         .await
         .map_err(map_limit_err)?;
@@ -218,7 +219,7 @@ pub(crate) async fn login(
         return Err(StaffError::Unauthenticated);
     };
 
-    limiter
+    let account_charge = limiter
         .reserve(RateKey::account(&normalized), Class::Login)
         .await
         .map_err(map_limit_err)?;
@@ -299,6 +300,12 @@ pub(crate) async fn login(
     .map_err(|_| StaffError::Unavailable)?;
 
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+
+    for charge in [client_charge, account_charge] {
+        if charge.refund().await.is_err() {
+            tracing::warn!("login limit refund failed; the attempt stays counted");
+        }
+    }
 
     let principal = Principal::new(
         account_id,

@@ -141,7 +141,7 @@ The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in up
 | `staff_origin` | unset | Origin of the private staff API. Needs its own hostname (not just another port, even on loopback: `127.0.0.1` vs `localhost`), no credentials or path, and HTTPS unless `development` is true and the host is loopback. |
 | `development` | `false` | Allows an HTTP loopback `staff_origin`. |
 | `attribution_days` | `7` | Days to keep upload attribution; `0` disables it (maximum `3650`). |
-| `login_attempts`, `login_window_minutes`, `account_login_attempts` | `10`, `15`, `10` | Staff login throttling per client and per account. |
+| `login_attempts`, `login_window_minutes`, `account_login_attempts` | `10`, `15`, `10` | Failed staff sign-ins allowed per client and per account in each window. Successful sign-ins do not count. |
 | `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
 | `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
 | `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
@@ -157,14 +157,18 @@ Named staff inspect and restrict uploads through a private API on the internal l
 - Give the staff origin its own hostname, never the public one, and reach it only over a private network or VPN.
 - Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API rejects any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
 - Never route the public hostname to the admin port.
+- Keep the proxy's access log: the app does not record failed sign-ins, so this is where password guessing shows (`POST /api/v1/sessions` answered `401` or `429`).
 
 ```nginx
+# Goes in the http context, outside server {}. $uri has no query string, so no link IDs.
+log_format staff '$remote_addr [$time_local] $request_method $uri $status';
+
 server {
     listen 443 ssl;
     server_name staff.internal.example;
     ssl_certificate /etc/nginx/staff.pem;
     ssl_certificate_key /etc/nginx/staff.key;
-    access_log off;   # lookup requests carry link IDs in the URL
+    access_log /var/log/nginx/staff.access.log staff;
     location /api/v1/ {
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -190,7 +194,7 @@ docker compose run --rm -T app staff bootstrap --name admin --password-stdin < a
 
 ### Using the CLI
 
-The CLI needs no server configuration or database. Set the origin and account with `--endpoint`/`STAFF_ENDPOINT` and `--login`/`STAFF_LOGIN`, and add `--ca-cert`/`STAFF_CA_CERT` for a private certificate authority. It accepts `https://` only, verifies certificates, follows no redirects and ignores proxy environment variables. It prompts for passwords without echo, or reads them from standard input with `--password-stdin` (one per line: yours, then a new account password, then any confirmation). No password or token is ever an argument, and none is stored. Each invocation signs in, runs one command and ends its session, so every command counts against the login limits: with the defaults, one account or client address gets 10 commands per 15 minutes before `429`. Raise `login_attempts` and `account_login_attempts` if your staff need more.
+The CLI needs no server configuration or database. Set the origin and account with `--endpoint`/`STAFF_ENDPOINT` and `--login`/`STAFF_LOGIN`, and add `--ca-cert`/`STAFF_CA_CERT` for a private certificate authority. It accepts `https://` only, verifies certificates, follows no redirects and ignores proxy environment variables. It prompts for passwords without echo, or reads them from standard input with `--password-stdin` (one per line: yours, then a new account password, then any confirmation). No password or token is ever an argument, and none is stored. Each invocation signs in, runs one command and ends its session. Only failed sign-ins count against the login limits: with the defaults, 10 failures in 15 minutes from one client address or for one account get `429`, even with the right password, until the window ends. An attempt counts while it is being checked, so more than 10 sign-ins at the same instant are also refused.
 
 ```bash
 export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin

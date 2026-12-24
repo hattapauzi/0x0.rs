@@ -536,3 +536,130 @@ async fn concurrent_prune_charge_and_release_no_deadlock(pool_a: PgPool) {
     p.release().await.unwrap();
     pool_b.close().await;
 }
+
+async fn login_starts(pool: &PgPool) -> Vec<i32> {
+    sqlx::query_scalar("SELECT starts FROM fhost.rate_windows ORDER BY expires_at, starts")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn refund_returns_only_its_own_window(pool: PgPool) {
+    let cfg = LimitConfig {
+        account_login_attempts: 2,
+        login_window: Duration::from_secs(2),
+        ..test_config()
+    };
+    let limiter = Limiter::new(pool.clone(), cfg);
+    let charge = || limiter.reserve(RateKey::account("alice"), Class::Login);
+    let reset = async || {
+        sqlx::query("TRUNCATE fhost.rate_windows")
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    // One failure is on record, so exactly one more attempt fits.
+    let one_left = async || {
+        charge().await.unwrap();
+        assert!(matches!(
+            charge().await,
+            Err(LimitError::ClientRateLimited { .. })
+        ));
+    };
+
+    // Key rotation between charge and refund: the failure under the new key still counts.
+    let success = charge().await.unwrap();
+    limiter.rotate().await.unwrap();
+    let _failure = charge().await.unwrap();
+    success.refund().await.unwrap();
+    assert_eq!(login_starts(&pool).await, [0, 1]);
+    one_left().await;
+
+    // The window expires between charge and refund: the new window keeps its failure.
+    reset().await;
+    let success = charge().await.unwrap();
+    sleep(Duration::from_millis(2100)).await;
+    let _failure = charge().await.unwrap();
+    success.refund().await.unwrap();
+    assert_eq!(login_starts(&pool).await, [1]);
+    one_left().await;
+
+    // A window that vanished (database crash) is not recreated or driven below zero.
+    reset().await;
+    let success = charge().await.unwrap();
+    reset().await;
+    success.refund().await.unwrap();
+    assert!(login_starts(&pool).await.is_empty());
+
+    // Successes leave no window behind for later failures to inherit.
+    charge().await.unwrap().refund().await.unwrap();
+    let ended: bool = sqlx::query_scalar(
+        "SELECT bool_and(expires_at <= clock_timestamp()) FROM fhost.rate_windows",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(ended);
+}
+
+/// A reservation reads the clock before it can see the row a concurrent refund is emptying.
+/// Its charge must still open a live window rather than join the one being ended.
+#[sqlx::test]
+async fn refund_racing_a_charge_does_not_lose_it(pool: PgPool) {
+    let cfg = LimitConfig {
+        account_login_attempts: 2,
+        ..test_config()
+    };
+    let limiter = Limiter::new(pool.clone(), cfg);
+    let success = limiter
+        .reserve(RateKey::account("alice"), Class::Login)
+        .await
+        .unwrap();
+    let waiting = async |count: i64| {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            < count
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    // Queue the refund, then the next charge, behind one writer of the row, so that the
+    // refund computes its new values after the charge has read the clock.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("UPDATE fhost.rate_windows SET bytes = bytes")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let refund = tokio::spawn(success.refund());
+    waiting(1).await;
+    let failure = tokio::spawn({
+        let limiter = limiter.clone();
+        async move {
+            limiter
+                .reserve(RateKey::account("alice"), Class::Login)
+                .await
+        }
+    });
+    waiting(2).await;
+    blocker.commit().await.unwrap();
+    refund.await.unwrap().unwrap();
+    let _failure = failure.await.unwrap().unwrap();
+
+    limiter
+        .reserve(RateKey::account("alice"), Class::Login)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limiter
+            .reserve(RateKey::account("alice"), Class::Login)
+            .await,
+        Err(LimitError::ClientRateLimited { .. })
+    ));
+}

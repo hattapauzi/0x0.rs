@@ -282,15 +282,7 @@ impl Stack {
         let tls = Tls::new();
         let (listener, origin) = listener().await;
         let replica = site
-            // Every command signs in again, so lift the default login budget.
-            .replica_with(
-                &site.dir.path().join("scratch"),
-                &origin,
-                &[
-                    ("ACCESS_LOGIN_ATTEMPTS", "200"),
-                    ("ACCESS_ACCOUNT_LOGIN_ATTEMPTS", "200"),
-                ],
-            )
+            .replica_with(&site.dir.path().join("scratch"), &origin, &[])
             .await;
         relay(&tls, listener, replica.admin, gate);
         let cwd = tempfile::tempdir().unwrap();
@@ -574,15 +566,7 @@ async fn an_unusable_issue_reply_warns_that_a_token_may_exist(pool: PgPool) {
         });
         let (listener, origin) = listener().await;
         let replica = site
-            // Every command signs in again, so lift the default login budget.
-            .replica_with(
-                &site.dir.path().join("scratch"),
-                &origin,
-                &[
-                    ("ACCESS_LOGIN_ATTEMPTS", "200"),
-                    ("ACCESS_ACCOUNT_LOGIN_ATTEMPTS", "200"),
-                ],
-            )
+            .replica_with(&site.dir.path().join("scratch"), &origin, &[])
             .await;
         relay(&tls, listener, replica.admin, gate);
         let out = cwd.path().join(format!("token{index}"));
