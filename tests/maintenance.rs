@@ -2250,13 +2250,13 @@ async fn one_missing_file_does_not_block_cleanup(pool: PgPool) {
     assert_eq!(objects(&root), 1);
 }
 
-/// An S3 endpoint whose lookups run `sql` and then answer `status`.
 const OBJECT_HEADERS: [(&str, &str); 3] = [
     ("content-length", "1"),
     ("etag", "\"fixture\""),
     ("last-modified", "Wed, 23 Dec 2026 00:00:00 GMT"),
 ];
 
+/// An S3 endpoint whose lookups run `sql` and then answer `status`.
 async fn head_store(
     pool: &PgPool,
     sql: &'static str,
@@ -2631,4 +2631,42 @@ async fn cleanup_keeps_the_marker(pool: PgPool) {
     }
     assert!(!m.catalog.reconcile_one().await.unwrap());
     assert_eq!(files(&root), [marker.to_string()]);
+}
+
+/// The documented move: copy everything, delete the row, start the server on the copy.
+#[sqlx::test]
+async fn a_moved_storage_with_its_row_deleted_refuses_the_old_worker(pool: PgPool) {
+    let (old_root, m) = maintenance(&pool, 7).await;
+    let link = upload(&m.catalog, b"expired", "e").await;
+    expire(&pool, &link, "1 second").await;
+    let new_root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(new_root.path().join("private")).unwrap();
+    for name in files(&old_root) {
+        let name = format!("private/{name}");
+        std::fs::copy(old_root.path().join(&name), new_root.path().join(&name)).unwrap();
+    }
+    let old = marker(&pool).await;
+    exec(&pool, "DELETE FROM fhost.storage_marker").await;
+
+    let server = serve(&pool, &new_root).await;
+    until(&pool, "EXISTS (SELECT 1 FROM fhost.storage_marker)").await;
+    assert_ne!(marker(&pool).await, old);
+    stop(server).await;
+    assert_refused(&m).await;
+    assert_eq!(objects(&old_root), 1);
+}
+
+#[sqlx::test]
+async fn sigterm_cuts_a_marker_retry_short(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    // A file where the objects go: every attempt fails.
+    std::fs::write(root.path().join("private"), b"").unwrap();
+    let mut server = serve(&pool, &root).await;
+    // The fifth failure starts a wait of 16 s, longer than the exit is given.
+    for _ in 0..5 {
+        server.line("storage marker not ensured").await;
+    }
+    timeout(Duration::from_secs(10), stop(server))
+        .await
+        .expect("the retry delayed the stop");
 }

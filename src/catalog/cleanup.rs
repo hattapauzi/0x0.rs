@@ -243,7 +243,7 @@ impl Catalog {
     /// Marks the configured storage as this database's, or confirms that it still is. Only the
     /// server does this: a worker must not be able to make its own storage look right.
     /// Known limit: after a copy that took the marker along, a worker left on the old storage
-    /// still passes, so move worker and server together.
+    /// still passes unless the row was deleted before the server started on the copy.
     pub async fn ensure_storage_marker(&self) -> Result<(), Error> {
         loop {
             let old = self.storage_marker().await?;
@@ -323,6 +323,8 @@ impl Catalog {
     }
 
     async fn write_marker(&self, marker: Uuid) -> Result<(), Error> {
+        // shortcut: where writes work but reads are denied, or with versioning on, the delete
+        // below fails too and each retry leaves a small object; clean up by hand if that happens.
         let written = timeout(DELETE_TIMEOUT, async {
             let mut writer = self.store.begin(marker).await?;
             writer.push(Bytes::from_static(MARKER)).await?;
