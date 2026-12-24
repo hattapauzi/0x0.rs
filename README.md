@@ -164,6 +164,7 @@ server {
     server_name staff.internal.example;
     ssl_certificate /etc/nginx/staff.pem;
     ssl_certificate_key /etc/nginx/staff.key;
+    access_log off;   # lookup requests carry link IDs in the URL
     location /api/v1/ {
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -216,7 +217,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff purge retry <subject>
 ```
 
-`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. Its `restricted` means the public is currently refused. The API form is `GET /api/v1/files?link=<id><ext>`.
+`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
 
 Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 
