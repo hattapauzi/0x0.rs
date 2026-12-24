@@ -1,7 +1,14 @@
 //! A `clamd` client over its private Unix socket. `Clean` means that the daemon
 //! received the whole file, as the catalog knows it, and answered exactly `OK`.
 
-use std::{io, os::fd::AsRawFd, path::PathBuf, str, time::Duration};
+use std::{
+    io,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    str,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -19,11 +26,15 @@ const ENGINE_DEADLINE: Duration = Duration::from_secs(10);
 const SCAN_DEADLINE: Duration = Duration::from_secs(280);
 const MAX_REPLY: usize = 4096;
 const CHUNK: usize = 64 * 1024;
+/// How long an answer about the engine stands in for asking again.
+const ENGINE_CACHE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Scanner {
     socket: PathBuf,
     max_bytes: u64,
+    /// The last engine answered, and when it was asked. Failures are not kept.
+    recent: Arc<Mutex<Option<(Instant, Engine)>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +72,27 @@ impl std::error::Error for ScanError {}
 
 impl Scanner {
     pub fn new(socket: PathBuf, max_bytes: u64) -> Self {
-        Self { socket, max_bytes }
+        Self {
+            socket,
+            max_bytes,
+            recent: Arc::default(),
+        }
+    }
+
+    /// [`Scanner::engine`], or its answer of a few seconds ago.
+    pub async fn recent_engine(&self) -> Result<Engine, ScanError> {
+        let asked = Instant::now();
+        if let Ok(recent) = self.recent.lock()
+            && let Some((at, engine)) = recent.as_ref()
+            && at.elapsed() < ENGINE_CACHE
+        {
+            return Ok(engine.clone());
+        }
+        let engine = self.engine().await?;
+        if let Ok(mut recent) = self.recent.lock() {
+            *recent = Some((asked, engine.clone()));
+        }
+        Ok(engine)
     }
 
     pub async fn engine(&self) -> Result<Engine, ScanError> {

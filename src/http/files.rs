@@ -293,7 +293,8 @@ pub(crate) fn map_catalog_error(
         CatalogError::Unavailable
         | CatalogError::Conflict
         | CatalogError::Stale
-        | CatalogError::Timeout => {
+        | CatalogError::Timeout
+        | CatalogError::Unscanned => {
             PublicError::Unavailable("service temporarily unavailable", RETRY_AFTER_SECS)
         }
         CatalogError::Integrity

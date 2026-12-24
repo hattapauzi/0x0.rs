@@ -27,6 +27,7 @@ use zero_host::{
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
+    scan::Scanner,
     staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
 };
 
@@ -616,6 +617,9 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         media_config,
         poster_cache: media::PosterCache::default(),
         limiter,
+        scanner: settings
+            .scan_clamd_socket
+            .map(|socket| Scanner::new(socket, settings.scan_max_bytes)),
     };
     http::serve(
         settings.public_bind,

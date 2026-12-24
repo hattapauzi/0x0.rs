@@ -1,15 +1,17 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use tokio::time::Instant;
 use zero_host::{
-    catalog::{ByteClass, Error as CatalogError, InspectError, UploadContext},
+    catalog::{ByteClass, Error as CatalogError, InspectError, ScanGate, Staged, UploadContext},
     limits::{Class, LimitError, Permit, RateKey},
     media,
     names::{NameError, canonicalize},
+    scan::Scanner,
     storage::Scratch,
 };
 
@@ -20,6 +22,13 @@ use super::{
     multipart,
 };
 
+/// The longest wait for a scan result, from the end of the body.
+const SCAN_WAIT: Duration = Duration::from_secs(300);
+/// What a client is told to wait when the scanner cannot vouch for its file.
+const SCAN_RETRY_SECONDS: u32 = 30;
+/// How often a waiting upload keeps its concurrency slot alive.
+const PERMIT_RENEWAL: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadError {
     BadRequest,
@@ -28,6 +37,7 @@ pub enum UploadError {
     TooLarge,
     UnsupportedMedia,
     Empty,
+    Unscannable,
     RateLimited(u32),
     Saturated(u32),
     Unavailable,
@@ -42,6 +52,9 @@ impl UploadError {
             Self::TooLarge => PublicError::PayloadTooLarge("payload too large"),
             Self::UnsupportedMedia => PublicError::UnsupportedMediaType("unsupported media type"),
             Self::Empty => PublicError::UnprocessableEntity("empty file"),
+            Self::Unscannable => {
+                PublicError::UnprocessableEntity("file exceeds the malware scan limits")
+            }
             Self::RateLimited(retry_after) => {
                 PublicError::RateLimited("too many requests", retry_after)
             }
@@ -72,6 +85,56 @@ pub async fn upload(State(state): State<PublicState>, request: Request) -> Respo
         Err(err) => err
             .into_public()
             .response(accept.as_ref(), Surface::Canonical),
+    }
+}
+
+/// The scanner, if the policy wants uploads scanned, and only if it is fit to do so.
+async fn required_scanner(state: &PublicState) -> Result<Option<&Scanner>, UploadError> {
+    let policy = state
+        .catalog
+        .policy()
+        .await
+        .map_err(|_| UploadError::Unavailable)?;
+    if !policy.is_some_and(|policy| policy.virus) {
+        return Ok(None);
+    }
+    let Some(scanner) = &state.scanner else {
+        tracing::warn!("scanning is required but no scanner socket is configured");
+        return Err(UploadError::Saturated(SCAN_RETRY_SECONDS));
+    };
+    state
+        .catalog
+        .scan_health(scanner)
+        .await
+        .map_err(gate_error)?;
+    Ok(Some(scanner))
+}
+
+fn gate_error(gate: ScanGate) -> UploadError {
+    match gate {
+        ScanGate::Infected => UploadError::Restricted,
+        ScanGate::TooLarge => UploadError::Unscannable,
+        ScanGate::Unavailable => UploadError::Saturated(SCAN_RETRY_SECONDS),
+    }
+}
+
+/// A refused staged copy is left to the ordinary cleanup of lapsed leases.
+async fn await_scan(
+    state: &PublicState,
+    scanner: &Scanner,
+    staged: &Staged,
+    wait: Duration,
+    permit: &mut Permit,
+) -> Result<(), UploadError> {
+    let gate = state.catalog.ensure_scanned(scanner, staged, wait);
+    tokio::pin!(gate);
+    loop {
+        tokio::select! {
+            result = &mut gate => return result.map_err(gate_error),
+            () = tokio::time::sleep(PERMIT_RENEWAL) => {
+                let _ = permit.renew().await;
+            }
+        }
     }
 }
 
@@ -128,8 +191,12 @@ async fn run_upload(
     key: &RateKey,
     permit: &mut Permit,
 ) -> Result<Response, UploadError> {
+    // Without a healthy scanner no body byte is read.
+    let scanner = required_scanner(state).await?;
+
     let (staged, raw_filename) =
         multipart::receive(request.into_body(), boundary, state, Some(permit)).await?;
+    let received = Instant::now();
 
     let mut facts = state
         .catalog
@@ -146,6 +213,12 @@ async fn run_upload(
         NameError::Invalid => UploadError::BadRequest,
         NameError::Prohibited => UploadError::UnsupportedMedia,
     })?;
+
+    // Before any decoder sees the bytes.
+    if let Some(scanner) = scanner {
+        let wait = SCAN_WAIT.saturating_sub(received.elapsed());
+        await_scan(state, scanner, &staged, wait, permit).await?;
+    }
 
     // Validate media-signature uploads once before publication; never probe on page view.
     // Skip wasted decode/sandbox work when the canonical extension cannot serve inline media.
@@ -203,6 +276,7 @@ async fn run_upload(
             CatalogError::Timeout => UploadError::Timeout,
             CatalogError::Input => UploadError::BadRequest,
             CatalogError::Restricted => UploadError::Restricted,
+            CatalogError::Unscanned => UploadError::Saturated(SCAN_RETRY_SECONDS),
             CatalogError::Unavailable
             | CatalogError::Stale
             | CatalogError::Absent

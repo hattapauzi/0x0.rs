@@ -95,7 +95,8 @@ impl From<CatalogError> for MediaError {
             CatalogError::Unavailable
             | CatalogError::Conflict
             | CatalogError::Stale
-            | CatalogError::Timeout => Self::Unavailable,
+            | CatalogError::Timeout
+            | CatalogError::Unscanned => Self::Unavailable,
             CatalogError::Integrity
             | CatalogError::Unsatisfiable { .. }
             | CatalogError::Empty

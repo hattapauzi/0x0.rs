@@ -426,10 +426,7 @@ pub struct Settings {
     pub public: PublicSettings,
     pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
-    // Read by the upload gate and rescans in later v0.6 tasks.
-    #[allow(dead_code)]
     pub scan_clamd_socket: Option<PathBuf>,
-    #[allow(dead_code)]
     pub scan_max_bytes: u64,
     pub expired_link_days: u32,
 }

@@ -32,6 +32,7 @@ use zero_host::{
     csv::CsvCache,
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
+    scan::Scanner,
     staff::Staff,
 };
 
@@ -55,6 +56,7 @@ pub struct PublicState {
     pub csv_cache: Arc<CsvCache>,
     pub poster_cache: PosterCache,
     pub limiter: Limiter,
+    pub scanner: Option<Scanner>,
 }
 
 #[cfg(test)]
@@ -74,6 +76,7 @@ impl PublicState {
             access: Arc::new(access),
             poster_cache: PosterCache::default(),
             limiter,
+            scanner: None,
         }
     }
 }

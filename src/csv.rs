@@ -892,7 +892,8 @@ fn map_catalog_error(err: CatalogError) -> CsvError {
         CatalogError::Unavailable
         | CatalogError::Conflict
         | CatalogError::Stale
-        | CatalogError::Timeout => CsvError::Unavailable,
+        | CatalogError::Timeout
+        | CatalogError::Unscanned => CsvError::Unavailable,
         CatalogError::Integrity
         | CatalogError::Unsatisfiable { .. }
         | CatalogError::Empty

@@ -226,7 +226,8 @@ fn map_stage_error(err: zero_host::catalog::Error) -> UploadError {
         | Error::NotFound
         | Error::Unsatisfiable { .. }
         | Error::InvalidPolicy
-        | Error::Conflict => UploadError::Unavailable,
+        | Error::Conflict
+        | Error::Unscanned => UploadError::Unavailable,
     }
 }
 

@@ -115,7 +115,8 @@ fn map_catalog_error(err: CatalogError) -> PreviewError {
         CatalogError::Unavailable
         | CatalogError::Conflict
         | CatalogError::Stale
-        | CatalogError::Timeout => PreviewError::Unavailable,
+        | CatalogError::Timeout
+        | CatalogError::Unscanned => PreviewError::Unavailable,
         CatalogError::Integrity
         | CatalogError::Unsatisfiable { .. }
         | CatalogError::Empty

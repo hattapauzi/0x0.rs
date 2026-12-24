@@ -802,6 +802,14 @@ impl Permit {
         Err(LimitError::Unavailable)
     }
 
+    /// Renews the concurrency lease of work that waits without charging bytes.
+    pub async fn renew(&mut self) -> Result<(), LimitError> {
+        match self.inner.as_mut() {
+            Some(inner) => inner.maybe_renew_lease().await,
+            None => Err(LimitError::Unavailable),
+        }
+    }
+
     /// Settles unused pre-reserved credit and releases the concurrency slot.
     pub async fn release(mut self) -> Result<(), LimitError> {
         let Some(inner) = self.inner.take() else {

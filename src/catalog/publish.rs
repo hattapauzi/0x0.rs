@@ -208,8 +208,14 @@ impl Catalog {
             attribution::check_ban_tx(&mut tx, ctx.client).await?;
         }
         // Before the digest, so the trigger on links does not take it out of order.
-        scan::lock_policy_tx(&mut tx).await?;
+        let required = scan::lock_policy_tx(&mut tx)
+            .await?
+            .filter(|policy| policy.virus);
         lock_digest(&mut tx, staged.digest).await?;
+        let record = match required {
+            Some(_) => scan::lock_record_tx(&mut tx, staged.digest).await?,
+            None => None,
+        };
         let restricted: bool = sqlx::query_scalar(
             "WITH name_scope AS (
                  SELECT restricted FROM fhost.links WHERE digest = $1 AND extension = $2
@@ -303,6 +309,15 @@ impl Catalog {
             }
             _ => Error::Unavailable,
         })?;
+        // Every way to a link passes here, new, revived, extended or with other bytes.
+        // Engine and signatures were judged by `ensure_scanned` moments before.
+        if let Some(rule) = required {
+            match record {
+                Some(record) if record.infected() => return Err(Error::Restricted),
+                Some(record) if record.usable(rule, now) => {}
+                _ => return Err(Error::Unscanned),
+            }
+        }
         let deadline = policy
             .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
             .map_err(|_| Error::InvalidPolicy)?;

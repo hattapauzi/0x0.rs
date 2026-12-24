@@ -22,11 +22,12 @@ pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub(crate) use purge::{Pace, Stop};
 pub use read::{Opened, Resolved};
-pub use scan::Policy;
+pub use scan::{Policy, ScanGate};
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::storage::{Store, StoreError};
@@ -57,6 +58,8 @@ pub struct Catalog {
     limits: Limits,
     stage_lease_ms: i64,
     scratch_dir: Option<PathBuf>,
+    // Clones share the server's upload scan slots.
+    scan_slots: Arc<Semaphore>,
 }
 
 impl Catalog {
@@ -77,6 +80,7 @@ impl Catalog {
             limits,
             stage_lease_ms,
             scratch_dir: None,
+            scan_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
         })
     }
 
@@ -120,9 +124,13 @@ pub enum Error {
     Integrity,
     NotFound,
     Restricted,
-    Unsatisfiable { size: u64 },
+    Unsatisfiable {
+        size: u64,
+    },
     InvalidPolicy,
     Conflict,
+    /// The policy wants a clean scan of these bytes and there is none.
+    Unscanned,
 }
 
 impl fmt::Display for Error {
@@ -141,6 +149,7 @@ impl fmt::Display for Error {
             Self::Unsatisfiable { .. } => "unsatisfiable byte range",
             Self::InvalidPolicy => "invalid retention policy",
             Self::Conflict => "catalog transaction conflict",
+            Self::Unscanned => "content has not passed a malware scan",
         })
     }
 }
@@ -165,6 +174,8 @@ impl From<sqlx::Error> for Error {
             .as_deref()
         {
             Some("23505" | "40001") => Self::Conflict,
+            // fhost.require_scan, migration 0017.
+            Some("ZS001") => Self::Unscanned,
             _ => Self::Unavailable,
         }
     }

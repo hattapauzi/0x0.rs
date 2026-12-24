@@ -1,12 +1,26 @@
 mod support;
 
-use std::{future::Future, os::fd::AsRawFd, path::PathBuf, time::Duration};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use sqlx::{
     Connection, PgConnection, PgPool,
     types::chrono::{DateTime, Utc},
 };
-use support::{WAIT, replica::database_url, session, wait_for_blocker};
+use support::{
+    WAIT,
+    replica::{ORIGIN, Replica, Site, database_url},
+    session, wait_for_blocker,
+};
 use uuid::Uuid;
 
 use bytes::Bytes;
@@ -15,12 +29,13 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::{TcpStream, UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Error, Limits},
+    catalog::{ByteKind, CanonicalName, Error, Limits, ScanGate},
     retention::Retention,
     scan::{ScanError, Scanner, Verdict},
     storage::{ByteStream, StoreError},
@@ -45,11 +60,16 @@ where
 /// Read one `zINSTREAM` request up to its terminator, or as far as the client got.
 async fn instream(stream: &mut UnixStream) -> (Vec<u8>, bool) {
     let mut command = [0; 10];
-    let mut body = Vec::new();
     if stream.read_exact(&mut command).await.is_err() {
-        return (body, false);
+        return (Vec::new(), false);
     }
     assert_eq!(&command, b"zINSTREAM\0");
+    chunks(stream).await
+}
+
+/// The chunks that follow the command.
+async fn chunks(stream: &mut UnixStream) -> (Vec<u8>, bool) {
+    let mut body = Vec::new();
     loop {
         let Ok(length) = stream.read_u32().await else {
             return (body, false);
@@ -892,8 +912,8 @@ async fn off_or_absent_policy_allows_publishing(pool: PgPool) {
     publish("off").await.unwrap();
     v05_publish(&pool, "old").await.unwrap();
     apply(&pool, &REQUIRED).await;
-    // Until the upload gate scans, a required policy lets nothing new out.
-    assert_eq!(publish("on").await.unwrap_err(), Error::Unavailable);
+    // Nothing scanned it, so a required policy does not let it out.
+    assert_eq!(publish("on").await.unwrap_err(), Error::Unscanned);
     assert_eq!(links(&pool).await, 3);
     apply(&pool, &OFF).await;
     publish("on").await.unwrap();
@@ -1208,4 +1228,548 @@ async fn publish_locks_the_policy_before_the_digest(pool: PgPool) {
     };
     let (_, published, ()) = tokio::join!(apply(&pool, &OFF), publish, check);
     published.unwrap();
+}
+
+// Scan before publishing: real servers in front of a fake daemon.
+
+/// A daemon that serves every connection, and shows the test each file it is given.
+struct Daemon {
+    _dir: TempDir,
+    socket: PathBuf,
+    rules: Arc<Mutex<Rules>>,
+    contacts: Arc<AtomicUsize>,
+    scans: mpsc::UnboundedReceiver<Held>,
+    accept: JoinHandle<()>,
+}
+
+struct Rules {
+    signatures: u32,
+    signed: DateTime<Utc>,
+    /// The answer to every file; `None` leaves each one to the test.
+    verdict: Option<&'static [u8]>,
+}
+
+/// A file the daemon has read in full.
+struct Held {
+    body: Vec<u8>,
+    reply: oneshot::Sender<&'static [u8]>,
+}
+
+const OK: &[u8] = b"stream: OK\0";
+const EICAR: &[u8] = b"stream: Eicar-Signature FOUND\0";
+
+impl Daemon {
+    fn new(verdict: Option<&'static [u8]>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("clamd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let rules = Arc::new(Mutex::new(Rules {
+            signatures: 28218,
+            signed: Utc::now(),
+            verdict,
+        }));
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let (held, scans) = mpsc::unbounded_channel();
+        let accept = tokio::spawn({
+            let (rules, contacts) = (rules.clone(), contacts.clone());
+            async move {
+                loop {
+                    let stream = listener.accept().await.unwrap().0;
+                    contacts.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(converse(stream, rules.clone(), held.clone()));
+                }
+            }
+        });
+        Self {
+            _dir: dir,
+            socket,
+            rules,
+            contacts,
+            scans,
+            accept,
+        }
+    }
+
+    fn rules(&self) -> std::sync::MutexGuard<'_, Rules> {
+        self.rules.lock().unwrap()
+    }
+
+    /// The next file, waiting for one.
+    async fn next(&mut self) -> Held {
+        timeout(SLOW, self.scans.recv()).await.unwrap().unwrap()
+    }
+
+    /// How many files arrived since the last look.
+    fn scanned(&mut self) -> usize {
+        std::iter::from_fn(|| self.scans.try_recv().ok()).count()
+    }
+
+    fn stop(&self) {
+        self.accept.abort();
+        std::fs::remove_file(&self.socket).unwrap();
+    }
+}
+
+async fn converse(
+    mut stream: UnixStream,
+    rules: Arc<Mutex<Rules>>,
+    held: mpsc::UnboundedSender<Held>,
+) {
+    let mut command = [0; 9];
+    if stream.read_exact(&mut command).await.is_err() {
+        return;
+    }
+    if &command == b"zVERSION\0" {
+        let reply = {
+            let rules = rules.lock().unwrap();
+            format!(
+                "ClamAV 1.5.5/{}/{}\0",
+                rules.signatures,
+                rules.signed.format("%a %b %e %H:%M:%S %Y")
+            )
+        };
+        let _ = stream.write_all(reply.as_bytes()).await;
+        return;
+    }
+    assert_eq!(&command, b"zINSTREAM");
+    assert_eq!(stream.read_u8().await.unwrap(), 0);
+    let (body, true) = chunks(&mut stream).await else {
+        return;
+    };
+    let verdict = rules.lock().unwrap().verdict;
+    let (reply, answer) = oneshot::channel();
+    let _ = held.send(Held { body, reply });
+    let verdict = match verdict {
+        Some(verdict) => verdict,
+        None => match answer.await {
+            Ok(verdict) => verdict,
+            Err(_) => return,
+        },
+    };
+    let _ = stream.write_all(verdict).await;
+}
+
+/// For what has to happen on a loaded machine.
+const SLOW: Duration = Duration::from_secs(60);
+
+/// A site whose policy requires scanning, unless told otherwise.
+async fn site(pool: &PgPool) -> Site {
+    apply(pool, &REQUIRED).await;
+    Site::new(pool).await
+}
+
+async fn server(site: &Site, daemon: &Daemon) -> Replica {
+    let socket = daemon.socket.to_str().unwrap();
+    site.replica_with(
+        &site.dir.path().join("scratch"),
+        ORIGIN,
+        &[("SCAN_CLAMD_SOCKET", socket)],
+    )
+    .await
+}
+
+fn form(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(b"\r\n--edge--\r\n");
+    body
+}
+
+/// Sends the headers of an upload and as much of `body` as is given.
+async fn send(addr: SocketAddr, length: usize, body: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: public\r\nConnection: close\r\n\
+         Content-Type: multipart/form-data; boundary=edge\r\nContent-Length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream
+}
+
+/// The status and the whole response.
+async fn answer(mut stream: TcpStream) -> (u16, String) {
+    let mut response = Vec::new();
+    timeout(SLOW, stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&response).into_owned();
+    (
+        text.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        text,
+    )
+}
+
+async fn upload(addr: SocketAddr, name: &str, bytes: &[u8]) -> (u16, String) {
+    let body = form(name, bytes);
+    answer(send(addr, body.len(), &body).await).await
+}
+
+/// An upload that runs on its own.
+fn uploading(replica: &Replica, bytes: &'static [u8]) -> JoinHandle<(u16, String)> {
+    let addr = replica.public;
+    tokio::spawn(async move { upload(addr, "file.txt", bytes).await })
+}
+
+/// Refused for now, saying when to come back.
+fn retry_later((status, response): (u16, String)) {
+    assert_eq!(status, 503, "{response}");
+    assert!(response.contains("retry-after: 30\r\n"), "{response}");
+}
+
+async fn until(pool: &PgPool, condition: &str) {
+    timeout(SLOW, async {
+        while !sqlx::query_scalar::<_, bool>(&format!("SELECT {condition}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never true: {condition}"));
+}
+
+/// Waits until this many uploads have their bytes stored and await a link.
+async fn staged(pool: &PgPool, count: i64) {
+    until(
+        pool,
+        &format!("(SELECT count(*) FROM fhost.generations WHERE state = 'verified') >= {count}"),
+    )
+    .await;
+}
+
+async fn sql(pool: &PgPool, statement: &str) {
+    sqlx::query(statement).execute(pool).await.unwrap();
+}
+
+async fn truth(pool: &PgPool, condition: &str) -> bool {
+    sqlx::query_scalar(&format!("SELECT {condition}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn identical_uploads_scan_once(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replicas = [
+        server(&site, &daemon).await,
+        server(&site, &daemon).await,
+        server(&site, &daemon).await,
+    ];
+    let uploads: Vec<_> = replicas.iter().map(|r| uploading(r, b"same")).collect();
+    let scan = daemon.next().await;
+    assert_eq!(scan.body, b"same");
+    staged(&pool, 3).await;
+    scan.reply.send(OK).unwrap();
+    for upload in uploads {
+        let (status, response) = upload.await.unwrap();
+        assert_eq!(status, 200, "{response}");
+    }
+    assert_eq!(daemon.scanned(), 0);
+    assert_eq!(links(&pool).await, 1);
+}
+
+#[sqlx::test]
+async fn leader_disconnect_does_not_cancel(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    let body = form("file.txt", b"left behind");
+    let leader = send(replica.public, body.len(), &body).await;
+    let scan = daemon.next().await;
+    let followers = [
+        uploading(&replica, b"left behind"),
+        uploading(&replica, b"left behind"),
+    ];
+    staged(&pool, 3).await;
+    let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.rate_leases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    drop(leader);
+    // The server gives the leader's upload slot back once it has noticed.
+    until(
+        &pool,
+        &format!("(SELECT count(*) FROM fhost.rate_leases) < {leases}"),
+    )
+    .await;
+    scan.reply.send(OK).unwrap();
+    for follower in followers {
+        assert_eq!(follower.await.unwrap().0, 200);
+    }
+    assert_eq!(daemon.scanned(), 0);
+}
+
+#[sqlx::test]
+async fn leader_crash_is_taken_over(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let (one, two) = (server(&site, &daemon).await, server(&site, &daemon).await);
+    let first = uploading(&one, b"taken over");
+    let stalled = daemon.next().await;
+    let second = uploading(&two, b"taken over");
+    staged(&pool, 2).await;
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET lease_until = clock_timestamp()",
+    )
+    .await;
+    daemon.next().await.reply.send(OK).unwrap();
+    assert_eq!(second.await.unwrap().0, 200);
+
+    // The old holder's answer changes nothing, though its own upload heeds it.
+    stalled.reply.send(EICAR).unwrap();
+    assert_eq!(first.await.unwrap().0, 451);
+    assert!(
+        truth(
+            &pool,
+            "infected_at IS NULL AND clean_at IS NOT NULL FROM fhost.scans"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn failed_leader_is_taken_over(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    let first = uploading(&replica, b"second try");
+    let broken = daemon.next().await;
+    let second = uploading(&replica, b"second try");
+    staged(&pool, 2).await;
+    broken.reply.send(b"stream: what ERROR\0").unwrap();
+    retry_later(first.await.unwrap());
+    daemon.next().await.reply.send(OK).unwrap();
+    assert_eq!(second.await.unwrap().0, 200);
+    assert!(
+        truth(
+            &pool,
+            "failure IS NULL AND lease_token IS NULL FROM fhost.scans"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn outage_is_503_and_downloads_work(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let healthy = server(&site, &daemon).await;
+    let (status, response) = upload(healthy.public, "file.txt", b"kept").await;
+    assert_eq!(status, 200, "{response}");
+    let path = response.rsplit_once("127.0.0.1:8080").unwrap().1.trim();
+
+    daemon.stop();
+    // Neither server has an answer to remember.
+    let down = server(&site, &daemon).await;
+    let unset = site.replica().await;
+    for replica in [&down, &unset] {
+        // Refused before a byte of the body, known content or not.
+        retry_later(answer(send(replica.public, 1000, b"").await).await);
+        let (status, body) =
+            support::replica::raw(replica.public, "GET", &format!("/download{path}"), &[], "")
+                .await;
+        assert_eq!((status, body.as_str()), (200, "kept"));
+    }
+}
+
+#[sqlx::test]
+async fn stale_signatures_refuse(pool: PgPool) {
+    let site = site(&pool).await;
+    let hour = Duration::from_secs(3600);
+    for signed in [Utc::now() - hour * 49, Utc::now() + hour] {
+        let mut daemon = Daemon::new(Some(OK));
+        daemon.rules().signed = signed;
+        let replica = server(&site, &daemon).await;
+        retry_later(answer(send(replica.public, 1000, b"").await).await);
+        assert_eq!(daemon.scanned(), 0);
+    }
+}
+
+#[sqlx::test]
+async fn limit_is_422(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(
+        b"stream: Heuristics.Limits.Exceeded.MaxScanSize FOUND\0",
+    ));
+    let replica = server(&site, &daemon).await;
+    let (status, response) = upload(replica.public, "file.txt", b"too deep").await;
+    assert_eq!(status, 422, "{response}");
+    assert!(
+        truth(
+            &pool,
+            "failure = 'limit' AND infected_at IS NULL FROM fhost.scans"
+        )
+        .await
+    );
+    assert_eq!(links(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn infected_is_451(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(EICAR));
+    let replica = server(&site, &daemon).await;
+    for _ in 0..2 {
+        let (status, response) = upload(replica.public, "file.txt", b"bad").await;
+        assert_eq!(status, 451, "{response}");
+        assert!(!response.contains("Eicar"), "{response}");
+    }
+    assert_eq!(daemon.scanned(), 1);
+    assert!(
+        truth(
+            &pool,
+            "detection = 'Eicar-Signature' AND clean_at IS NULL FROM fhost.scans"
+        )
+        .await
+    );
+    assert_eq!(links(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn policy_change_before_commit_rejects(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    let upload = uploading(&replica, b"overtaken");
+    let scan = daemon.next().await;
+    apply(&pool, &[REQUIRED[0], ("SCAN_RESCAN_DAYS", "8")]).await;
+    scan.reply.send(OK).unwrap();
+    retry_later(upload.await.unwrap());
+    assert_eq!(links(&pool).await, 0);
+
+    // Whatever else publishes is held to the same check.
+    let staged = site.catalog.stage(source(&[b"never asked"])).await.unwrap();
+    let published = site
+        .catalog
+        .publish(
+            staged,
+            CanonicalName::new("file", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 7 },
+        )
+        .await;
+    assert!(published.is_err());
+    assert_eq!(links(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn reuse_needs_a_usable_result(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let again = async |replica: &Replica| {
+        let (status, response) = upload(replica.public, "file.txt", b"again").await;
+        assert_eq!(status, 200, "{response}");
+    };
+    again(&replica).await;
+    again(&replica).await;
+    assert_eq!(daemon.scanned(), 1);
+
+    for spoil in [
+        "clean_at = clock_timestamp() - interval '8 days'",
+        "clean_revision = 0",
+        "failure = 'scanner'",
+    ] {
+        sql(&pool, &format!("UPDATE fhost.scans SET {spoil}")).await;
+        // The link exists and needs no extension, yet is not handed out unchecked.
+        let staged = site.catalog.stage(source(&[b"again"])).await.unwrap();
+        let published = site
+            .catalog
+            .publish(
+                staged,
+                CanonicalName::new("file", ".txt"),
+                ByteKind::Text,
+                Retention::Fixed { days: 1 },
+            )
+            .await;
+        assert!(published.is_err(), "{spoil}");
+        again(&replica).await;
+        assert_eq!(daemon.scanned(), 1, "{spoil}");
+    }
+
+    daemon.rules().signatures += 1;
+    // A new server has no remembered answer about the signatures.
+    again(&server(&site, &daemon).await).await;
+    assert_eq!(daemon.scanned(), 1);
+}
+
+#[sqlx::test]
+async fn scan_runs_before_media_validation(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let replica = server(&site, &daemon).await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let addr = replica.public;
+    let upload = tokio::spawn(async move { upload(addr, "pic.png", &png).await });
+    let scan = daemon.next().await;
+    let decoded = "EXISTS (SELECT 1 FROM fhost.generation_facts WHERE media_kind IS NOT NULL)";
+    assert!(!truth(&pool, decoded).await);
+    scan.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap().0, 200);
+    assert!(truth(&pool, decoded).await);
+}
+
+#[sqlx::test]
+async fn disabled_policy_never_contacts_clamd(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let daemon = Daemon::new(Some(EICAR));
+    let replica = server(&site, &daemon).await;
+    assert_eq!(
+        upload(replica.public, "a.txt", b"never configured").await.0,
+        200
+    );
+    apply(&pool, &OFF).await;
+    assert_eq!(upload(replica.public, "b.txt", b"off").await.0, 200);
+    assert_eq!(daemon.contacts.load(Ordering::SeqCst), 0);
+    assert!(truth(&pool, "count(*) = 0 FROM fhost.scans").await);
+}
+
+#[sqlx::test]
+async fn busy_scanner_is_503(pool: PgPool) {
+    apply(&pool, &REQUIRED).await;
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    let mut daemon = Daemon::new(None);
+    let scanner = Scanner::new(daemon.socket.clone(), MAX);
+
+    let mut running = Vec::new();
+    let mut held = Vec::new();
+    for bytes in [b"one", b"two", b"3rd", b"4th"] {
+        let (catalog, scanner) = (catalog.clone(), scanner.clone());
+        let staged = catalog.stage(source(&[bytes])).await.unwrap();
+        running.push(tokio::spawn(async move {
+            catalog.ensure_scanned(&scanner, &staged, SLOW).await
+        }));
+        held.push(daemon.next().await);
+    }
+    // A fifth digest, and a second upload of the first, give up when their time is over.
+    for bytes in [b"5th", b"one"] {
+        let staged = catalog.stage(source(&[bytes])).await.unwrap();
+        let waited = catalog
+            .ensure_scanned(&scanner, &staged, Duration::from_secs(2))
+            .await;
+        assert_eq!(waited, Err(ScanGate::Unavailable));
+    }
+    assert_eq!(daemon.scanned(), 0);
+    // A queued upload holds no digest.
+    assert!(truth(&pool, "count(*) = 4 FROM fhost.scans").await);
+    for scan in held {
+        scan.reply.send(OK).unwrap();
+    }
+    for upload in running {
+        assert_eq!(upload.await.unwrap(), Ok(()));
+    }
 }
