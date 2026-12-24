@@ -309,7 +309,7 @@ pub(super) fn load_access(
     Ok(settings)
 }
 
-fn number<T: FromStr>(
+pub(super) fn number<T: FromStr>(
     cli: Option<T>,
     env: Option<String>,
     file: Option<T>,

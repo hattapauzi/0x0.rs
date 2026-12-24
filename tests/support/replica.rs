@@ -84,17 +84,6 @@ impl Site {
         staff_origin: &str,
         settings: &[(&str, &str)],
     ) -> Replica {
-        let db: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
-        let base = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let (prefix, rest) = base.split_once("://").unwrap();
-        let (authority, tail) = rest.split_once('/').unwrap();
-        let query = tail
-            .split_once('?')
-            .map(|(_, q)| format!("?{q}"))
-            .unwrap_or_default();
         let (public, admin) = server_addrs();
         let child = Command::new(env!("CARGO_BIN_EXE_0x0"))
             .args([
@@ -116,10 +105,7 @@ impl Site {
             ])
             .env_clear()
             .envs(settings.iter().copied())
-            .env(
-                "DATABASE_URL",
-                format!("{prefix}://{authority}/{db}{query}"),
-            )
+            .env("DATABASE_URL", database_url(&self.pool).await)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -201,6 +187,17 @@ impl Site {
             .await
             .unwrap()
     }
+}
+
+/// `DATABASE_URL` for `pool`'s test database, for spawned binaries.
+pub async fn database_url(pool: &PgPool) -> String {
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let base = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let (prefix, query) = base.split_once('?').unwrap_or((&base, ""));
+    format!("{}/{db}?{query}", prefix.rsplit_once('/').unwrap().0)
 }
 
 /// Public and admin addresses for one spawned server, on a loopback address of

@@ -6,10 +6,13 @@ use sqlx::{
     PgPool, Postgres, Transaction,
     types::chrono::{DateTime, Utc},
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use uuid::Uuid;
 
-use super::{Failure, JobError, JobKind, Lease, claim};
+use super::{Failure, JobError, JobKind, Lease, claim, schedule_due};
 use crate::{
     catalog::{Catalog, Deletion, Error, Pace, Reclaimed, Stop, attribution},
     staff::sessions,
@@ -24,12 +27,20 @@ const PAGE: u32 = 1000;
 /// This many storage refusals in a row end a run: the backend is likely down.
 const REFUSALS: u32 = 20;
 /// The range of `expired_link_days`.
-const LINK_DAYS: std::ops::RangeInclusive<u32> = 1..=3650;
+pub const EXPIRED_LINK_DAYS: std::ops::RangeInclusive<u32> = 1..=3650;
+/// How often an idle worker looks for a job.
+const WORKER_POLL: Duration = Duration::from_secs(5);
+const SCHEDULER_POLL: Duration = Duration::from_secs(30);
+/// Doubles with each further database failure, up to the maximum.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How a run that kept its lease ended.
 enum End {
     Done,
     Again,
+    /// Asked to stop with work left.
+    Stopped,
     Failed(Failure),
 }
 
@@ -39,6 +50,8 @@ pub struct Maintenance {
     /// `0` removes all attribution.
     pub attribution_days: u32,
     pub expired_link_days: u32,
+    /// Turns `true` to stop: between batches and objects the job goes back to the queue.
+    pub stop: watch::Receiver<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +60,8 @@ pub enum Ran {
     Done(JobKind),
     /// Work is left and the job is queued again.
     Again(JobKind),
+    /// Stopped on request: the job is queued again and the attempt not counted.
+    Released(JobKind),
     Failed(JobKind),
 }
 
@@ -57,6 +72,42 @@ impl Maintenance {
             Some(lease) => self.run(lease).await,
             None => Ok(Ran::Idle),
         }
+    }
+
+    /// Runs due jobs until asked to stop or, with `drain`, until none is due.
+    /// `false` if a drain did not get that far or one of its jobs did not succeed.
+    pub async fn work(&self, drain: bool) -> bool {
+        let mut clean = true;
+        let mut drained = false;
+        repeat(&self.stop, async || {
+            let Some(lease) = claim(&self.pool).await? else {
+                drained = drain;
+                return Ok(if drain {
+                    Next::Exit
+                } else {
+                    Next::After(WORKER_POLL)
+                });
+            };
+            let kind = lease.kind().as_str();
+            match self.run(lease).await {
+                Ok(Ran::Done(_)) => tracing::info!(kind, "job succeeded"),
+                Ok(Ran::Again(_)) => tracing::info!(kind, "job has work left"),
+                Ok(Ran::Released(_)) => tracing::info!(kind, "job released"),
+                Ok(Ran::Failed(_)) => {
+                    clean = false;
+                    tracing::warn!(kind, "job failed");
+                }
+                Ok(Ran::Idle) => {}
+                Err(error) => {
+                    // The end of the job was not recorded.
+                    clean &= error == JobError::Stale;
+                    return Err(error);
+                }
+            }
+            Ok(Next::Now)
+        })
+        .await;
+        !drain || (drained && clean)
     }
 
     /// Runs a claimed job. `Stale` means another worker owns it: nothing was recorded.
@@ -73,7 +124,7 @@ impl Maintenance {
             JobKind::Attribution | JobKind::Bans | JobKind::Housekeeping => {
                 self.batches(&lease, started).await
             }
-            JobKind::Reclaim if !LINK_DAYS.contains(&self.expired_link_days) => {
+            JobKind::Reclaim if !EXPIRED_LINK_DAYS.contains(&self.expired_link_days) => {
                 Ok(End::Failed(Failure::Internal))
             }
             JobKind::Reclaim => self.reclaim(&lease, started).await,
@@ -88,6 +139,10 @@ impl Maintenance {
                 lease.again().await?;
                 return Ok(Ran::Again(kind));
             }
+            Ok(End::Stopped) => {
+                lease.release().await?;
+                return Ok(Ran::Released(kind));
+            }
             Ok(End::Failed(failure)) => failure,
             Err(JobError::Stale) => return Err(JobError::Stale),
             Err(JobError::Unavailable) => Failure::Database,
@@ -98,6 +153,9 @@ impl Maintenance {
 
     async fn batches(&self, lease: &Lease, started: Instant) -> Result<End, JobError> {
         while self.batch(lease).await? {
+            if self.stopping() {
+                return Ok(End::Stopped);
+            }
             if started.elapsed() >= RUN_BUDGET {
                 return Ok(End::Again);
             }
@@ -122,6 +180,9 @@ impl Maintenance {
                 tx.commit().await?;
                 if changed == 0 {
                     break;
+                }
+                if self.stopping() {
+                    return Ok(End::Stopped);
                 }
                 if started.elapsed() >= RUN_BUDGET {
                     return Ok(End::Again);
@@ -150,6 +211,9 @@ impl Maintenance {
                     .await
                     .map_err(unavailable)?;
                 for generation in found {
+                    if self.stopping() {
+                        return Ok(End::Stopped);
+                    }
                     if attempted && started.elapsed() >= RUN_BUDGET {
                         return Ok(end(refused, End::Again));
                     }
@@ -182,7 +246,11 @@ impl Maintenance {
 
     /// Moves every pending, confirmed purge as far as it can go now.
     async fn purges(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
-        let pace = Pace { lease, until };
+        let pace = Pace {
+            lease,
+            until,
+            stop: &self.stop,
+        };
         let mut attempted = false;
         let mut processed = false;
         let mut worst = Deletion::Done;
@@ -205,6 +273,9 @@ impl Maintenance {
                 after = digests.last().copied();
                 let more = after.is_some_and(|after| after < last);
                 for digest in digests.into_iter().take_while(|digest| *digest <= last) {
+                    if self.stopping() {
+                        return Ok(End::Stopped);
+                    }
                     if processed && Instant::now() >= until {
                         return Ok(end(worst, End::Again));
                     }
@@ -216,6 +287,7 @@ impl Maintenance {
                         .await
                     {
                         Ok(outcome) => worst = worst.max(outcome),
+                        Err(Stop::Budget) if self.stopping() => return Ok(End::Stopped),
                         Err(Stop::Budget) => return Ok(end(worst, End::Again)),
                         Err(Stop::Lease(error)) => return Err(error),
                         Err(Stop::Catalog(_)) => return Err(JobError::Unavailable),
@@ -231,6 +303,10 @@ impl Maintenance {
             }
         }
         Ok(end(worst, End::Done))
+    }
+
+    fn stopping(&self) -> bool {
+        *self.stop.borrow()
     }
 
     /// Deletes up to `BATCH` rows in one transaction and reports whether more may remain.
@@ -249,6 +325,58 @@ impl Maintenance {
         };
         tx.commit().await?;
         Ok(more)
+    }
+}
+
+/// Queues due jobs every 30 s until asked to stop.
+pub async fn scheduler(pool: &PgPool, stop: &watch::Receiver<bool>) {
+    repeat(stop, async || {
+        let queued = schedule_due(pool).await?;
+        if queued > 0 {
+            tracing::info!(queued, "jobs queued");
+        }
+        Ok(Next::After(SCHEDULER_POLL))
+    })
+    .await;
+}
+
+enum Next {
+    Now,
+    After(Duration),
+    Exit,
+}
+
+/// Repeats `step` until it or `stop` says to end. A database that goes away is
+/// waited for; a stop request cuts any wait short.
+async fn repeat(
+    stop: &watch::Receiver<bool>,
+    mut step: impl AsyncFnMut() -> Result<Next, JobError>,
+) {
+    let mut stop = stop.clone();
+    let mut backoff = FIRST_BACKOFF;
+    while !*stop.borrow() {
+        let wait = match step().await {
+            Ok(next) => {
+                backoff = FIRST_BACKOFF;
+                match next {
+                    Next::Now => continue,
+                    Next::After(wait) => wait,
+                    Next::Exit => return,
+                }
+            }
+            // Another worker owns that job now; nothing is left to record.
+            Err(JobError::Stale) => {
+                tracing::warn!("job lease lost");
+                continue;
+            }
+            Err(JobError::Unavailable) => {
+                tracing::warn!("database unavailable; retrying");
+                let wait = backoff;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                wait
+            }
+        };
+        let _ = timeout(wait, stop.wait_for(|stopping| *stopping)).await;
     }
 }
 

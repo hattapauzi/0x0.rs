@@ -10,7 +10,7 @@ use sqlx::{
     Postgres, Transaction,
     types::chrono::{DateTime, Utc},
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::{
@@ -91,13 +91,14 @@ impl ConfirmedPurge {
 pub(crate) struct Pace<'a> {
     pub lease: &'a Lease,
     pub until: Instant,
+    pub stop: &'a watch::Receiver<bool>,
 }
 
 /// Why [`Catalog::destroy`] ended early.
 pub(crate) enum Stop {
     /// The job lease, checked before each object.
     Lease(JobError),
-    /// The time budget, after at least one object.
+    /// The time budget, after at least one object, or a request to stop.
     Budget,
     Catalog(ModerationError),
 }
@@ -433,7 +434,7 @@ impl Catalog {
         for (generation, key, token) in claims {
             // Claims left behind by stopping lapse and are taken again.
             if let Some((pace, attempted)) = &mut pace {
-                if **attempted && Instant::now() >= pace.until {
+                if *pace.stop.borrow() || (**attempted && Instant::now() >= pace.until) {
                     return Err(Stop::Budget);
                 }
                 pace.lease.renew().await.map_err(Stop::Lease)?;

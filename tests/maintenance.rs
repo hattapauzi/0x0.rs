@@ -2,6 +2,7 @@ mod support;
 
 use std::{
     net::IpAddr,
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -12,8 +13,13 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use sqlx::{Connection, PgConnection, PgPool};
-use support::{WAIT, catalog, session, wait_for_blocker};
-use tokio::time::timeout;
+use support::{WAIT, catalog, replica::database_url, session, wait_for_blocker};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, ChildStderr, Command},
+    sync::watch,
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
 use zero_host::{
     catalog::{
@@ -35,6 +41,7 @@ fn maintenance(pool: &PgPool, attribution_days: u32) -> (tempfile::TempDir, Main
         pool: pool.clone(),
         attribution_days,
         expired_link_days: 30,
+        stop: watch::channel(false).1,
     };
     (root, maintenance)
 }
@@ -752,8 +759,10 @@ async fn twenty_refusals_in_a_row_end_the_run(pool: PgPool) {
 }
 
 /// Deletes over S3 that end the running job's lease as they arrive.
-async fn lease_ending_store(
+/// A store whose deletes, while in flight, end the job lease or, with `stop`, ask to stop.
+async fn interrupting_store(
     pool: &PgPool,
+    stop: Option<Arc<watch::Sender<bool>>>,
 ) -> (Catalog, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     use axum::{Router, http::StatusCode, routing::delete};
     let deletes = Arc::new(AtomicUsize::new(0));
@@ -763,11 +772,19 @@ async fn lease_ending_store(
             let (pool, deletes) = (pool.clone(), deletes.clone());
             move || async move {
                 deletes.fetch_add(1, Ordering::Relaxed);
-                exec(
-                    &pool,
-                    "UPDATE fhost.jobs SET lease_until = clock_timestamp() WHERE state = 'running'",
-                )
-                .await;
+                match stop {
+                    Some(stop) => {
+                        stop.send_replace(true);
+                    }
+                    None => {
+                        exec(
+                            &pool,
+                            "UPDATE fhost.jobs SET lease_until = clock_timestamp()
+                             WHERE state = 'running'",
+                        )
+                        .await
+                    }
+                }
                 StatusCode::NO_CONTENT
             }
         })
@@ -797,7 +814,7 @@ async fn a_lost_lease_stops_before_the_next_object(pool: PgPool) {
         let link = upload(&m.catalog, bytes, name).await;
         expire(&pool, &link, "1 second").await;
     }
-    let (catalog, deletes, server) = lease_ending_store(&pool).await;
+    let (catalog, deletes, server) = interrupting_store(&pool, None).await;
     purge(&m.catalog, &admin, &purged).await;
     m.catalog = catalog;
     for (done, kind) in [JobKind::Purges, JobKind::Reclaim].into_iter().enumerate() {
@@ -1524,4 +1541,593 @@ async fn invalid_link_days_are_an_internal_failure(pool: PgPool) {
         );
         assert_eq!(names(&pool).await, ["a"]);
     }
+}
+
+/// A stop request during one delete lets it finish and starts no other.
+#[sqlx::test]
+async fn a_stop_releases_between_objects(pool: PgPool) {
+    let (root, mut m) = maintenance(&pool, 7);
+    let admin = admin(&pool).await;
+    let purged = upload(&m.catalog, b"purged", "p").await;
+    upload(&m.catalog, b"purged", "p").await;
+    for (bytes, name) in [(b"one", "a"), (b"two", "b")] {
+        let link = upload(&m.catalog, bytes, name).await;
+        expire(&pool, &link, "1 second").await;
+    }
+    purge(&m.catalog, &admin, &purged).await;
+    for (done, kind) in [JobKind::Purges, JobKind::Reclaim].into_iter().enumerate() {
+        let (stop, stopped) = watch::channel(false);
+        let (catalog, deletes, server) = interrupting_store(&pool, Some(Arc::new(stop))).await;
+        (m.catalog, m.stop) = (catalog, stopped);
+        assert_eq!(run(&m, kind).await, Ran::Released(kind), "{done}");
+        assert_eq!(deletes.load(Ordering::Relaxed), 1, "{kind:?}");
+        assert_released(&pool).await;
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+        server.abort();
+    }
+    drop(root);
+}
+
+#[sqlx::test]
+async fn a_stop_releases_between_batches(pool: PgPool) {
+    let (_root, mut m) = maintenance(&pool, 7);
+    sqlx::query(
+        "INSERT INTO fhost.network_bans (id, network, reason, created_by, created_at, expires_at)
+         SELECT gen_random_uuid(), '192.0.2.0/24', 'spam', $1,
+                clock_timestamp() - interval '1 day', clock_timestamp() - interval '1 second'
+         FROM generate_series(1, 1001)",
+    )
+    .bind(account(&pool).await)
+    .execute(&pool)
+    .await
+    .unwrap();
+    m.stop = watch::channel(true).1;
+    assert_eq!(run(&m, JobKind::Bans).await, Ran::Released(JobKind::Bans));
+    assert_eq!(bans(&pool).await.len(), 1);
+    assert_released(&pool).await;
+}
+
+/// Pending, due at once, and the interrupted attempt not counted.
+async fn assert_released(pool: &PgPool) {
+    let row: (String, i32, bool, bool) = sqlx::query_as(
+        "SELECT state, attempts, run_after <= clock_timestamp(), lease_token IS NULL
+         FROM fhost.jobs ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("pending".into(), 0, true, true));
+}
+
+/// Ample for a spawned binary on a slow machine.
+const LONG: Duration = Duration::from_secs(60);
+
+/// A spawned `0x0`, killed when the test ends however it ends.
+struct Process {
+    child: Child,
+    lines: tokio::io::Lines<BufReader<ChildStderr>>,
+    log: String,
+    /// The worker's, which must lie outside the storage root.
+    _scratch: tempfile::TempDir,
+}
+
+impl Process {
+    fn spawn(url: &str, root: &tempfile::TempDir, args: &[&str], vars: &[(&str, &str)]) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_0x0"));
+        command.args(args);
+        if args[0] == "worker" {
+            command
+                .args(["--storage-backend", "local", "--storage-root"])
+                .arg(root.path())
+                .arg("--storage-scratch")
+                .arg(scratch.path());
+        }
+        let mut child = command
+            .current_dir(root.path())
+            .env_clear()
+            .envs(vars.iter().copied())
+            .env("DATABASE_URL", url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        Self {
+            child,
+            lines,
+            log: String::new(),
+            _scratch: scratch,
+        }
+    }
+
+    /// Reads the log up to the next line containing `text`.
+    async fn line(&mut self, text: &str) {
+        timeout(LONG, async {
+            loop {
+                let line = self.lines.next_line().await.unwrap();
+                let line = line.unwrap_or_else(|| panic!("exited before {text:?}: {}", self.log));
+                self.log.push_str(&line);
+                self.log.push('\n');
+                if line.contains(text) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {text:?} in: {}", self.log));
+    }
+
+    fn signal(&self, signal: i32) {
+        let pid = self.child.id().expect("still running") as i32;
+        // SAFETY: `kill` only takes plain integers.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    /// Waits for the exit and returns its code and everything logged.
+    async fn exit(mut self) -> (Option<i32>, String) {
+        let status = timeout(LONG, async {
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                self.log.push_str(&line);
+                self.log.push('\n');
+            }
+            self.child.wait().await.unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not exit: {}", self.log));
+        (status.code(), self.log)
+    }
+}
+
+async fn until(pool: &PgPool, condition: &str) {
+    timeout(LONG, async {
+        while !sqlx::query_scalar::<_, bool>(&format!("SELECT {condition}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never true: {condition}"));
+}
+
+async fn succeeded(pool: &PgPool, kind: &str) {
+    until(
+        pool,
+        &format!("EXISTS (SELECT 1 FROM fhost.jobs WHERE kind = '{kind}' AND state = 'succeeded')"),
+    )
+    .await;
+}
+
+/// Runs a command that ends by itself and returns its code, stdout and stderr.
+async fn command(url: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let empty = tempfile::tempdir().unwrap();
+    let output = timeout(
+        LONG,
+        Command::new(env!("CARGO_BIN_EXE_0x0"))
+            .args(args)
+            .current_dir(empty.path())
+            .env_clear()
+            .env("DATABASE_URL", url)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+#[sqlx::test]
+async fn prune_then_drain(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    let url = database_url(&pool).await;
+    for (bytes, name, ago) in [
+        (b"old".as_slice(), "old", "2 days"),
+        (b"new", "new", "1 second"),
+    ] {
+        let link = upload(&m.catalog, bytes, name).await;
+        expire(&pool, &link, ago).await;
+    }
+    upload(&m.catalog, b"kept", "kept").await;
+    let (code, stdout, _) = command(&url, &["prune"]).await;
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout.matches(" created\n").count(), 5, "{stdout}");
+
+    // A day is not the default: `old` is forgotten only if the setting arrives.
+    let days = [("MAINTENANCE_EXPIRED_LINK_DAYS", "1")];
+    let drain = || Process::spawn(&url, &root, &["worker", "--drain"], &days);
+    let (code, log) = drain().exit().await;
+    assert_eq!(code, Some(0), "{log}");
+    assert_eq!(objects(&root), 1);
+    assert_eq!(names(&pool).await, ["kept", "new"]);
+    let states = strings(&pool, "SELECT DISTINCT state FROM fhost.jobs").await;
+    assert_eq!(states, ["succeeded"]);
+
+    // A job that fails is not waited for, does not stop the others and fails the drain.
+    let link = upload(&m.catalog, b"stuck", "stuck").await;
+    expire(&pool, &link, "1 second").await;
+    let present = sqlx::query_scalar(
+        "SELECT generation FROM fhost.generations WHERE digest = sha256('stuck')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    jam(&root, present);
+    for kind in [JobKind::Reclaim, JobKind::Bans] {
+        enqueue(&pool, kind).await.unwrap();
+    }
+    let (code, log) = drain().exit().await;
+    assert_eq!(code, Some(1), "{log}");
+    assert_eq!(log.matches("job failed").count(), 1, "{log}");
+    let rows = strings(
+        &pool,
+        "SELECT kind || ' ' || state || ' ' || coalesce(failure, '-') FROM fhost.jobs
+         WHERE created_at > (SELECT max(finished_at) FROM fhost.jobs WHERE kind = 'housekeeping')
+         ORDER BY 1",
+    )
+    .await;
+    assert_eq!(rows, ["bans succeeded -", "reclaim pending storage"]);
+}
+
+/// Two expired files, with the first delete held back by the digest lock.
+async fn blocked_worker(
+    pool: &PgPool,
+    m: &Maintenance,
+    root: &tempfile::TempDir,
+    blocker: &mut PgConnection,
+) -> Process {
+    for (bytes, name) in [(b"one", "a"), (b"two", "b")] {
+        let link = upload(&m.catalog, bytes, name).await;
+        expire(pool, &link, "1 second").await;
+    }
+    // Already expired, so the first thing to need a digest lock is a deletion.
+    exec(pool, "UPDATE fhost.links SET state = 'expired'").await;
+    let holder = pid(blocker).await;
+    exec_on(blocker, "BEGIN").await;
+    exec_on(blocker, "SELECT digest FROM fhost.payloads FOR UPDATE").await;
+    enqueue(pool, JobKind::Reclaim).await.unwrap();
+    let worker = Process::spawn(&database_url(pool).await, root, &["worker"], &[]);
+    wait_until_blocking(pool, holder).await;
+    worker
+}
+
+async fn exec_on(connection: &mut PgConnection, sql: &str) {
+    sqlx::query(sql).execute(connection).await.unwrap();
+}
+
+/// As `wait_for_blocker`, but for a spawned binary.
+async fn wait_until_blocking(pool: &PgPool, holder: i32) {
+    until(
+        pool,
+        &format!(
+            "EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND {holder} = ANY(pg_blocking_pids(pid)))"
+        ),
+    )
+    .await;
+}
+
+#[sqlx::test]
+async fn sigterm_returns_the_job(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    let mut blocker = session(&pool).await;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut worker = blocked_worker(&pool, &m, &root, &mut blocker).await;
+        worker.signal(signal);
+        worker.line("stopping").await;
+        exec_on(&mut blocker, "ROLLBACK").await;
+        let (code, log) = worker.exit().await;
+        assert_eq!(code, Some(0), "{log}");
+        assert_eq!(objects(&root), 1, "the current object only: {log}");
+        assert_released(&pool).await;
+        // Clear what is left for the next signal.
+        assert_eq!(m.run_one().await, Ok(Ran::Done(JobKind::Reclaim)));
+        assert_eq!(objects(&root), 0);
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+    }
+}
+
+#[sqlx::test]
+async fn sigkill_is_recovered(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    let mut blocker = session(&pool).await;
+    let mut killed = blocked_worker(&pool, &m, &root, &mut blocker).await;
+    killed.child.kill().await.unwrap();
+    assert_eq!(job(&pool).await.0, "running");
+    let url = database_url(&pool).await;
+    let second = Process::spawn(&url, &root, &["worker"], &[]);
+    exec(
+        &pool,
+        "UPDATE fhost.jobs SET lease_until = clock_timestamp()",
+    )
+    .await;
+    exec_on(&mut blocker, "ROLLBACK").await;
+    succeeded(&pool, "reclaim").await;
+    assert_eq!(objects(&root), 0);
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM fhost.jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 2);
+    second.signal(libc::SIGTERM);
+    assert_eq!(second.exit().await.0, Some(0));
+}
+
+/// Both sleep between rounds, the scheduler for 30 s: a signal cuts that short.
+#[sqlx::test]
+async fn idle_processes_stop_promptly(pool: PgPool) {
+    let root = tempfile::tempdir().unwrap();
+    let url = database_url(&pool).await;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        exec(&pool, "DELETE FROM fhost.jobs").await;
+        exec(&pool, "DELETE FROM fhost.job_schedules").await;
+        let scheduler = Process::spawn(&url, &root, &["scheduler"], &[]);
+        until(&pool, "(SELECT count(*) = 5 FROM fhost.jobs)").await;
+        let worker = Process::spawn(&url, &root, &["worker"], &[]);
+        until(
+            &pool,
+            "(SELECT count(*) = 5 FROM fhost.jobs WHERE state = 'succeeded')",
+        )
+        .await;
+        for process in [scheduler, worker] {
+            process.signal(signal);
+            let (code, log) = timeout(Duration::from_secs(20), process.exit())
+                .await
+                .unwrap();
+            assert_eq!(code, Some(0), "{log}");
+        }
+    }
+}
+
+/// Seeds one successful job of every kind, finished just now.
+async fn healthy(pool: &PgPool) {
+    exec(pool, "DELETE FROM fhost.jobs").await;
+    exec(pool, "DELETE FROM fhost.job_schedules").await;
+    exec(
+        pool,
+        "INSERT INTO fhost.jobs (id, kind, state, attempts, finished_at)
+         SELECT gen_random_uuid(), kind, 'succeeded', 1, clock_timestamp()
+         FROM unnest(ARRAY['reclaim', 'attribution', 'bans', 'purges', 'housekeeping']) kind",
+    )
+    .await;
+}
+
+#[sqlx::test]
+async fn status_judges_each_kind(pool: PgPool) {
+    let url = database_url(&pool).await;
+    let status = async || {
+        let (code, stdout, stderr) = command(&url, &["maintenance", "status"]).await;
+        assert_eq!(stderr, "");
+        let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 5, "{stdout}");
+        (code, lines)
+    };
+    healthy(&pool).await;
+    let (code, lines) = status().await;
+    assert_eq!(code, Some(0), "{lines:?}");
+    let last: String = sqlx::query_scalar(
+        "SELECT to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+         FROM fhost.jobs WHERE kind = 'reclaim'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        lines[0],
+        format!("reclaim state=succeeded last_success={last} attempts=1 failure=none health=ok")
+    );
+
+    let age = |kind: &str, ago: &str| {
+        format!(
+            "UPDATE fhost.jobs SET finished_at = clock_timestamp() - interval '{ago}'
+             WHERE kind = '{kind}'"
+        )
+    };
+    let add = |state: &str, attempts: i32, failure: &str, lease: &str| {
+        format!(
+            "INSERT INTO fhost.jobs
+                 (id, kind, state, attempts, failure, lease_token, lease_until, finished_at)
+             VALUES (gen_random_uuid(), 'reclaim', '{state}', {attempts}, {failure},
+                 CASE WHEN '{state}' = 'running' THEN gen_random_uuid() END,
+                 CASE WHEN '{state}' = 'running' THEN clock_timestamp() + interval '{lease}' END,
+                 CASE WHEN '{state}' = 'failed' THEN clock_timestamp() END)"
+        )
+    };
+    let failed = add("failed", 5, "'storage'", "0 s");
+    let clock = |ahead: &str| {
+        format!(
+            "INSERT INTO fhost.job_schedules (kind, last_interval)
+             VALUES ('reclaim', clock_timestamp() + interval '{ahead}')"
+        )
+    };
+    // The statements, and what the line of `reclaim` or `purges` then says.
+    for (change, line, expected, healthy_now) in [
+        (
+            vec![age("reclaim", "119 minutes")],
+            0,
+            "attempts=1 failure=none health=ok",
+            true,
+        ),
+        (
+            vec![age("reclaim", "121 minutes")],
+            0,
+            "health=overdue",
+            false,
+        ),
+        (vec![age("purges", "29 minutes")], 3, "health=ok", true),
+        (
+            vec![age("purges", "31 minutes")],
+            3,
+            "health=overdue",
+            false,
+        ),
+        (
+            vec!["DELETE FROM fhost.jobs WHERE kind = 'reclaim'".into()],
+            0,
+            "state=none last_success=never attempts=0 failure=none health=never-succeeded",
+            false,
+        ),
+        (
+            vec![failed.clone()],
+            0,
+            "attempts=5 failure=storage health=failed",
+            false,
+        ),
+        // A later job waiting to run does not hide the failure.
+        (
+            vec![failed.clone(), add("pending", 0, "NULL", "0 s")],
+            0,
+            "state=pending",
+            false,
+        ),
+        // A retry of a job that has not finished is not yet a failure.
+        (
+            vec![add("pending", 1, "'database'", "0 s")],
+            0,
+            "attempts=1 failure=database health=ok",
+            true,
+        ),
+        (
+            vec![add("running", 1, "NULL", "1 hour")],
+            0,
+            "state=running",
+            true,
+        ),
+        (
+            vec![add("running", 1, "NULL", "-1 second")],
+            0,
+            "state=stalled",
+            false,
+        ),
+        (vec![clock("1 hour")], 0, "health=clock-jumped", false),
+        (vec![clock("-1 hour")], 0, "health=ok", true),
+    ] {
+        healthy(&pool).await;
+        for sql in &change {
+            exec(&pool, sql).await;
+        }
+        let (code, lines) = status().await;
+        assert!(lines[line].contains(expected), "{expected}: {lines:?}");
+        assert_eq!(code, Some(i32::from(!healthy_now)), "{expected}: {lines:?}");
+    }
+}
+
+#[sqlx::test]
+async fn status_shows_failure(pool: PgPool) {
+    let (root, m) = maintenance(&pool, 7);
+    let url = database_url(&pool).await;
+    let link = upload(&m.catalog, b"private", "private-name").await;
+    sqlx::query(
+        "INSERT INTO fhost.link_attribution (link_id, client_ip, created_at, disclosure_until)
+         VALUES ($1, '192.0.2.77', clock_timestamp(), clock_timestamp() + interval '1 day')
+         ON CONFLICT (link_id) DO NOTHING",
+    )
+    .bind(&link.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    expire(&pool, &link, "1 second").await;
+    let (generation, digest): (Uuid, String) =
+        sqlx::query_as("SELECT generation, encode(digest, 'hex') FROM fhost.generations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    jam(&root, generation);
+    enqueue(&pool, JobKind::Reclaim).await.unwrap();
+    // The last attempt, so this failure finishes the job.
+    exec(&pool, "UPDATE fhost.jobs SET attempts = 4").await;
+    let (code, log) = Process::spawn(&url, &root, &["worker", "--drain"], &[])
+        .exit()
+        .await;
+    assert_eq!(code, Some(1), "{log}");
+
+    let (code, stdout, stderr) = command(&url, &["maintenance", "status"]).await;
+    assert_eq!(code, Some(1));
+    assert!(
+        stdout.starts_with(
+            "reclaim state=failed last_success=never attempts=5 failure=storage health=failed\n"
+        ),
+        "{stdout}"
+    );
+    let output = format!("{log}{stdout}{stderr}");
+    for secret in [
+        "private-name",
+        &link.id,
+        "192.0.2.77",
+        &digest,
+        &generation.to_string(),
+        "private/",
+        "postgres",
+        "://",
+        root.path().to_str().unwrap(),
+    ] {
+        assert!(!output.contains(secret), "{secret}: {output}");
+    }
+}
+
+/// Forwards to PostgreSQL while `up`; otherwise connections are cut and refused.
+async fn proxy(url: &str) -> (String, watch::Sender<bool>) {
+    let start = url.rfind('@').unwrap() + 1;
+    let end = start + url[start..].find('/').unwrap();
+    let server = url[start..end].to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let through = format!(
+        "{}{}{}",
+        &url[..start],
+        listener.local_addr().unwrap(),
+        &url[end..]
+    );
+    let (up, state) = watch::channel(true);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let (server, mut state) = (server.clone(), state.clone());
+            if !*state.borrow() {
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(server).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    _ = state.wait_for(|up| !up) => {}
+                }
+            });
+        }
+    });
+    (through, up)
+}
+
+/// The worker and the scheduler share the loop this exercises.
+#[sqlx::test]
+async fn database_outage_is_survived(pool: PgPool) {
+    const LINE: &str = "database unavailable; retrying";
+    let root = tempfile::tempdir().unwrap();
+    let (url, up) = proxy(&database_url(&pool).await).await;
+    enqueue(&pool, JobKind::Bans).await.unwrap();
+    let mut worker = Process::spawn(&url, &root, &["worker"], &[]);
+    succeeded(&pool, "bans").await;
+
+    up.send(false).unwrap();
+    worker.line(LINE).await;
+    worker.line(LINE).await;
+    up.send(true).unwrap();
+    enqueue(&pool, JobKind::Housekeeping).await.unwrap();
+    succeeded(&pool, "housekeeping").await;
+
+    // A signal cuts the backoff short.
+    up.send(false).unwrap();
+    worker.line(LINE).await;
+    worker.signal(libc::SIGTERM);
+    let (code, log) = worker.exit().await;
+    assert_eq!(code, Some(0), "{log}");
+    assert!(!log.contains("://"), "{log}");
 }

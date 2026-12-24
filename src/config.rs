@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
+use zero_host::jobs::{EXPIRED_LINK_DAYS, JobKind};
 
 mod access;
 mod public;
@@ -83,6 +84,8 @@ pub struct Cli {
     access_uploads_global: Option<u32>,
     #[arg(long, global = true)]
     access_costly_jobs_global: Option<u32>,
+    #[arg(long, global = true)]
+    maintenance_expired_link_days: Option<u32>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -106,6 +109,24 @@ pub enum Command {
     Maintenance {
         #[command(subcommand)]
         command: MaintenanceCommand,
+    },
+    /// Queue maintenance jobs on schedule; needs only the database.
+    Scheduler {
+        /// Queue what is due now and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Run queued maintenance jobs.
+    Worker {
+        /// Exit once no job is due.
+        #[arg(long)]
+        drain: bool,
+    },
+    /// Queue maintenance jobs now; needs only the database.
+    Prune {
+        /// Only this kind, instead of all.
+        #[arg(long, value_parser = job_kind)]
+        job: Option<JobKind>,
     },
     /// Run the isolated read-only, networkless, secretless media sidecar.
     MediaSandbox {
@@ -151,8 +172,17 @@ pub struct StaffRemote {
     pub password_stdin: bool,
 }
 
+fn job_kind(value: &str) -> Result<JobKind, String> {
+    JobKind::parse(value).ok_or_else(|| {
+        let kinds = JobKind::ALL.map(JobKind::as_str).join(", ");
+        format!("expected one of {kinds}")
+    })
+}
+
 #[derive(Subcommand)]
 pub enum MaintenanceCommand {
+    /// Show each job kind's health; exit 1 if any is unhealthy.
+    Status,
     /// Delete upload attribution that is past its disclosure window.
     ScrubAttribution {
         /// Rows deleted per transaction.
@@ -380,6 +410,7 @@ pub struct Settings {
     pub public: PublicSettings,
     pub access: AccessSettings,
     pub media_sandbox_socket: Option<PathBuf>,
+    pub expired_link_days: u32,
 }
 
 impl fmt::Debug for Settings {
@@ -413,6 +444,13 @@ struct FileConfig {
     storage: public::StorageFileConfig,
     media: MediaFileConfig,
     access: access::AccessFileConfig,
+    maintenance: MaintenanceFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MaintenanceFileConfig {
+    expired_link_days: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -441,7 +479,7 @@ impl Settings {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], [storage], [media], and [access] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], [media], [access], and [maintenance] fields",
                 )
             }),
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
@@ -549,8 +587,28 @@ impl Settings {
             public,
             access,
             media_sandbox_socket,
+            expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
+}
+
+fn load_expired_link_days(
+    cli: &Cli,
+    file: &MaintenanceFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<u32, ConfigError> {
+    const GUIDANCE: &str = "maintenance: expired_link_days must be between 1 and 3650";
+    let days = access::number(
+        cli.maintenance_expired_link_days,
+        lookup("MAINTENANCE_EXPIRED_LINK_DAYS"),
+        file.expired_link_days,
+        30,
+        GUIDANCE,
+    )?;
+    if !EXPIRED_LINK_DAYS.contains(&days) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(days)
 }
 
 pub(super) fn read_secret_file(

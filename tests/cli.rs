@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     fs,
     path::Path,
@@ -713,4 +715,130 @@ fn staff_and_maintenance_need_no_server_settings() {
     assert_eq!(bad_window.status.code(), Some(2));
     assert!(stderr(&bad_window).contains("attribution_days"));
     assert!(!stderr(&bad_window).contains("sentinel-secret"));
+}
+
+/// Settings a command that needs only the database must never read.
+const NO_SERVER: [(&str, &str); 3] = [
+    ("STORAGE_BACKEND", "nonsense"),
+    ("PUBLIC_ORIGIN", "nonsense"),
+    ("ACCESS_STAFF_ORIGIN", "nonsense"),
+];
+
+#[sqlx::test]
+async fn scheduler_needs_no_storage(pool: sqlx::PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = support::replica::database_url(&pool).await;
+    let mut vars = NO_SERVER.to_vec();
+    vars.push(("DATABASE_URL", &url));
+    let run = |args: &[&str]| {
+        let output = run_0x0(dir.path(), args, &vars);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+
+    assert_eq!(run(&["scheduler", "--once"]).0, Some(0));
+    assert_eq!(
+        run(&["prune", "--job", "bans"]),
+        (Some(0), "bans already queued\n".into())
+    );
+    sqlx::query("DELETE FROM fhost.jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run(&["prune", "--job", "bans"]),
+        (Some(0), "bans created\n".into())
+    );
+    assert_eq!(
+        run(&["prune"]),
+        (
+            Some(0),
+            "reclaim created\nattribution created\nbans already queued\n\
+             purges created\nhousekeeping created\n"
+                .into()
+        )
+    );
+    // Nothing has succeeded yet, but the command itself ran.
+    let (code, stdout) = run(&["maintenance", "status"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout.lines().count(), 5, "{stdout}");
+    assert_eq!(run(&["prune", "--job", "bogus"]).0, Some(2));
+
+    // Nothing listens on port 1: each command fails at startup, on the database.
+    let down = "postgres://user:sentinel-secret@127.0.0.1:1/db";
+    for args in [
+        &["scheduler", "--once"][..],
+        &["scheduler"],
+        &["prune"],
+        &["maintenance", "status"],
+    ] {
+        let output = run_0x0(dir.path(), args, &[("DATABASE_URL", down)]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr, "database: failed to connect to PostgreSQL\n");
+    }
+    for args in [&["worker"][..], &["worker", "--drain"]] {
+        let output = run_0x0(dir.path(), args, &[("DATABASE_URL", down)]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr, "database: failed to connect to PostgreSQL\n");
+    }
+}
+
+#[test]
+fn expired_link_days_setting() {
+    const DB: (&str, &str) = ("DATABASE_URL", "postgres://user:fixture@127.0.0.1:1/db");
+    const NAME: &str = "MAINTENANCE_EXPIRED_LINK_DAYS";
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let toml = |value: &str| {
+        fs::write(
+            &config,
+            format!("[maintenance]\nexpired_link_days = {value}\n"),
+        )
+        .unwrap()
+    };
+    let run = |flag: Option<&str>, env: Option<&str>| {
+        // Joined, so that `-1` is read as a value.
+        let flag = flag.map(|value| format!("--maintenance-expired-link-days={value}"));
+        let mut args = vec!["check"];
+        args.extend(flag.as_deref());
+        let mut vars = vec![DB];
+        vars.extend(env.map(|value| (NAME, value)));
+        let output = run_0x0(dir.path(), &args, &vars);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if output.status.code() != Some(0) {
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            assert!(
+                stderr.contains("expired_link_days") || stderr.contains("expired-link-days"),
+                "the setting is not named: {stderr}"
+            );
+        }
+        output.status.success()
+    };
+
+    assert!(run(None, None), "default");
+    for good in ["1", "30", "3650"] {
+        assert!(run(None, Some(good)), "{good}");
+        assert!(run(Some(good), None), "{good}");
+    }
+    for bad in ["0", "3651", "", "thirty", "-1", "4294967296"] {
+        assert!(!run(None, Some(bad)), "environment {bad:?}");
+        assert!(!run(Some(bad), None), "flag {bad:?}");
+    }
+    for bad in ["0", "3651", "\"30\""] {
+        toml(bad);
+        let output = run_0x0(dir.path(), &["check"], &[DB]);
+        assert_eq!(output.status.code(), Some(2), "TOML {bad}");
+    }
+    // The winner is judged; what it overrides is not.
+    toml("0");
+    assert!(run(None, Some("7")), "environment over TOML");
+    assert!(run(Some("7"), Some("0")), "flag over environment");
+    toml("7");
+    assert!(run(None, None), "TOML");
+    assert!(!run(None, Some("0")), "environment over TOML");
+    assert!(!run(Some("0"), Some("7")), "flag over environment");
 }

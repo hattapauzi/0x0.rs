@@ -10,7 +10,7 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-pub use run::{Maintenance, Ran};
+pub use run::{EXPIRED_LINK_DAYS, Maintenance, Ran, scheduler};
 
 const LEASE_SECONDS: i32 = 120;
 const MAX_ATTEMPTS: i32 = 5;
@@ -27,7 +27,7 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::Reclaim,
         Self::Attribution,
         Self::Bans,
@@ -54,7 +54,7 @@ impl JobKind {
         }
     }
 
-    fn parse(kind: &str) -> Option<Self> {
+    pub fn parse(kind: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|candidate| candidate.as_str() == kind)
@@ -211,6 +211,78 @@ async fn schedule(pool: &PgPool, kind: JobKind) -> Result<bool, JobError> {
         return Ok(created);
     }
     Err(JobError::Unavailable)
+}
+
+/// One kind's line of `maintenance status`.
+pub struct Status {
+    pub kind: String,
+    /// Of the unfinished job, else of the latest finished one.
+    pub state: String,
+    pub last_success: Option<DateTime<Utc>>,
+    pub attempts: i32,
+    pub failure: Option<String>,
+    /// `ok`, or why not.
+    pub health: String,
+}
+
+/// Every kind, judged by the database clock in one statement.
+pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
+    type Row = (
+        String,
+        String,
+        Option<DateTime<Utc>>,
+        i32,
+        Option<String>,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "WITH now AS (SELECT clock_timestamp() AS at)
+         SELECT k.kind,
+             CASE WHEN a.state = 'running' AND a.lease_until <= now.at THEN 'stalled'
+                  ELSE coalesce(a.state, f.state, 'none') END,
+             s.at,
+             coalesce(a.attempts, f.attempts, 0),
+             coalesce(a.failure, f.failure),
+             CASE WHEN a.state = 'running' AND a.lease_until <= now.at THEN 'stalled'
+                  WHEN j.last_interval > now.at THEN 'clock-jumped'
+                  WHEN f.state = 'failed' THEN 'failed'
+                  WHEN s.at IS NULL THEN 'never-succeeded'
+                  WHEN s.at < now.at - make_interval(secs => 2 * k.cadence) THEN 'overdue'
+                  ELSE 'ok' END
+         FROM unnest($1::text[], $2::float8[]) WITH ORDINALITY AS k(kind, cadence, n)
+         CROSS JOIN now
+         LEFT JOIN fhost.jobs a ON a.kind = k.kind AND a.state IN ('pending', 'running')
+         LEFT JOIN LATERAL (
+             SELECT state, attempts, failure FROM fhost.jobs
+             WHERE kind = k.kind AND state IN ('succeeded', 'failed')
+             ORDER BY finished_at DESC, id DESC LIMIT 1) f ON true
+         LEFT JOIN LATERAL (
+             SELECT max(finished_at) AS at FROM fhost.jobs
+             WHERE kind = k.kind AND state = 'succeeded') s ON true
+         LEFT JOIN fhost.job_schedules j ON j.kind = k.kind
+         ORDER BY k.n",
+    )
+    .bind(JobKind::ALL.map(JobKind::as_str).to_vec())
+    .bind(
+        JobKind::ALL
+            .map(|kind| kind.cadence().as_secs_f64())
+            .to_vec(),
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(kind, state, last_success, attempts, failure, health)| Status {
+                kind,
+                state,
+                last_success,
+                attempts,
+                failure,
+                health,
+            },
+        )
+        .collect())
 }
 
 /// Takes the longest-due job, including one whose owner's lease has elapsed.
