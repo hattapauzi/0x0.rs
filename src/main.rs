@@ -308,7 +308,7 @@ async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitC
             status.failure.as_deref().unwrap_or("none"),
             status.health,
         );
-        if status.health != "ok" {
+        if status.health != "ok" && status.health != "working" {
             code = ExitCode::from(1);
         }
     }

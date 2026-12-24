@@ -3351,7 +3351,7 @@ async fn outage_keeps_links_and_fails_visibly(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn a_daemon_that_dies_mid_file_fails_no_file(pool: PgPool) {
+async fn a_daemon_that_dies_mid_file_fails_that_file_only(pool: PgPool) {
     let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], None).await;
     let running = passing(&pool, maintenance(&pool, &catalog));
     let held = daemon.next().await;
@@ -3360,18 +3360,76 @@ async fn a_daemon_that_dies_mid_file_fails_no_file(pool: PgPool) {
     drop(held);
     assert_eq!(running.await.unwrap(), Ok(FAILED));
     assert_eq!(scans_job(&pool).await.2.as_deref(), Some("scanner"));
-    // Nothing is held against the file, but it is not the first to be tried next time: one
-    // that brings the daemon down must not stand in front of the others for ever.
     assert!(
         row(
             &pool,
             &bytes,
-            "failure IS NULL AND failures = 0 AND lease_token IS NULL
-             AND next_at > clock_timestamp() + interval '23 hours'"
+            "failure = 'scanner' AND failures = 1 AND lease_token IS NULL
+             AND next_at <= clock_timestamp() + interval '5 minutes'"
         )
         .await
     );
     assert_eq!(count(&pool, "FROM fhost.scans").await, 1);
+}
+
+#[sqlx::test]
+async fn a_crashing_file_is_counted_and_does_not_block_the_next_pass(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], None).await;
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    let crasher = held.body.clone();
+    daemon.stop();
+    drop(held);
+    assert_eq!(running.await.unwrap(), Ok(FAILED));
+
+    // The daemon is back, and the file's retry has come due: the other one still goes first.
+    waited(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let catalog = catalog.with_scanner(scanner(&daemon));
+    let running = passing(&pool, maintenance(&pool, &catalog));
+    let held = daemon.next().await;
+    assert_ne!(held.body, crasher);
+    held.reply.send(OK).unwrap();
+    let held = daemon.next().await;
+    assert_eq!(held.body, crasher);
+    daemon.stop();
+    drop(held);
+    assert_eq!(running.await.unwrap(), Ok(FAILED));
+    assert!(row(&pool, &crasher, "failure = 'scanner' AND failures = 2").await);
+    assert!(status(&pool).await.1.contains("failing=1 "));
+    assert_eq!(
+        count(&pool, "FROM fhost.scans WHERE clean_at IS NOT NULL").await,
+        1
+    );
+}
+
+#[sqlx::test]
+async fn new_files_go_before_retries(pool: PgPool) {
+    let files: [&[u8]; 3] = [b"new", b"stale", b"retry"];
+    let (_root, catalog, mut daemon, _) = library(&pool, &files, Some(OK)).await;
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    assert_eq!(daemon.scanned(), 3);
+    for (bytes, change) in [
+        (b"new".as_slice(), "DELETE FROM fhost.scans"),
+        (
+            b"stale",
+            "UPDATE fhost.scans SET clean_at = clock_timestamp() - interval '8 days'",
+        ),
+        (
+            b"retry",
+            "UPDATE fhost.scans SET failure = 'scanner', failures = 1, next_at = NULL",
+        ),
+    ] {
+        sqlx::query(&format!("{change} WHERE digest = $1"))
+            .bind(sha(bytes).as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(pass(&pool, &catalog).await, DONE);
+    for expected in files {
+        assert_eq!(daemon.next().await.body, expected);
+    }
 }
 
 #[sqlx::test]
@@ -3481,9 +3539,10 @@ async fn a_daemon_that_fails_every_file_ends_the_pass(pool: PgPool) {
     waited(&pool).await;
     daemon.rules().verdict = None;
     let running = passing(&pool, maintenance(&pool, &catalog));
+    // The 5 never tried come first, then the 20 to try again.
     for n in 0..25 {
         let held = daemon.next().await;
-        held.reply.send(if n < 20 { BROKEN } else { OK }).unwrap();
+        held.reply.send(if n < 5 { OK } else { BROKEN }).unwrap();
     }
     assert_eq!(running.await.unwrap(), Ok(DONE));
     assert_eq!(
@@ -3592,6 +3651,39 @@ async fn stopping_gives_the_file_back(pool: PgPool) {
     );
 }
 
+/// The job row is locked, so the renewal hangs as it would on a dead connection.
+#[sqlx::test]
+async fn a_hanging_renewal_does_not_hold_up_a_stop(pool: PgPool) {
+    let (_root, catalog, mut daemon, _) = library(&pool, &[b"slow"], None).await;
+    let (stop, stopped) = watch::channel(false);
+    let running = passing(
+        &pool,
+        Maintenance {
+            stop: stopped,
+            ..maintenance(&pool, &catalog)
+        },
+    );
+    let _held = daemon.next().await;
+    let mut blocker = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut blocker)
+        .await
+        .unwrap();
+    let mut lock = blocker.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.jobs WHERE state = 'running' FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    wait_for_blocker(&pool, pid).await;
+    stop.send_replace(true);
+    until(&pool, "(SELECT lease_token IS NULL FROM fhost.scans)").await;
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        timeout(SLOW, running).await.unwrap().unwrap(),
+        Ok(Ran::Released(JobKind::Scans))
+    );
+}
+
 #[sqlx::test]
 async fn blocked_and_purging_content_is_skipped(pool: PgPool) {
     let (_root, catalog, mut daemon, _) =
@@ -3651,18 +3743,20 @@ async fn uploads_go_first(pool: PgPool) {
     let running = passing(&pool, maintenance(&pool, &worker));
     let held = back.next().await;
     assert_eq!(held.body, b"same");
-    let asked_before = front.contacts.load(Ordering::SeqCst);
     let upload = uploading(&replica, b"same");
     staged(&pool, 1).await;
     // A file that is not being scanned is not held up.
     let unrelated = uploading(&replica, b"unrelated");
     front.next().await.reply.send(OK).unwrap();
     assert_eq!(unrelated.await.unwrap().0, 200);
+    // It has looked at the daemon again since, and is still waiting.
+    let asked_so_far = front.contacts.load(Ordering::SeqCst);
+    asked(&front, asked_so_far + 1).await;
+    assert!(!upload.is_finished());
     held.reply.send(OK).unwrap();
     assert_eq!(upload.await.unwrap().0, 200);
     assert_eq!(running.await.unwrap(), Ok(DONE));
     assert_eq!(front.scanned(), 0);
-    assert!(front.contacts.load(Ordering::SeqCst) >= asked_before);
 }
 
 #[sqlx::test]
@@ -3688,21 +3782,13 @@ async fn an_empty_library_succeeds(pool: PgPool) {
 /// The systemd unit runs `worker --drain`, and nothing else is queued while it runs.
 #[sqlx::test]
 async fn a_drain_leaves_a_long_backfill_for_the_next_run(pool: PgPool) {
-    let (_root, catalog, mut daemon, _) =
-        library(&pool, &[b"one", b"two", b"three", b"four"], None).await;
+    let files: [&[u8]; 4] = [b"one", b"two", b"three", b"four"];
+    let (_root, catalog, mut daemon, _) = library(&pool, &files, Some(OK)).await;
     let worker = maintenance(&pool, &catalog);
-    let answering = async {
-        for _ in 0..3 {
-            let held = daemon.next().await;
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(250)).await;
-            tokio::time::resume();
-            held.reply.send(OK).unwrap();
-        }
-    };
-    let (drained, ()) = tokio::join!(timeout(SLOW * 30, worker.work(true)), answering);
-    assert!(drained.unwrap());
-    assert_eq!(daemon.scanned(), 0);
+    // Every run ends after one file, and the drain's time for scans is over at once.
+    let drain = worker.work_within(true, Duration::ZERO, Duration::ZERO);
+    assert!(timeout(SLOW, drain).await.unwrap());
+    assert_eq!(daemon.scanned(), 1);
     assert_eq!(scans_job(&pool).await, ("pending".into(), 0, None));
     assert!(
         truth(
@@ -3711,6 +3797,15 @@ async fn a_drain_leaves_a_long_backfill_for_the_next_run(pool: PgPool) {
         )
         .await
     );
+    // Until then it takes the job up again and again.
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET run_after = clock_timestamp() WHERE kind = 'scans'",
+    )
+    .await;
+    let drain = worker.work_within(true, Duration::ZERO, Duration::MAX);
+    assert!(timeout(SLOW, drain).await.unwrap());
+    assert_eq!(daemon.scanned(), 3);
 }
 
 /// Four detections that cannot be recorded yet must not stop other uploads being scanned.

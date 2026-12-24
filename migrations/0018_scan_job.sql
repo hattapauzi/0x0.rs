@@ -11,7 +11,9 @@ ALTER TABLE fhost.jobs
     DROP CONSTRAINT jobs_failure_check,
     ADD CONSTRAINT jobs_failure_check CHECK (failure IN
         ('database', 'storage', 'internal', 'scanner')),
-    ADD COLUMN due_after timestamptz CHECK (isfinite(due_after));
+    ADD COLUMN due_after timestamptz CHECK (isfinite(due_after)),
+    -- A worker has taken the job up since it was queued; `again` resets `attempts`.
+    ADD COLUMN claimed boolean NOT NULL DEFAULT false;
 ALTER TABLE fhost.job_schedules
     DROP CONSTRAINT job_schedules_kind_check,
     ADD CONSTRAINT job_schedules_kind_check CHECK (kind IN

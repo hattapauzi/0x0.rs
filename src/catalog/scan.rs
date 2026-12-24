@@ -1,6 +1,6 @@
 //! The scan policy and the scan results, shared by every server through PostgreSQL.
 
-use std::{panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
 use sqlx::{
@@ -65,16 +65,16 @@ enum Unfit {
 /// The lists of stored files the job goes through, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DuePhase {
-    /// Failed, and the time to try again has come; the longest waiting first.
-    Retry,
     /// No result and no failure.
     New,
     /// Clean under an earlier revision or too long ago; the oldest first.
     Stale,
+    /// Failed, and the time to try again has come; the longest waiting first.
+    Retry,
 }
 
 impl DuePhase {
-    pub(crate) const ALL: [Self; 3] = [Self::Retry, Self::New, Self::Stale];
+    pub(crate) const ALL: [Self; 3] = [Self::New, Self::Stale, Self::Retry];
 }
 
 /// Where a list has been read up to: each list orders by what it needs of these.
@@ -95,7 +95,8 @@ pub(crate) enum Rescan {
     Failed(Failure),
     /// Somebody else has it, or it is no longer due.
     Skipped,
-    /// The daemon is down or its signatures are old: nothing is held against the file.
+    /// The daemon is down or its signatures are old. Nothing is held against a file it
+    /// was not given; one it was on when it went away has that failure recorded.
     Unfit,
     /// Asked to stop: nothing is recorded.
     Stopped,
@@ -813,8 +814,7 @@ fn due_query(phase: DuePhase, limit: u32) -> String {
         // Every content is read, as none needs a row: a page at a time, along its key.
         DuePhase::New => format!(
             "SELECT p.digest, 0, '', {FILE} AND (s.digest IS NULL OR (s.clean_at IS NULL
-                     AND s.failure IS NULL AND s.infected_at IS NULL
-                     AND (s.next_at IS NULL OR s.next_at <= clock_timestamp())))
+                     AND s.failure IS NULL AND s.infected_at IS NULL))
              FROM (SELECT digest, generation, blocked, purge_pending FROM fhost.payloads
                    WHERE digest > $1 ORDER BY digest LIMIT {limit}) p
              {STORED}
@@ -823,9 +823,8 @@ fn due_query(phase: DuePhase, limit: u32) -> String {
         ),
         // Index scans over what is due and nothing else: `scans_stale` and `scans_failed`.
         DuePhase::Stale => format!(
-            "SELECT s.digest, s.clean_revision, s.clean_at::text,
-                 {FILE} AND (s.next_at IS NULL OR s.next_at <= clock_timestamp())
-             FROM (SELECT digest, clean_revision, clean_at, next_at FROM fhost.scans
+            "SELECT s.digest, s.clean_revision, s.clean_at::text, {FILE}
+             FROM (SELECT digest, clean_revision, clean_at FROM fhost.scans
                    WHERE clean_at IS NOT NULL AND failure IS NULL
                        AND (clean_revision, clean_at, digest) > ($2, $3::timestamptz, $1)
                        AND (clean_revision, clean_at)
@@ -982,22 +981,8 @@ impl Catalog {
         if let Err(error) = &verdict {
             tracing::warn!(%error, "rescan gave no verdict");
         }
-        // Asked afresh: an answer of a few seconds ago would blame the file for an outage.
-        if verdict == Err(ScanError::Unavailable) && scanner.engine().await.is_err() {
-            // Nothing is recorded against the file, but it goes to the back for a day: one
-            // that brings the daemon down must not be first again at every pass.
-            sqlx::query(
-                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
-                     next_at = clock_timestamp() + interval '1 day'
-                 WHERE digest = $1 AND lease_token = $2",
-            )
-            .bind(digest.as_slice())
-            .bind(token)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| JobError::Unavailable)?;
-            return Ok(Rescan::Unfit);
-        }
+        // Asked afresh: an answer of a few seconds ago would hide that the daemon is gone.
+        let gone = verdict == Err(ScanError::Unavailable) && scanner.engine().await.is_err();
         let infected = matches!(verdict, Ok(Verdict::Infected(_)));
         let record = || async {
             let tried = async {
@@ -1030,6 +1015,11 @@ impl Catalog {
                 return Err(error);
             }
         }
+        // The file has its failure and backoff, so one that brings the daemon down goes
+        // behind the others and shows as failing.
+        if gone {
+            return Ok(Rescan::Unfit);
+        }
         Ok(match verdict {
             Ok(_) | Err(ScanError::Limit) => Rescan::Recorded,
             Err(ScanError::Source) => Rescan::Failed(Failure::Storage),
@@ -1045,22 +1035,26 @@ async fn hold<T>(
     mut stop: watch::Receiver<bool>,
     scan: impl Future<Output = T>,
 ) -> Result<Option<T>, JobError> {
-    let mut scan = pin!(scan);
-    let mut stopped = pin!(async move {
+    let stopped = async move {
         // A sender that is gone asks nothing.
         if stop.wait_for(|stopping| *stopping).await.is_err() {
             std::future::pending::<()>().await;
         }
-    });
-    loop {
-        tokio::select! {
-            done = &mut scan => return Ok(Some(done)),
-            () = &mut stopped => return Ok(None),
+    };
+    // Its own branch, so that one that hangs holds up neither the scan nor a stop.
+    let lost = async {
+        loop {
+            sleep(RENEW).await;
             // A database that is away for a moment decides nothing: recording will tell.
-            () = sleep(RENEW) => if lease.renew().await == Err(JobError::Stale) {
-                return Err(JobError::Stale);
-            },
+            if lease.renew().await == Err(JobError::Stale) {
+                return JobError::Stale;
+            }
         }
+    };
+    tokio::select! {
+        done = scan => Ok(Some(done)),
+        () = stopped => Ok(None),
+        error = lost => Err(error),
     }
 }
 
@@ -1075,7 +1069,7 @@ pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
         "UPDATE fhost.scans s SET next_at = NULL, failed_revision = NULL
          FROM fhost.payloads p {STORED}
          WHERE p.digest = s.digest AND {FILE}
-             AND (s.failure IS NOT NULL OR s.next_at IS NOT NULL)"
+             AND s.failure IS NOT NULL"
     ))
     .execute(&mut *tx)
     .await?;

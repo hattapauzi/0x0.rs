@@ -25,7 +25,7 @@ use zero_host::{
     catalog::{
         Action, ByteKind, CanonicalName, Catalog, Error, Limits, Link, ModerationError, PurgeStatus,
     },
-    jobs::{JobError, JobKind, Maintenance, Ran, claim, enqueue},
+    jobs::{Failure, JobError, JobKind, Maintenance, Ran, claim, enqueue},
     limits::{LimitConfig, Limiter},
     retention::Retention,
     staff::{
@@ -1927,6 +1927,94 @@ async fn healthy(pool: &PgPool) {
              'reclaim', 'attribution', 'bans', 'purges', 'housekeeping', 'scans']) kind",
     )
     .await;
+}
+
+/// The exit code of `maintenance status` and the line of one kind.
+async fn line_of(url: &str, kind: &str) -> (Option<i32>, String) {
+    let (code, stdout, _) = command(url, &["maintenance", "status"]).await;
+    let line = stdout.lines().find(|line| line.starts_with(kind)).unwrap();
+    (code, line.to_owned())
+}
+
+/// Every kind healthy but `scans`, which is queued and has never succeeded.
+async fn first_backfill(pool: &PgPool) {
+    healthy(pool).await;
+    exec(pool, "DELETE FROM fhost.jobs WHERE kind = 'scans'").await;
+    enqueue(pool, JobKind::Scans).await.unwrap();
+}
+
+#[sqlx::test]
+async fn a_backfill_in_progress_is_healthy(pool: PgPool) {
+    let url = database_url(&pool).await;
+    first_backfill(&pool).await;
+    let working = |state: &str| {
+        (
+            Some(0),
+            format!(
+                "scans state={state} last_success=never attempts={} failure=none health=working",
+                i32::from(state == "running")
+            ),
+        )
+    };
+    let lease = claim(&pool).await.unwrap().unwrap();
+    assert_eq!(line_of(&url, "scans").await, working("running"));
+    lease.again().await.unwrap();
+    assert_eq!(line_of(&url, "scans").await, working("pending"));
+}
+
+#[sqlx::test]
+async fn a_scans_job_nobody_takes_is_not(pool: PgPool) {
+    let url = database_url(&pool).await;
+    first_backfill(&pool).await;
+    let alarms = async |health: &str| {
+        let (code, line) = line_of(&url, "scans").await;
+        assert_eq!(code, Some(1), "{line}");
+        assert!(line.ends_with(&format!(" health={health}")), "{line}");
+    };
+    let due = "UPDATE fhost.jobs SET run_after = clock_timestamp() - interval '121 minutes'
+               WHERE kind = 'scans' AND state = 'pending'";
+    // Never claimed.
+    alarms("never-succeeded").await;
+    // Claimed once, then left alone.
+    claim(&pool).await.unwrap().unwrap().again().await.unwrap();
+    exec(&pool, due).await;
+    alarms("never-succeeded").await;
+    // Its worker is gone.
+    let _lease = claim(&pool).await.unwrap().unwrap();
+    exec(
+        &pool,
+        "UPDATE fhost.jobs SET lease_until = clock_timestamp() WHERE state = 'running'",
+    )
+    .await;
+    alarms("stalled").await;
+    // Waiting after a failure.
+    let lease = claim(&pool).await.unwrap().unwrap();
+    lease.fail(Failure::Database).await.unwrap();
+    alarms("never-succeeded").await;
+    // Failed, and the next one not yet claimed.
+    exec(&pool, "DELETE FROM fhost.jobs WHERE kind = 'scans'").await;
+    enqueue(&pool, JobKind::Scans).await.unwrap();
+    let lease = claim(&pool).await.unwrap().unwrap();
+    lease.fail(Failure::Scanner).await.unwrap();
+    enqueue(&pool, JobKind::Scans).await.unwrap();
+    alarms("failed").await;
+}
+
+#[sqlx::test]
+async fn a_backfill_hides_no_other_kind(pool: PgPool) {
+    let url = database_url(&pool).await;
+    first_backfill(&pool).await;
+    let _lease = claim(&pool).await.unwrap().unwrap();
+    exec(
+        &pool,
+        "INSERT INTO fhost.jobs (id, kind, state, attempts, failure, finished_at)
+         VALUES (gen_random_uuid(), 'reclaim', 'failed', 5, 'storage', clock_timestamp())",
+    )
+    .await;
+    let (code, line) = line_of(&url, "reclaim").await;
+    assert_eq!(code, Some(1));
+    assert!(line.ends_with(" health=failed"), "{line}");
+    assert!(line_of(&url, "scans").await.1.ends_with(" health=working"));
 }
 
 #[sqlx::test]

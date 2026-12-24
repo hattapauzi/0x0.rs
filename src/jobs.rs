@@ -243,11 +243,12 @@ pub struct Status {
     pub last_success: Option<DateTime<Utc>>,
     pub attempts: i32,
     pub failure: Option<String>,
-    /// `ok`, or why not.
+    /// `ok` or `working`, or why not.
     pub health: String,
 }
 
-/// Every kind, judged by the database clock in one statement.
+/// Every kind, judged by the database clock in one statement. A scans job that workers
+/// keep taking up is `working`, however long its first pass lasts.
 pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
     type Row = (
         String,
@@ -267,6 +268,11 @@ pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
              coalesce(a.failure, f.failure),
              CASE WHEN a.state = 'running' AND a.lease_until <= now.at THEN 'stalled'
                   WHEN j.last_interval > now.at THEN 'clock-jumped'
+                  WHEN k.kind = 'scans' AND a.failure IS NULL AND a.claimed
+                      AND CASE a.state WHEN 'running' THEN a.lease_until > now.at
+                          ELSE coalesce(a.due_after, a.run_after)
+                              >= now.at - make_interval(secs => 2 * k.cadence) END
+                      THEN 'working'
                   WHEN f.state = 'failed' THEN 'failed'
                   WHEN s.at IS NULL THEN 'never-succeeded'
                   WHEN s.at < now.at - make_interval(secs => 2 * k.cadence) THEN 'overdue'
@@ -329,7 +335,7 @@ async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError
     .rows_affected();
     let token = Uuid::new_v4();
     let row: Option<(Uuid, String)> = sqlx::query_as(
-        "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1,
+        "UPDATE fhost.jobs SET state = 'running', attempts = attempts + 1, claimed = true,
              lease_token = $1, lease_until = clock_timestamp() + make_interval(secs => $2)
          WHERE id = (
              SELECT id FROM fhost.jobs

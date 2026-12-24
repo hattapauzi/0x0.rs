@@ -84,6 +84,12 @@ impl Maintenance {
     /// Runs due jobs until asked to stop or, with `drain`, until none is due.
     /// `false` if a drain did not get that far or one of its jobs did not succeed.
     pub async fn work(&self, drain: bool) -> bool {
+        self.work_within(drain, RUN_BUDGET, DRAIN_SCAN_BUDGET).await
+    }
+
+    /// [`Maintenance::work`] with the time a run may take, and the time after which a
+    /// drain puts the scans job off.
+    pub async fn work_within(&self, drain: bool, run: Duration, scans: Duration) -> bool {
         let mut clean = true;
         let mut drained = false;
         let began = Instant::now();
@@ -105,11 +111,11 @@ impl Maintenance {
                 });
             };
             let kind = lease.kind().as_str();
-            match self.run(lease).await {
+            match self.run_within(lease, run).await {
                 Ok(Ran::Done(_)) => tracing::info!(kind, "job succeeded"),
                 Ok(Ran::Again(done)) => {
                     tracing::info!(kind, "job has work left");
-                    if drain && done == JobKind::Scans && began.elapsed() >= DRAIN_SCAN_BUDGET {
+                    if drain && done == JobKind::Scans && began.elapsed() >= scans {
                         postpone(&self.pool, done, DRAIN_SCAN_PAUSE).await?;
                     }
                 }
@@ -134,6 +140,10 @@ impl Maintenance {
     /// Runs a claimed job. `Stale` means the lease was lost, lapsed or taken over:
     /// nothing was recorded.
     pub async fn run(&self, lease: Lease) -> Result<Ran, JobError> {
+        self.run_within(lease, RUN_BUDGET).await
+    }
+
+    async fn run_within(&self, lease: Lease, budget: Duration) -> Result<Ran, JobError> {
         let kind = lease.kind();
         let started = Instant::now();
         let end = match kind {
@@ -144,14 +154,14 @@ impl Maintenance {
                 Ok(End::Failed(Failure::Internal))
             }
             JobKind::Attribution | JobKind::Bans | JobKind::Housekeeping => {
-                self.batches(&lease, started).await
+                self.batches(&lease, started + budget).await
             }
             JobKind::Reclaim if !EXPIRED_LINK_DAYS.contains(&self.expired_link_days) => {
                 Ok(End::Failed(Failure::Internal))
             }
-            JobKind::Reclaim => self.reclaim(&lease, started).await,
-            JobKind::Purges => self.purges(&lease, started + RUN_BUDGET).await,
-            JobKind::Scans => self.scans(&lease, started + RUN_BUDGET).await,
+            JobKind::Reclaim => self.reclaim(&lease, started + budget).await,
+            JobKind::Purges => self.purges(&lease, started + budget).await,
+            JobKind::Scans => self.scans(&lease, started + budget).await,
         };
         let failure = match end {
             Ok(End::Done) => {
@@ -174,12 +184,12 @@ impl Maintenance {
         Ok(Ran::Failed(kind))
     }
 
-    async fn batches(&self, lease: &Lease, started: Instant) -> Result<End, JobError> {
+    async fn batches(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
         while self.batch(lease).await? {
             if self.stopping() {
                 return Ok(End::Stopped);
             }
-            if started.elapsed() >= RUN_BUDGET {
+            if Instant::now() >= until {
                 return Ok(End::Again);
             }
         }
@@ -187,7 +197,7 @@ impl Maintenance {
     }
 
     /// Expires and forgets links, then deletes the bytes nothing keeps.
-    async fn reclaim(&self, lease: &Lease, started: Instant) -> Result<End, JobError> {
+    async fn reclaim(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
         let unavailable = |_| JobError::Unavailable;
         for forget in [false, true] {
             loop {
@@ -207,7 +217,7 @@ impl Maintenance {
                 if self.stopping() {
                     return Ok(End::Stopped);
                 }
-                if started.elapsed() >= RUN_BUDGET {
+                if Instant::now() >= until {
                     return Ok(End::Again);
                 }
             }
@@ -242,7 +252,7 @@ impl Maintenance {
                     if self.stopping() {
                         return Ok(End::Stopped);
                     }
-                    if attempted && started.elapsed() >= RUN_BUDGET {
+                    if attempted && Instant::now() >= until {
                         return Ok(end(refused, End::Again));
                     }
                     lease.renew().await?;
@@ -336,8 +346,8 @@ impl Maintenance {
         Ok(end(worst, End::Done))
     }
 
-    /// Scans the stored files that are due, one at a time: retries first, then files never
-    /// scanned, then the oldest results. Every file taken up leaves that list, or ends the
+    /// Scans the stored files that are due, one at a time: files never scanned first, then
+    /// the oldest results, then retries. Every file taken up leaves that list, or ends the
     /// run, or is passed by the cursor, so none can hold back the others.
     async fn scans(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
         let unavailable = |_| JobError::Unavailable;
