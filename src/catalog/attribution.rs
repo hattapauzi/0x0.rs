@@ -396,13 +396,24 @@ impl Catalog {
 /// Deletes up to `batch` attribution rows past their stored disclosure deadline or older than
 /// `days` (or all rows when `days == 0`). Idempotent and never removes explicit network bans.
 pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
+    let mut tx = pool.begin().await?;
+    let deleted = scrub_tx(&mut tx, days, batch).await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// [`scrub`] inside the caller's transaction.
+pub async fn scrub_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    days: u32,
+    batch: u32,
+) -> Result<u64, Error> {
     let days_i32 = checked_attribution_days(days)?;
     if batch == 0 {
         return Ok(0);
     }
     let batch_i64 = i64::from(batch);
 
-    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         "WITH now_ts AS MATERIALIZED (
              SELECT clock_timestamp() AS ts
@@ -423,13 +434,13 @@ pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
     )
     .bind(days_i32)
     .bind(batch_i64)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     let deleted = res.rows_affected();
     if deleted > 0 {
         audit::append(
-            &mut tx,
+            tx,
             AuditEvent::new(
                 AuditActor::System,
                 Uuid::nil(),
@@ -440,7 +451,6 @@ pub async fn scrub(pool: &PgPool, days: u32, batch: u32) -> Result<u64, Error> {
         .await
         .map_err(|_| Error::Unavailable)?;
     }
-    tx.commit().await?;
     Ok(deleted)
 }
 

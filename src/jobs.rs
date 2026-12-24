@@ -1,4 +1,6 @@
-//! The job queue and its fenced leases. What each kind does lives elsewhere.
+//! The job queue and its fenced leases. What each kind does lives in `run`.
+
+mod run;
 
 use std::{fmt, time::Duration};
 
@@ -7,6 +9,8 @@ use sqlx::{
     types::chrono::{DateTime, Utc},
 };
 use uuid::Uuid;
+
+pub use run::{Maintenance, Ran};
 
 const LEASE_SECONDS: i32 = 120;
 const MAX_ATTEMPTS: i32 = 5;

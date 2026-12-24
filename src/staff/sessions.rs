@@ -401,6 +401,34 @@ pub(crate) async fn logout(pool: &PgPool, principal: &Principal) -> Result<(), S
     Ok(())
 }
 
+/// Deletes up to `limit` sessions that expired over 24 hours before `now`, with their
+/// confirmations. A session in use is left for a later run.
+pub(crate) async fn delete_expired_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, sqlx::Error> {
+    // Sessions are locked first, matching the order staff actions take.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM fhost.staff_sessions
+         WHERE expires_at <= $1 - interval '24 hours'
+         LIMIT $2 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM fhost.action_confirmations WHERE session_id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
+    let deleted = sqlx::query("DELETE FROM fhost.staff_sessions WHERE id = ANY($1)")
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
+    Ok(deleted.rows_affected())
+}
+
 /// Revalidates the actor's account and session inside a mutation transaction while holding
 /// row locks (`staff_accounts` then `staff_sessions`) until commit.
 pub async fn revalidate_actor_tx(
