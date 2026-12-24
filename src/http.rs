@@ -43,6 +43,8 @@ use crate::{
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a replica rechecks which cached derivatives it may still hold.
 const DERIVATIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+/// Retries of the storage marker back off from one second up to this.
+const MARKER_RETRY_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct PublicState {
@@ -306,8 +308,18 @@ pub async fn serve(
         state.csv_cache.clone(),
         state.poster_cache.clone(),
     );
-    let mut sweeper = JoinSet::new();
-    sweeper.spawn(async move {
+    let marked = catalog.clone();
+    let mut background = JoinSet::new();
+    // Beside the listeners: serving does not depend on the marker.
+    background.spawn(async move {
+        let mut wait = Duration::from_secs(1);
+        while marked.ensure_storage_marker().await.is_err() {
+            tracing::warn!("storage marker not ensured; retrying");
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(MARKER_RETRY_MAX);
+        }
+    });
+    background.spawn(async move {
         let mut tick = tokio::time::interval(DERIVATIVE_SWEEP_INTERVAL);
         loop {
             tick.tick().await;

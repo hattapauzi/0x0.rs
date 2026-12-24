@@ -110,6 +110,17 @@ for limit in "${limits[@]}"; do
     unset "${limit%%=*}"
 done
 unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS
+# The server first: the worker deletes nothing until the server has marked the storage.
+dc up -d --wait --wait-timeout 90 app
+marked=""
+for _ in $(seq 1 60); do
+    if [[ $(dc exec -T db psql -U fhost -d fhost -Atc 'SELECT count(*) FROM fhost.storage_marker') == 1 ]]; then
+        marked=yes
+        break
+    fi
+    sleep 1
+done
+[[ -n $marked ]] || { echo "ERROR: the server did not mark its storage" >&2; exit 1; }
 dc up -d --wait --wait-timeout 90
 for limit in "${limits[@]}"; do
     rc=0

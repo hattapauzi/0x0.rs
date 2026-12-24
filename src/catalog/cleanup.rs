@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use sqlx::types::chrono::{DateTime, Utc};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -9,6 +11,8 @@ use crate::storage::{StoreError, key};
 
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_PAGE: u32 = 100;
+/// The content of the object that marks a storage. Never a generation, so nothing reclaims it.
+const MARKER: &[u8] = b"0x0 storage marker\n";
 /// Present files looked up before a job deletes anything.
 const STORAGE_SAMPLE: i64 = 5;
 pub(super) const DELETE_LEASE_SECONDS: i64 = 60;
@@ -234,6 +238,109 @@ impl Catalog {
         )
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// Marks the configured storage as this database's, or confirms that it still is. Only the
+    /// server does this: a worker must not be able to make its own storage look right.
+    /// Known limit: after a copy that took the marker along, a worker left on the old storage
+    /// still passes, so move worker and server together.
+    pub async fn ensure_storage_marker(&self) -> Result<(), Error> {
+        loop {
+            let old = self.storage_marker().await?;
+            if let Some(old) = old {
+                match self.find_marker(old).await {
+                    Ok(()) => return Ok(()),
+                    Err(Error::Absent) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // Always a new ID: the old one may still exist wherever the storage was before.
+            let new = Uuid::new_v4();
+            self.write_marker(new).await?;
+            let recorded = match old {
+                None => sqlx::query(
+                    "INSERT INTO fhost.storage_marker (marker) VALUES ($1) ON CONFLICT DO NOTHING",
+                )
+                .bind(new),
+                Some(old) => {
+                    sqlx::query("UPDATE fhost.storage_marker SET marker = $1 WHERE marker = $2")
+                        .bind(new)
+                        .bind(old)
+                }
+            }
+            .execute(&self.pool)
+            .await;
+            match recorded {
+                Ok(done) if done.rows_affected() == 1 => {
+                    if old.is_some() {
+                        tracing::warn!("storage marker was missing; wrote a new one");
+                    }
+                    return Ok(());
+                }
+                // Another server was first: check its marker.
+                Ok(_) => self.drop_marker(new).await,
+                Err(error) => {
+                    // A statement the database refused changed nothing. After any other failure
+                    // it may have committed, so the object stays.
+                    if error.as_database_error().is_some() {
+                        self.drop_marker(new).await;
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    /// Whether the configured storage holds the server's marker. Unlike the sample below, this
+    /// judges even when there is no file left to look for.
+    pub(crate) async fn storage_is_marked(&self) -> Result<bool, Error> {
+        let found = match self.storage_marker().await? {
+            Some(marker) => self.find_marker(marker).await,
+            None => Err(Error::Absent),
+        };
+        match found {
+            Ok(()) => return Ok(true),
+            Err(Error::Absent) => tracing::warn!(
+                "this storage is not the server's, or a v0.5.1 server has not started yet"
+            ),
+            Err(_) => tracing::warn!("storage marker could not be checked"),
+        }
+        Ok(false)
+    }
+
+    async fn storage_marker(&self) -> Result<Option<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT marker FROM fhost.storage_marker")
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// `Error::Absent` only when storage answers that the object is not there.
+    async fn find_marker(&self, marker: Uuid) -> Result<(), Error> {
+        timeout(DELETE_TIMEOUT, self.store.head_size(marker))
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        Ok(())
+    }
+
+    async fn write_marker(&self, marker: Uuid) -> Result<(), Error> {
+        let written = timeout(DELETE_TIMEOUT, async {
+            let mut writer = self.store.begin(marker).await?;
+            writer.push(Bytes::from_static(MARKER)).await?;
+            writer
+                .finish(MARKER.len() as u64, Sha256::digest(MARKER).into())
+                .await
+        })
+        .await
+        .unwrap_or(Err(StoreError::Unavailable));
+        if written.is_err() {
+            self.drop_marker(marker).await;
+        }
+        Ok(written?)
+    }
+
+    /// Best effort: a stray marker object is harmless.
+    async fn drop_marker(&self, marker: Uuid) {
+        let _ = timeout(DELETE_TIMEOUT, self.store.delete(marker)).await;
     }
 
     /// Whether the configured storage is the one holding the known files. A delete

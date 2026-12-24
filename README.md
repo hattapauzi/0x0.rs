@@ -185,7 +185,7 @@ sudo install -m 0600 /dev/null /etc/0x0/maintenance.env   # secrets: keep it roo
 sudoedit /etc/0x0/maintenance.env
 ```
 
-Put the database and storage settings in that file. They must be the **same** as the server's. If the worker finds that its storage does not hold the files the database knows about, it deletes nothing, and `reclaim` and `purges` fail with `failure=storage`. This check cannot catch every mismatch, so compare the settings yourself. It cannot tell an old copy from the real store: if you copy the files elsewhere (for example to S3), change the worker together with the server.
+Put the database and storage settings in that file. They must be the **same** as the server's. Before it deletes anything, the worker looks for the [storage marker](#storage-permissions-and-media-isolation) that the server wrote, and for some of the files the database knows about. If either is missing, it deletes nothing, and `reclaim` and `purges` fail with `failure=storage`. These checks cannot catch every mismatch, so compare the settings yourself.
 
 ```ini
 DATABASE_URL=postgresql://fhost:PASSWORD@127.0.0.1:5432/fhost
@@ -243,6 +243,8 @@ Exit code `0` means every job is `ok`. Exit code `1` means something needs atten
 | `stalled` | The worker running it stopped reporting. Another worker takes it over. If it stays, no worker is running. |
 | `clock-jumped` | The database clock went backwards. Nothing new is queued for this job until the clock catches up. |
 
+`failure=storage` means that nothing was deleted, or not everything: storage refused or could not be reached, or the worker's storage is not the server's. The second case includes a server that has not started since the upgrade to v0.5.1. The worker log says which. Fix the cause; the next run tries again.
+
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
 ### Keep the clock synchronised
@@ -266,6 +268,11 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links that were purged;
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
+
+### Upgrading to v0.5.1
+
+- Cleanup waits until the new server has started once: it marks its storage then. Apply the migration (`0x0 migrate`), then restart the server and the workers. With Compose, `docker compose up -d --build` does all of it. A run that comes first deletes nothing, fails with `failure=storage` and is retried.
+- With the systemd timer, restart the server too, not only the binary that the timer runs.
 
 ### Upgrading from v0.4
 
@@ -412,6 +419,8 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 
 - **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs` defaulting to `512m`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
+- **Storage marker:** When it starts, the server stores one small object in its storage and records its ID in the database. Leave it there. A worker that cannot find it deletes nothing. If it is lost, restart the server: it writes a new one. If storage is unreachable at startup, the server still serves and tries again.
+- **Moving storage:** Stop the worker (or the timer), copy every object, change the settings of the server **and** the worker together, then restart the server and after it the worker. A copy that includes the marker looks like the server's storage, so a worker left on the old place would still be trusted: never leave one there.
 - **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. When the media sandbox is missing or stopped, new video uploads fail closed to attachment-only (`404` on `/raw/` and `/thumb/`). For previously validated videos, `/raw/` and playback remain available and already-cached posters continue to work (after reauthorization), while uncached `/thumb/.../poster.jpg` requests return `503` with `Retry-After`. A poster that takes too long to make gets the same answer.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`bubblewrap` distribution notes.
