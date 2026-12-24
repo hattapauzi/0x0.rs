@@ -3436,6 +3436,7 @@ async fn new_files_go_before_retries(pool: PgPool) {
 #[sqlx::test]
 async fn a_file_that_never_reached_the_daemon_is_not_blamed(pool: PgPool) {
     let (_root, catalog, mut daemon, _) = library(&pool, &[b"one", b"two"], None).await;
+    let catalog = catalog.with_scanner(scanner(&daemon).with_engine_cache(SLOW * 60));
     let running = passing(&pool, maintenance(&pool, &catalog));
     let held = daemon.next().await;
     daemon.stop();
@@ -3453,6 +3454,27 @@ async fn a_file_that_never_reached_the_daemon_is_not_blamed(pool: PgPool) {
     assert_eq!(
         count(&pool, "FROM fhost.scans WHERE clean_at IS NOT NULL").await,
         1
+    );
+    // The other file was leased, so it was the connection that failed, not the question.
+    assert_eq!(count(&pool, "FROM fhost.scans").await, 2);
+}
+
+/// The same between a health answer and an upload of content that is stored already.
+#[sqlx::test]
+async fn an_upload_that_never_reached_the_daemon_blames_no_file(pool: PgPool) {
+    let (_root, catalog, daemon, _) = library(&pool, &[b"stored"], None).await;
+    let scanner = scanner(&daemon).with_engine_cache(SLOW * 60);
+    catalog.scan_health(&scanner).await.unwrap();
+    daemon.stop();
+    let upload = gate(&catalog, scanner, b"stored").await;
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Unavailable));
+    assert!(
+        row(
+            &pool,
+            b"stored",
+            "failure IS NULL AND failures = 0 AND lease_token IS NULL"
+        )
+        .await
     );
 }
 

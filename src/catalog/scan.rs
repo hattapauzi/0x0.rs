@@ -401,6 +401,11 @@ impl Catalog {
         }
         // The slot is for the daemon; recording may take a while.
         drop(slot);
+        // Not this file's doing, as in `rescan`. A lease that cannot be given back lapses.
+        if verdict == Err(ScanError::Unreachable) {
+            let _ = self.release_scan_lease(staged.digest, token).await;
+            return Some(Err(ScanGate::Unavailable));
+        }
         // `engine` was asked before the scan, so an update meanwhile makes the result
         // older, never newer. `record_scan` itself gives up once the lease is over.
         let infected = matches!(verdict, Ok(Verdict::Infected(_)));

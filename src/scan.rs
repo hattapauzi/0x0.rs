@@ -34,6 +34,7 @@ const ENGINE_CACHE: Duration = Duration::from_secs(5);
 pub struct Scanner {
     socket: PathBuf,
     max_bytes: u64,
+    engine_cache: Duration,
     /// The last question about the engine, locked while one is being asked.
     recent: Arc<Mutex<Option<Asked>>>,
 }
@@ -84,8 +85,15 @@ impl Scanner {
         Self {
             socket,
             max_bytes,
+            engine_cache: ENGINE_CACHE,
             recent: Arc::default(),
         }
+    }
+
+    /// How long an answer about the engine stands, so that a test need not race the clock.
+    pub fn with_engine_cache(mut self, engine_cache: Duration) -> Self {
+        self.engine_cache = engine_cache;
+        self
     }
 
     /// [`Scanner::engine`], asked at most once at a time: whoever was waiting shares the
@@ -95,7 +103,7 @@ impl Scanner {
         let mut recent = self.recent.lock().await;
         if let Some(last) = recent.as_ref()
             && (last.answered >= arrived
-                || (last.answer.is_ok() && last.at.elapsed() < ENGINE_CACHE))
+                || (last.answer.is_ok() && last.at.elapsed() < self.engine_cache))
         {
             return last.answer.clone();
         }
