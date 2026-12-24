@@ -80,7 +80,7 @@ impl From<CatalogError> for MediaError {
     fn from(err: CatalogError) -> Self {
         match err {
             CatalogError::Restricted => Self::Restricted,
-            CatalogError::NotFound => Self::NotFound,
+            CatalogError::NotFound | CatalogError::Absent => Self::NotFound,
             CatalogError::Integrity => Self::Integrity,
             _ => Self::Unavailable,
         }
@@ -432,9 +432,8 @@ pub async fn poster_with(
         .await
         .map_err(|err| match err {
             crate::storage::StoreError::TooLarge => MediaError::TooLarge,
-            crate::storage::StoreError::Integrity | crate::storage::StoreError::Absent => {
-                MediaError::Integrity
-            }
+            crate::storage::StoreError::Absent => MediaError::NotFound,
+            crate::storage::StoreError::Integrity => MediaError::Integrity,
             _ => MediaError::Unavailable,
         })?;
 
