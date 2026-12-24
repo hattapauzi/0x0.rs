@@ -113,9 +113,9 @@ impl From<ActionError> for StaffHttpError {
                 ModerationError::NoPresentGeneration => Self::Conflict("no stored object to hold"),
                 ModerationError::NoActiveHold => Self::Conflict("no active hold to release"),
                 ModerationError::PurgePending => Self::Conflict("purge pending"),
-                ModerationError::Protected => {
-                    Self::Conflict("hold or protected operation prevents purge")
-                }
+                ModerationError::Protected => Self::Conflict(
+                    "a hold or protected operation prevents purge; release the hold first",
+                ),
                 ModerationError::NoScanner => Self::Conflict("no scanner is configured"),
                 ModerationError::ScannerUnavailable => Self::Conflict("scanner unavailable"),
                 ModerationError::SignaturesStale => {

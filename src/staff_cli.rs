@@ -26,12 +26,14 @@ use zero_host::{
 use zeroize::Zeroizing;
 
 use crate::config::{
-    AccountCommand, ActionArgs, ActionCommand, FileCommand, NetworkCommand, PageArgs, PurgeCommand,
-    StaffCommand, TokenCommand,
+    AccountCommand, ActionArgs, ActionCommand, ActionType, FileCommand, NetworkCommand, PageArgs,
+    PurgeCommand, StaffCommand, TokenCommand,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Applying a restore reads the file twice and scans it. Longer than a confirmation lasts.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(360);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CA_BYTES: u64 = 1024 * 1024;
 
@@ -308,8 +310,7 @@ impl Api {
             .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT);
+            .connect_timeout(CONNECT_TIMEOUT);
         if let Some(path) = ca_cert {
             let bad_ca = || usage("--ca-cert must be a readable PEM certificate file");
             let mut pem = Vec::new();
@@ -338,7 +339,7 @@ impl Api {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(header::HeaderMap, Value), CliError> {
-        let (status, headers, bytes) = self.exchange(method, path, body).await?;
+        let (status, headers, bytes) = self.exchange(method, path, body, REQUEST_TIMEOUT).await?;
         let value = answer(status, &headers, &bytes)?;
         Ok((headers, value))
     }
@@ -349,10 +350,12 @@ impl Api {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
+        limit: Duration,
     ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), CliError> {
         let mut request = self
             .client
-            .request(method.clone(), format!("{}/api/v1{path}", self.origin));
+            .request(method.clone(), format!("{}/api/v1{path}", self.origin))
+            .timeout(limit);
         if let Some(cookie) = &self.cookie {
             request = request.header(header::COOKIE, cookie);
         }
@@ -513,6 +516,14 @@ fn page(path: &str, page: &PageArgs) -> String {
     }
 }
 
+/// How long to wait for an apply to be answered.
+fn apply_timeout(kind: ActionType) -> Duration {
+    match kind {
+        ActionType::Restore => RESTORE_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 fn strings(ids: &[Uuid]) -> Value {
     ids.iter().map(Uuid::to_string).collect::<Vec<_>>().into()
 }
@@ -569,7 +580,12 @@ async fn action(api: &Api, input: Input, command: &ActionCommand) -> Result<(), 
     }
     body["confirmation"] = confirmation;
     body["confirm_bulk"] = json!(bulk);
-    show(&api.post(Method::POST, "/actions/apply", &body).await?)
+    let body = serde_json::to_vec(&body).map_err(|_| failed("invalid request"))?;
+    let limit = apply_timeout(args.kind);
+    let (status, headers, bytes) = api
+        .exchange(Method::POST, "/actions/apply", Some(body), limit)
+        .await?;
+    show(&answer(status, &headers, &bytes)?)
 }
 
 async fn execute(
@@ -690,7 +706,7 @@ async fn issue(api: &Api, name: &str, destination: Destination) -> Result<String
         serde_json::to_vec(&json!({ "name": name })).map_err(|_| failed("invalid request"))?;
     // Only an outright refusal proves that no token was created.
     let (status, headers, bytes) = api
-        .exchange(Method::POST, "/tokens", Some(body))
+        .exchange(Method::POST, "/tokens", Some(body), REQUEST_TIMEOUT)
         .await
         .map_err(token_may_exist)?;
     let mut issued =
@@ -831,5 +847,17 @@ pub async fn run(command: StaffCommand, endpoint: StaffEndpoint) -> Result<(), C
             Err(error)
         }
         (result, Ok(_)) => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_outlasts_the_scan_it_waits_for() {
+        // The confirmation lasts 300 s, so by then the server has answered.
+        assert!(apply_timeout(ActionType::Restore) > Duration::from_secs(300));
+        assert_eq!(apply_timeout(ActionType::Purge), REQUEST_TIMEOUT);
     }
 }

@@ -118,7 +118,8 @@ fn gate_error(gate: ScanGate) -> UploadError {
     }
 }
 
-/// A refused staged copy is left to the ordinary cleanup of lapsed leases.
+/// The catalog deletes an infected or blocked staged copy at once; any other refused one
+/// is left to the ordinary cleanup of lapsed leases.
 pub(super) async fn await_scan(
     state: &PublicState,
     scanner: &Scanner,

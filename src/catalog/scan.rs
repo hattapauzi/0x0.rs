@@ -7,7 +7,7 @@ use sqlx::{
     PgExecutor, PgPool, Postgres, Transaction,
     types::chrono::{DateTime, Utc},
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use super::{
@@ -319,6 +319,8 @@ impl Catalog {
             Ok(lease) => lease?,
             Err(_) => return Some(Err(ScanGate::Unavailable)),
         };
+        // Set after the database's lease began, so it does not end before that one.
+        let lease_over = Instant::now() + Duration::from_secs_f64(LEASE_SECONDS);
         let scan = async {
             let bytes = self
                 .staged_stream(&staged)
@@ -335,10 +337,17 @@ impl Catalog {
         let record = || self.record_scan(staged.digest, token, revision, &engine, &verdict);
         // `record_scan` itself gives up once the lease is over.
         let mut recorded = record().await;
-        for _ in 1..RECORD_ATTEMPTS {
-            if recorded.is_ok() {
-                break;
+        let infected = matches!(verdict, Ok(Verdict::Infected(_)));
+        let mut tries = 1;
+        // A detection is not to be dropped while its lease could still record it.
+        while recorded.is_err()
+            && if infected {
+                Instant::now() < lease_over
+            } else {
+                tries < RECORD_ATTEMPTS
             }
+        {
+            tries += 1;
             sleep(RECORD_PAUSE).await;
             recorded = record().await;
         }
@@ -346,7 +355,7 @@ impl Catalog {
             tracing::warn!("scan result was not recorded");
         }
         // Here, so that a client that went away leaves no infected copy behind.
-        if matches!(verdict, Ok(Verdict::Infected(_))) {
+        if infected {
             self.discard_staged(&staged).await;
         }
         Some(match verdict {
@@ -647,7 +656,8 @@ impl Catalog {
             Ok(Verdict::Infected(_)) => ModerationError::StillInfected,
             Err(ScanError::Limit) => ModerationError::ScanLimit,
             Err(ScanError::Unavailable) => ModerationError::ScannerUnavailable,
-            Err(ScanError::Source) => ModerationError::Integrity,
+            // The bytes passed their verification just before: storage is failing now.
+            Err(ScanError::Source) => ModerationError::Unavailable,
         };
         // Nothing to record: only give the lease back.
         sqlx::query(

@@ -1252,6 +1252,8 @@ struct Rules {
     signed: DateTime<Utc>,
     /// The answer to every file; `None` leaves each one to the test.
     verdict: Option<&'static [u8]>,
+    /// Removed when the engine is next asked for.
+    loses: Option<PathBuf>,
 }
 
 /// A file the daemon has read in full.
@@ -1274,6 +1276,7 @@ impl Daemon {
             signatures: 28218,
             signed: Utc::now(),
             verdict,
+            loses: None,
         }));
         let contacts = Arc::new(AtomicUsize::new(0));
         let (held, scans) = mpsc::unbounded_channel();
@@ -1332,6 +1335,9 @@ async fn converse(
             if rules.mute > 0 {
                 rules.mute -= 1;
                 return;
+            }
+            if let Some(path) = rules.loses.take() {
+                std::fs::remove_file(path).unwrap();
             }
             format!(
                 "ClamAV {}/{}/{}\0",
@@ -2854,4 +2860,302 @@ async fn a_waiting_upload_logs_an_outage_once(pool: PgPool) {
     assert_eq!(waited, Err(ScanGate::Unavailable));
     let logged = String::from_utf8(LOGGED.take()).unwrap();
     assert_eq!(logged.matches("scanner unavailable").count(), 1, "{logged}");
+}
+
+/// Longer than the ten tries that any other result is given.
+#[sqlx::test]
+async fn a_detection_survives_a_database_outage(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    for statement in [
+        "CREATE SEQUENCE outage",
+        "CREATE FUNCTION break_for_a_while() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('outage') <= 12 THEN RAISE EXCEPTION 'outage'; END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER outage BEFORE INSERT ON fhost.restrictions
+         FOR EACH ROW EXECUTE FUNCTION break_for_a_while()",
+    ] {
+        sql(&pool, statement).await;
+    }
+    let daemon = Daemon::new(Some(EICAR));
+    let upload = gate(&catalog, scanner(&daemon), b"outage").await;
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+    assert_eq!((count(&pool, MALWARE).await, blocks(&pool).await), (1, 1));
+}
+
+#[sqlx::test]
+async fn detection_leaves_a_pending_purge_alone(pool: PgPool) {
+    apply(&pool, &OFF).await;
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let link = online(&site.catalog, b"purged meanwhile", "file").await;
+    apply(&pool, &REQUIRED).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&site.catalog, scanner(&daemon), b"purged meanwhile").await;
+    let scan = daemon.next().await;
+
+    // Committed, with the deletion still to come.
+    let admin = support::replica::login(replica.admin, "admin").await;
+    let subject = site.content_subject(&link).await;
+    sql(
+        &pool,
+        "UPDATE fhost.payloads SET purge_pending = true, generation = NULL, blocked = true",
+    )
+    .await;
+    sql(
+        &pool,
+        "UPDATE fhost.generations SET state = 'deleting', lease_until = clock_timestamp()
+         WHERE state = 'present'",
+    )
+    .await;
+    sql(
+        &pool,
+        "INSERT INTO fhost.purges (id, digest, initiated_at)
+         SELECT gen_random_uuid(), digest, clock_timestamp() FROM fhost.payloads",
+    )
+    .await;
+    scan.reply.send(EICAR).unwrap();
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+
+    assert_eq!((count(&pool, MALWARE).await, blocks(&pool).await), (1, 1));
+    assert_eq!(
+        count(&pool, "FROM fhost.generations WHERE hold_until IS NOT NULL").await,
+        0
+    );
+    assert!(truth(&pool, "purge_pending FROM fhost.payloads").await);
+    assert!(truth(&pool, "completed_at IS NULL FROM fhost.purges").await);
+    // The purge can still finish.
+    let path = format!("/api/v1/purges/{subject}/retry");
+    let (status, body) =
+        support::replica::send(replica.admin, &admin, "POST", &path, &json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        truth(
+            &pool,
+            "count(*) = 0 FROM fhost.generations WHERE state <> 'absent'"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn purge_of_held_malware_needs_release_hold(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"held evidence").await;
+    apply(&pool, &OFF).await;
+    let other = online(&site.catalog, b"unrelated", "other").await;
+    let other = site.content_subject(&other).await;
+    let held = "a hold or protected operation prevents purge; release the hold first";
+    for subjects in [vec![&release.subject], vec![&release.subject, &other]] {
+        let purge = json!({ "type": "purge", "subjects": subjects });
+        let (status, body) =
+            support::replica::preview(replica.admin, &release.admin, &purge, "abuse").await;
+        assert_eq!((status, body["error"].as_str()), (409, Some(held)));
+    }
+    assert_eq!(count(&pool, "FROM fhost.purges").await, 0);
+
+    for kind in ["release_hold", "purge"] {
+        let action = json!({ "type": kind, "subjects": [release.subject] });
+        let impact = support::replica::previewed(replica.admin, &release.admin, &action).await;
+        let (status, body) = support::replica::apply(
+            replica.admin,
+            &release.admin,
+            &action,
+            "abuse",
+            &impact,
+            false,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let gone = format!(
+        "count(*) = 0 FROM fhost.generations g JOIN fhost.links l USING (digest)
+         WHERE l.id = '{}' AND g.state <> 'absent'",
+        link.id
+    );
+    assert!(truth(&pool, &gone).await);
+}
+
+#[sqlx::test]
+async fn bulk_release_with_one_refusal_changes_nothing(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (_, mut release) = found_online(&site, &daemon, &replica, b"really clean").await;
+    apply(&pool, &OFF).await;
+    online(&site.catalog, b"really bad", "bad").await;
+    apply(&pool, &REQUIRED).await;
+    daemon.rules().verdict = Some(EICAR);
+    assert_eq!(
+        upload(replica.public, "bad.txt", b"really bad").await.0,
+        451
+    );
+    let ids: Vec<String> = sqlx::query_scalar(&format!("SELECT id::text {MALWARE}"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    release.action = json!({ "type": "restore", "restriction_ids": ids });
+    daemon.scanned();
+    daemon.rules().verdict = None;
+
+    let (status, impact) = support::replica::preview(
+        replica.admin,
+        &release.admin,
+        &release.action,
+        "false_positive",
+    )
+    .await;
+    assert_eq!(status, 200, "{impact}");
+    let applying = support::replica::apply(
+        replica.admin,
+        &release.admin,
+        &release.action,
+        "false_positive",
+        &impact,
+        true,
+    );
+    // The clean file first or second, the other one refuses the whole batch.
+    let answering = async {
+        loop {
+            let scan = daemon.next().await;
+            let bad = scan.body == b"really bad";
+            scan.reply.send(if bad { EICAR } else { OK }).unwrap();
+            if bad {
+                break;
+            }
+        }
+    };
+    let ((status, body), ()) = tokio::join!(applying, answering);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("still detected as malware")),
+        "{body}"
+    );
+    assert_eq!(count(&pool, MALWARE).await, 2);
+    assert_eq!(
+        count(&pool, "FROM fhost.scans WHERE clean_at IS NOT NULL").await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "FROM fhost.staff_audit WHERE action = 'restriction_restore'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "FROM fhost.action_confirmations WHERE consumed_at IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&pool, "FROM fhost.payloads WHERE blocked").await, 2);
+}
+
+#[sqlx::test]
+async fn release_with_malware_and_quarantine_keeps_the_quarantine(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"twice blocked").await;
+    let quarantine = json!({ "type": "quarantine", "subjects": [release.subject] });
+    let impact = support::replica::previewed(replica.admin, &release.admin, &quarantine).await;
+    let (status, body) = support::replica::apply(
+        replica.admin,
+        &release.admin,
+        &quarantine,
+        "abuse",
+        &impact,
+        false,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    daemon.rules().verdict = Some(OK);
+    let (status, body) = release.attempt(&replica).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["digest_blocked"], true);
+    assert_eq!(body["results"][0]["visible_links_remaining"], false);
+    assert_eq!(count(&pool, MALWARE).await, 0);
+    assert!(
+        truth(
+            &pool,
+            "count(*) = 1 FROM fhost.restrictions WHERE lifted_at IS NULL AND kind = 'quarantine'"
+        )
+        .await
+    );
+    assert_eq!(resolved(&site.catalog, &link).await, Err(Error::Restricted));
+    assert_eq!(
+        upload(replica.public, "file.txt", b"twice blocked").await.0,
+        451
+    );
+}
+
+/// A release whose scan is held, and `meanwhile` done before the daemon answers.
+async fn release_during(
+    release: &Release,
+    replica: &Replica,
+    daemon: &mut Daemon,
+    meanwhile: &str,
+    pool: &PgPool,
+) -> (u16, serde_json::Value) {
+    daemon.scanned();
+    daemon.rules().verdict = None;
+    let overtake = async {
+        let scan = daemon.next().await;
+        sql(pool, meanwhile).await;
+        scan.reply.send(OK).unwrap();
+    };
+    tokio::join!(release.attempt(replica), overtake).0
+}
+
+#[sqlx::test]
+async fn a_release_after_its_lease_expired_is_refused(pool: PgPool) {
+    let site = site(&pool).await;
+    let mut daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (link, release) = found_online(&site, &daemon, &replica, b"too slow").await;
+    let expire = "UPDATE fhost.scans SET lease_until = clock_timestamp()";
+    let (status, body) = release_during(&release, &replica, &mut daemon, expire, &pool).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("state conflict")),
+        "{body}"
+    );
+    assert_eq!(count(&pool, MALWARE).await, 1);
+    assert!(truth(&pool, "clean_at IS NULL FROM fhost.scans").await);
+    assert_eq!(resolved(&site.catalog, &link).await, Err(Error::Restricted));
+}
+
+/// The bytes passed their verification moments before, so this is storage failing.
+#[sqlx::test]
+async fn a_release_that_loses_storage_is_unavailable(pool: PgPool) {
+    let site = site(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    let (_, release) = found_online(&site, &daemon, &replica, b"flaky").await;
+    let key: String = sqlx::query_scalar(&format!("SELECT g.storage_key FROM {COPY}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // A fresh server asks for the engine between verifying the bytes and scanning them.
+    let daemon = Daemon::new(Some(OK));
+    let replica = server(&site, &daemon).await;
+    daemon.rules().loses = Some(site.dir.path().join("data").join(key));
+    let (status, body) = release.attempt(&replica).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(count(&pool, MALWARE).await, 1);
+    assert!(
+        truth(
+            &pool,
+            "clean_at IS NULL AND lease_token IS NULL FROM fhost.scans"
+        )
+        .await
+    );
 }
