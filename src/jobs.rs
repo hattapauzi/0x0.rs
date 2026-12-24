@@ -2,7 +2,10 @@
 
 use std::{fmt, time::Duration};
 
-use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
+use sqlx::{
+    PgExecutor, PgPool, Postgres, Transaction,
+    types::chrono::{DateTime, Utc},
+};
 use uuid::Uuid;
 
 const LEASE_SECONDS: i32 = 120;
@@ -137,13 +140,18 @@ async fn insert(executor: impl PgExecutor<'_>, kind: JobKind) -> Result<Option<U
 }
 
 /// Queues every kind whose current interval no job covers yet, and returns how
-/// many jobs it created. Missed intervals are not replayed.
+/// many jobs it created. Missed intervals are not replayed. A kind that fails
+/// does not stop the others; the first error is returned.
 pub async fn schedule_due(pool: &PgPool) -> Result<u32, JobError> {
     let mut created = 0;
+    let mut failed = None;
     for kind in JobKind::ALL {
-        created += u32::from(schedule(pool, kind).await?);
+        match schedule(pool, kind).await {
+            Ok(new) => created += u32::from(new),
+            Err(error) => failed = failed.or(Some(error)),
+        }
     }
-    Ok(created)
+    failed.map_or(Ok(created), Err)
 }
 
 /// One transaction: the schedule row lock serializes schedulers.
@@ -159,8 +167,8 @@ async fn schedule(pool: &PgPool, kind: JobKind) -> Result<bool, JobError> {
         .await?;
     // A statement of its own, so the clock is read after any wait for that lock.
     // A clock that stepped back gives an earlier interval, which is never due.
-    let due: Option<String> = sqlx::query_scalar(
-        "SELECT now.interval::text
+    let due: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT now.interval
          FROM fhost.job_schedules s,
               (SELECT to_timestamp(floor(extract(epoch FROM clock_timestamp()) / $2) * $2)
                    AS interval) now
@@ -190,13 +198,11 @@ async fn schedule(pool: &PgPool, kind: JobKind) -> Result<bool, JobError> {
             None if insert(&mut *tx, kind).await?.is_some() => true,
             None => continue,
         };
-        sqlx::query(
-            "UPDATE fhost.job_schedules SET last_interval = $2::timestamptz WHERE kind = $1",
-        )
-        .bind(kind.as_str())
-        .bind(&interval)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE fhost.job_schedules SET last_interval = $2 WHERE kind = $1")
+            .bind(kind.as_str())
+            .bind(interval)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(created);
     }

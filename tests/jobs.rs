@@ -433,17 +433,45 @@ async fn two_schedulers_do_not_duplicate(pool_a: PgPool) {
 
 #[sqlx::test]
 async fn a_running_job_does_not_swallow_an_interval(pool: PgPool) {
+    sqlx::query("INSERT INTO fhost.job_schedules VALUES ('reclaim', '2020-01-01 00:00:00+00')")
+        .execute(&pool)
+        .await
+        .unwrap();
     enqueue(&pool, JobKind::Reclaim).await.unwrap();
     let lease = claimed(&pool).await;
     enqueue(&pool, JobKind::Bans).await.unwrap();
     // Three are created; pending bans counts as covered, running reclaim does not.
     assert_eq!(scheduled(&pool).await, 3);
-    for (kind, at) in intervals(&pool).await {
-        assert_eq!(at.is_none(), kind == "reclaim", "{kind}");
+    let old = "2020-01-01 00:00:00";
+    assert_eq!(interval(&pool, JobKind::Reclaim).await, old);
+    for kind in KINDS {
+        assert_eq!(interval(&pool, kind).await == old, kind == JobKind::Reclaim);
     }
     lease.complete().await.unwrap();
     assert_eq!(scheduled(&pool).await, 1);
-    interval(&pool, JobKind::Reclaim).await;
+    assert_ne!(interval(&pool, JobKind::Reclaim).await, old);
+}
+
+#[sqlx::test]
+async fn one_failing_kind_does_not_stop_the_others(pool: PgPool) {
+    // Reclaim is scheduled first, so every other kind comes after the error.
+    for sql in [
+        "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE INSERT ON fhost.jobs
+         FOR EACH ROW WHEN (NEW.kind = 'reclaim') EXECUTE FUNCTION public.refuse()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    assert_eq!(
+        timeout(WAIT, schedule_due(&pool)).await.unwrap(),
+        Err(JobError::Unavailable)
+    );
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM fhost.jobs ORDER BY kind")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, ["attribution", "bans", "housekeeping", "purges"]);
 }
 
 /// A job appears between the scheduler's read and its insert.
