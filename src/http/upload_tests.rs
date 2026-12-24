@@ -1024,3 +1024,88 @@ async fn cached_csv_skips_admission_while_miss_gates_expensive_work(pool: PgPool
 
     held.release().await.unwrap();
 }
+
+/// A wait longer than the 60 s permit lease keeps the upload's concurrency slot.
+#[sqlx::test]
+async fn a_waiting_upload_keeps_its_slot(pool: PgPool) {
+    let (state, dir) = test_state(&pool, 1024, Retention::Fixed { days: 7 });
+    let socket = dir.path().join("clamd.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let signed = sqlx::types::chrono::Utc::now().format("%a %b %e %H:%M:%S %Y");
+        loop {
+            let mut stream = daemon.accept().await.unwrap().0;
+            stream.read_exact(&mut [0; 9]).await.unwrap();
+            let reply = format!("ClamAV 1.5.5/28218/{signed}\0");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let scanner = zero_host::scan::Scanner::new(socket, 1024);
+    zero_host::catalog::scan::apply(&pool, true, 7)
+        .await
+        .unwrap();
+    let staged = state
+        .catalog
+        .stage(stream::iter([Ok(Bytes::from_static(b"patient"))]).boxed())
+        .await
+        .unwrap();
+    // Somebody else is scanning these bytes, for longer than the test runs.
+    for statement in [
+        "INSERT INTO fhost.payloads (digest) VALUES ($1)",
+        "INSERT INTO fhost.scans (digest, lease_token, lease_until)
+         VALUES ($1, gen_random_uuid(), clock_timestamp() + interval '1 hour')",
+    ] {
+        sqlx::query(statement)
+            .bind(staged.digest().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let mut permit = state
+        .limiter
+        .reserve(
+            zero_host::limits::RateKey::client("203.0.113.9".parse().unwrap()),
+            zero_host::limits::Class::Upload,
+        )
+        .await
+        .unwrap();
+    let waiting = super::upload::await_scan(
+        &state,
+        &scanner,
+        &staged,
+        Duration::from_secs(600),
+        &mut permit,
+    );
+    let observe = async {
+        // As if most of the lease had passed.
+        sqlx::query(
+            "UPDATE fhost.rate_leases SET expires_at = clock_timestamp() + interval '20 seconds'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sleep(Duration::from_millis(100)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(25)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(20), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT bool_and(expires_at > clock_timestamp() + interval '40 seconds')
+                 FROM fhost.rate_leases",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the slot was not renewed");
+    };
+    tokio::select! {
+        result = waiting => panic!("stopped waiting: {result:?}"),
+        () = observe => {}
+    }
+}

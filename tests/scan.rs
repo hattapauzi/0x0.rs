@@ -35,7 +35,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Error, Limits, ScanGate},
+    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, ScanGate},
     retention::Retention,
     scan::{ScanError, Scanner, Verdict},
     storage::{ByteStream, StoreError},
@@ -1243,6 +1243,9 @@ struct Daemon {
 }
 
 struct Rules {
+    version: &'static str,
+    /// How many of the next engine questions go unanswered.
+    mute: usize,
     signatures: u32,
     signed: DateTime<Utc>,
     /// The answer to every file; `None` leaves each one to the test.
@@ -1264,6 +1267,8 @@ impl Daemon {
         let socket = dir.path().join("clamd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let rules = Arc::new(Mutex::new(Rules {
+            version: "1.5.5",
+            mute: 0,
             signatures: 28218,
             signed: Utc::now(),
             verdict,
@@ -1321,9 +1326,14 @@ async fn converse(
     }
     if &command == b"zVERSION\0" {
         let reply = {
-            let rules = rules.lock().unwrap();
+            let mut rules = rules.lock().unwrap();
+            if rules.mute > 0 {
+                rules.mute -= 1;
+                return;
+            }
             format!(
-                "ClamAV 1.5.5/{}/{}\0",
+                "ClamAV {}/{}/{}\0",
+                rules.version,
                 rules.signatures,
                 rules.signed.format("%a %b %e %H:%M:%S %Y")
             )
@@ -1658,7 +1668,7 @@ async fn policy_change_before_commit_rejects(pool: PgPool) {
             Retention::Fixed { days: 7 },
         )
         .await;
-    assert!(published.is_err());
+    assert_eq!(published.unwrap_err(), Error::Unscanned);
     assert_eq!(links(&pool).await, 0);
 }
 
@@ -1692,7 +1702,7 @@ async fn reuse_needs_a_usable_result(pool: PgPool) {
                 Retention::Fixed { days: 1 },
             )
             .await;
-        assert!(published.is_err(), "{spoil}");
+        assert_eq!(published.unwrap_err(), Error::Unscanned, "{spoil}");
         again(&replica).await;
         assert_eq!(daemon.scanned(), 1, "{spoil}");
     }
@@ -1772,4 +1782,310 @@ async fn busy_scanner_is_503(pool: PgPool) {
     for upload in running {
         assert_eq!(upload.await.unwrap(), Ok(()));
     }
+}
+
+// The gate by itself, with a scanner of its own for each server.
+
+fn scanner(daemon: &Daemon) -> Scanner {
+    Scanner::new(daemon.socket.clone(), MAX)
+}
+
+/// An upload's wait for its result, running on its own.
+async fn gate(
+    catalog: &Catalog,
+    scanner: Scanner,
+    bytes: &'static [u8],
+) -> JoinHandle<Result<(), ScanGate>> {
+    let catalog = catalog.clone();
+    let staged = catalog.stage(source(&[bytes])).await.unwrap();
+    tokio::spawn(async move { catalog.ensure_scanned(&scanner, &staged, SLOW).await })
+}
+
+async fn publish(catalog: &Catalog, bytes: &'static [u8]) -> Result<(), Error> {
+    let staged = catalog.stage(source(&[bytes])).await.unwrap();
+    catalog
+        .publish(
+            staged,
+            CanonicalName::new("file", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .map(drop)
+}
+
+/// A required policy and a catalog on a store of its own.
+async fn gated(pool: &PgPool) -> (TempDir, Catalog) {
+    apply(pool, &REQUIRED).await;
+    support::catalog(pool, Limits::default())
+}
+
+async fn asked(daemon: &Daemon, times: usize) {
+    timeout(SLOW, async {
+        while daemon.contacts.load(Ordering::SeqCst) < times {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn a_newer_result_counts_for_an_older_daemon(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut newer = Daemon::new(Some(OK));
+    let mut older = Daemon::new(Some(OK));
+    older.rules().signatures -= 1;
+
+    let first = gate(&catalog, scanner(&newer), b"shared").await;
+    assert_eq!(first.await.unwrap(), Ok(()));
+    let reused = gate(&catalog, scanner(&older), b"shared").await;
+    assert_eq!(reused.await.unwrap(), Ok(()));
+    assert_eq!((newer.scanned(), older.scanned()), (1, 0));
+
+    // The other way round, and across versions, the result does not count.
+    let first = gate(&catalog, scanner(&older), b"behind").await;
+    assert_eq!(first.await.unwrap(), Ok(()));
+    let again = gate(&catalog, scanner(&newer), b"behind").await;
+    assert_eq!(again.await.unwrap(), Ok(()));
+    assert_eq!((older.scanned(), newer.scanned()), (1, 1));
+    newer.rules().version = "1.5.6";
+    let other = gate(&catalog, scanner(&newer), b"behind").await;
+    assert_eq!(other.await.unwrap(), Ok(()));
+    assert_eq!(newer.scanned(), 1);
+}
+
+#[sqlx::test]
+async fn older_signatures_do_not_replace_a_newer_result(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    for verdict in [OK, b"stream: what ERROR\0"] {
+        sql(&pool, "DELETE FROM fhost.scans").await;
+        let upload = gate(&catalog, scanner(&daemon), b"outrun").await;
+        let scan = daemon.next().await;
+        // Another writer records a result from newer signatures meanwhile.
+        sql(
+            &pool,
+            "UPDATE fhost.scans SET clean_at = clock_timestamp(), clean_revision = 1,
+                 engine = '1.5.5', signatures = 28219",
+        )
+        .await;
+        scan.reply.send(verdict).unwrap();
+        let _ = upload.await.unwrap();
+        assert!(
+            truth(
+                &pool,
+                "signatures = 28219 AND failure IS NULL AND lease_token IS NULL FROM fhost.scans"
+            )
+            .await
+        );
+    }
+}
+
+#[sqlx::test]
+async fn a_detection_outlasts_a_clock_that_stepped_back(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(Some(EICAR));
+    // Recorded clean by a clock an hour ahead, and no longer to be relied on.
+    scanned(
+        &pool,
+        "stepped",
+        "clean_at, clean_revision, engine, signatures, failure",
+        "clock_timestamp() + interval '1 hour', 1, '1.5.5', 28218, 'scanner'",
+    )
+    .await;
+    for _ in 0..2 {
+        let upload = gate(&catalog, scanner(&daemon), b"stepped").await;
+        assert_eq!(upload.await.unwrap(), Err(ScanGate::Infected));
+    }
+    assert_eq!(daemon.scanned(), 1);
+    assert_eq!(publish(&catalog, b"stepped").await, Err(Error::Restricted));
+}
+
+#[sqlx::test]
+async fn a_later_clean_result_outlasts_a_detection_from_ahead(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&catalog, scanner(&daemon), b"restored").await;
+    let scan = daemon.next().await;
+    // A detection dated by a clock an hour ahead of the one that records this result.
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET infected_at = clock_timestamp() + interval '1 hour'",
+    )
+    .await;
+    scan.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap(), Ok(()));
+    assert_eq!(publish(&catalog, b"restored").await, Ok(()));
+}
+
+#[sqlx::test]
+async fn a_failed_record_is_tried_again(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&catalog, scanner(&daemon), b"blip").await;
+    let scan = daemon.next().await;
+    // The next write to the row fails, and only that one: a sequence does not roll back.
+    for statement in [
+        "CREATE SEQUENCE public.blip",
+        "CREATE FUNCTION public.blip() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('public.blip') = 1 THEN RAISE EXCEPTION 'blip'; END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER blip BEFORE UPDATE ON fhost.scans
+         FOR EACH ROW EXECUTE FUNCTION public.blip()",
+    ] {
+        sql(&pool, statement).await;
+    }
+    scan.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap(), Ok(()));
+    assert!(
+        truth(
+            &pool,
+            "clean_at IS NOT NULL AND lease_token IS NULL FROM fhost.scans"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn a_failed_health_check_does_not_end_a_wait_on_a_live_scan(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let leader = gate(&catalog, scanner(&daemon), b"flaky").await;
+    let scan = daemon.next().await;
+    let before = daemon.contacts.load(Ordering::SeqCst);
+    daemon.rules().mute = 1;
+    let follower = gate(&catalog, scanner(&daemon), b"flaky").await;
+    asked(&daemon, before + 1).await;
+    scan.reply.send(OK).unwrap();
+    assert_eq!(leader.await.unwrap(), Ok(()));
+    assert_eq!(follower.await.unwrap(), Ok(()));
+    assert_eq!(daemon.scanned(), 0);
+}
+
+#[tokio::test]
+async fn a_hanging_daemon_is_asked_once_for_everyone_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clamd.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let contacts = Arc::new(AtomicUsize::new(0));
+    let (hang_up, held) = tokio::sync::watch::channel(false);
+    tokio::spawn({
+        let contacts = contacts.clone();
+        async move {
+            loop {
+                let stream = listener.accept().await.unwrap().0;
+                contacts.fetch_add(1, Ordering::SeqCst);
+                let mut held = held.clone();
+                tokio::spawn(async move {
+                    let _open = stream;
+                    let _ = held.wait_for(|hang_up| *hang_up).await;
+                });
+            }
+        }
+    });
+    let scanner = Scanner::new(path, MAX);
+    let waiting: Vec<_> = (0..5)
+        .map(|_| {
+            let scanner = scanner.clone();
+            tokio::spawn(async move { scanner.recent_engine().await })
+        })
+        .collect();
+    // All five are polled, and one has reached the daemon.
+    while contacts.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    hang_up.send(true).unwrap();
+    for answer in waiting {
+        assert_eq!(answer.await.unwrap(), Err(ScanError::Unavailable));
+    }
+    assert_eq!(contacts.load(Ordering::SeqCst), 1);
+    // A failure is not remembered.
+    assert!(scanner.recent_engine().await.is_err());
+    assert_eq!(contacts.load(Ordering::SeqCst), 2);
+}
+
+#[sqlx::test]
+async fn followers_of_a_file_too_large_are_told_so(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let leader = gate(&catalog, scanner(&daemon), b"deep").await;
+    let scan = daemon.next().await;
+    let before = daemon.contacts.load(Ordering::SeqCst);
+    // The row is read before the daemon is asked, so the follower has seen no failure.
+    let follower = gate(&catalog, scanner(&daemon), b"deep").await;
+    asked(&daemon, before + 1).await;
+    // A follower that scanned for itself would get this.
+    daemon.rules().verdict = Some(OK);
+    scan.reply
+        .send(b"stream: Heuristics.Limits.Exceeded.MaxScanSize FOUND\0")
+        .unwrap();
+    assert_eq!(leader.await.unwrap(), Err(ScanGate::TooLarge));
+    assert_eq!(follower.await.unwrap(), Err(ScanGate::TooLarge));
+}
+
+#[sqlx::test]
+async fn a_detection_after_the_gate_stops_the_link(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let upload = gate(&catalog, scanner(&daemon), b"late news").await;
+    assert_eq!(upload.await.unwrap(), Ok(()));
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET infected_at = clock_timestamp()",
+    )
+    .await;
+    assert_eq!(
+        publish(&catalog, b"late news").await,
+        Err(Error::Restricted)
+    );
+    assert_eq!(links(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_late_clean_result_changes_nothing(pool: PgPool) {
+    let (_root, catalog) = gated(&pool).await;
+    let mut daemon = Daemon::new(None);
+    let upload = gate(&catalog, scanner(&daemon), b"too late").await;
+    let scan = daemon.next().await;
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET lease_until = clock_timestamp()",
+    )
+    .await;
+    scan.reply.send(OK).unwrap();
+    assert_eq!(upload.await.unwrap(), Err(ScanGate::Unavailable));
+    assert!(truth(&pool, "clean_at IS NULL FROM fhost.scans").await);
+    assert_eq!(publish(&catalog, b"too late").await, Err(Error::Unscanned));
+}
+
+#[sqlx::test]
+async fn lost_bytes_are_replaced_only_with_a_result(pool: PgPool) {
+    let (root, catalog) = gated(&pool).await;
+    let daemon = Daemon::new(Some(OK));
+    let upload = gate(&catalog, scanner(&daemon), b"lost").await;
+    assert_eq!(upload.await.unwrap(), Ok(()));
+    publish(&catalog, b"lost").await.unwrap();
+    let key: String = sqlx::query_scalar(
+        "SELECT storage_key FROM fhost.payloads JOIN fhost.generations USING (digest, generation)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    std::fs::remove_file(root.path().join(&key)).unwrap();
+    let current = "(SELECT generation::text FROM fhost.payloads)";
+    let lost: String = sqlx::query_scalar(&format!("SELECT {current}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let same = format!("{current} = '{lost}'");
+
+    sql(&pool, "UPDATE fhost.scans SET failure = 'scanner'").await;
+    assert_eq!(publish(&catalog, b"lost").await, Err(Error::Unscanned));
+    assert!(truth(&pool, &same).await);
+    sql(&pool, "UPDATE fhost.scans SET failure = NULL").await;
+    publish(&catalog, b"lost").await.unwrap();
+    assert!(!truth(&pool, &same).await);
 }

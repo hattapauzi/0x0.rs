@@ -119,7 +119,7 @@ fn gate_error(gate: ScanGate) -> UploadError {
 }
 
 /// A refused staged copy is left to the ordinary cleanup of lapsed leases.
-async fn await_scan(
+pub(super) async fn await_scan(
     state: &PublicState,
     scanner: &Scanner,
     staged: &Staged,

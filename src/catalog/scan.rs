@@ -1,7 +1,8 @@
 //! The scan policy and the scan results, shared by every server through PostgreSQL.
 
-use std::{sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
+use futures_util::FutureExt;
 use sqlx::{
     PgExecutor, PgPool, Postgres, Transaction,
     types::chrono::{DateTime, Utc},
@@ -18,7 +19,12 @@ const POLL: Duration = Duration::from_millis(500);
 const LEASE_SECONDS: f64 = 330.0;
 /// Opening the staged copy and the client's own 280 s limit.
 const SCAN_BUDGET: Duration = Duration::from_secs(300);
+/// Tries, and the pause between them, to record a result through a database blip.
+const RECORD_ATTEMPTS: u32 = 10;
+const RECORD_PAUSE: Duration = Duration::from_secs(1);
 /// Upload scans one server runs at once.
+// shortcut: files that are slow to scan can fill every slot, and a `limit` result is not
+// reused; only the upload rate bounds one client. Cap running scans per client if it bites.
 pub(super) const SCAN_SLOTS: usize = 4;
 const MAX_SIGNATURE_AGE: Duration = Duration::from_secs(48 * 3600);
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(10 * 60);
@@ -64,9 +70,11 @@ impl Record {
             && self.clean_at.is_some_and(|clean| clean + lasts > now)
     }
 
+    /// Found by this engine's version, with its signatures or newer ones: servers with
+    /// daemons of their own would otherwise rescan each other's files in turn.
     fn by(&self, engine: &Engine) -> bool {
         self.engine.as_deref() == Some(engine.version.as_str())
-            && self.signatures == Some(engine.signatures.into())
+            && self.signatures >= Some(engine.signatures.into())
     }
 }
 
@@ -79,6 +87,20 @@ pub(super) async fn lock_record_tx(
         .bind(digest.as_slice())
         .fetch_optional(&mut **tx)
         .await?)
+}
+
+/// What a scan answered within its budget. A panic is no answer, and so gets recorded and
+/// frees the digest.
+async fn verdict_of(
+    scan: impl Future<Output = Result<Verdict, ScanError>>,
+) -> Result<Verdict, ScanError> {
+    match AssertUnwindSafe(timeout(SCAN_BUDGET, scan))
+        .catch_unwind()
+        .await
+    {
+        Ok(Ok(verdict)) => verdict,
+        _ => Err(ScanError::Unavailable),
+    }
 }
 
 fn unavailable<E>(_: E) -> ScanGate {
@@ -167,7 +189,6 @@ impl Catalog {
         // Kept across rounds to hold our place in the queue.
         let mut queued = None;
         loop {
-            let engine = self.scan_health(scanner).await?;
             let Some(policy) = self.policy().await.map_err(unavailable)? else {
                 return Ok(());
             };
@@ -182,18 +203,29 @@ impl Catalog {
             let failures = record.as_ref().map_or(0, |record| record.failures);
             let before = *failures_before.get_or_insert(failures);
             let mut leased = false;
-            if let Some(record) = record {
+            if let Some(record) = &record {
                 if record.infected() {
                     return Err(ScanGate::Infected);
-                }
-                if record.usable(policy, record.now) && record.by(&engine) {
-                    return Ok(());
                 }
                 // Another upload of these bytes found them too large while we waited.
                 if record.failure.as_deref() == Some("limit") && record.failures > before {
                     return Err(ScanGate::TooLarge);
                 }
                 leased = record.lease_until.is_some_and(|until| until > record.now);
+            }
+            let engine = match self.scan_health(scanner).await {
+                Ok(engine) => engine,
+                // The scan under way may still serve us: one missed answer decides nothing.
+                Err(_) if leased => {
+                    queued = None;
+                    sleep(POLL).await;
+                    continue;
+                }
+                Err(gate) => return Err(gate),
+            };
+            if record.is_some_and(|record| record.usable(policy, record.now) && record.by(&engine))
+            {
+                return Ok(());
             }
             if leased {
                 // A slot must not sit in a queue place that nobody polls.
@@ -246,17 +278,22 @@ impl Catalog {
                 .map_err(|_| ScanError::Source)?;
             scanner.scan(bytes, staged.size, staged.digest).await
         };
-        let verdict = timeout(SCAN_BUDGET, scan)
-            .await
-            .unwrap_or(Err(ScanError::Unavailable));
+        let verdict = verdict_of(scan).await;
         if let Err(error) = &verdict {
             tracing::warn!(%error, "upload scan gave no verdict");
         }
         // `engine` was asked before the scan, so an update meanwhile makes the result
         // older, never newer.
-        let recorded = self
-            .record_scan(staged.digest, token, revision, &engine, &verdict)
-            .await;
+        let record = || self.record_scan(staged.digest, token, revision, &engine, &verdict);
+        // `record_scan` itself gives up once the lease is over.
+        let mut recorded = record().await;
+        for _ in 1..RECORD_ATTEMPTS {
+            if recorded.is_ok() {
+                break;
+            }
+            sleep(RECORD_PAUSE).await;
+            recorded = record().await;
+        }
         if !matches!(recorded, Ok(true)) {
             tracing::warn!("scan result was not recorded");
         }
@@ -339,11 +376,33 @@ impl Catalog {
         if until.is_none_or(|until| until <= now) {
             return Ok(false);
         }
+        let current: Record = sqlx::query_as(RECORD)
+            .bind(digest.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        // A result still usable and from newer signatures stays, unless this one is a detection.
+        let outranked = !matches!(verdict, Ok(Verdict::Infected(_)))
+            && current.by(engine)
+            && current.signatures > Some(engine.signatures.into())
+            && newest(&mut *tx)
+                .await?
+                .is_some_and(|policy| current.usable(policy, current.now));
+        if outranked {
+            sqlx::query(
+                "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL WHERE digest = $1",
+            )
+            .bind(digest.as_slice())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
         match verdict {
             Ok(Verdict::Clean) => {
                 sqlx::query(
                     "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
-                         clean_at = clock_timestamp(), clean_revision = $2, engine = $3,
+                         clean_at = greatest(clock_timestamp(), infected_at),
+                         clean_revision = $2, engine = $3,
                          signatures = $4, failure = NULL, failures = 0, next_at = NULL
                      WHERE digest = $1",
                 )
@@ -358,7 +417,9 @@ impl Catalog {
             Ok(Verdict::Infected(detection)) => {
                 sqlx::query(
                     "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL,
-                         infected_at = clock_timestamp(), detection = $2,
+                         infected_at = greatest(
+                             clock_timestamp(), clean_at + interval '1 microsecond'),
+                         detection = $2,
                          failure = NULL, failures = 0, next_at = NULL
                      WHERE digest = $1",
                 )
@@ -485,4 +546,15 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
     )
     .fetch_optional(pool)
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_scan_that_panics_is_unavailable() {
+        let verdict = verdict_of(async { panic!("scan") }).await;
+        assert_eq!(verdict, Err(ScanError::Unavailable));
+    }
 }

@@ -6,7 +6,7 @@ use std::{
     os::fd::AsRawFd,
     path::PathBuf,
     str,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,6 +16,7 @@ use sqlx::types::chrono::{DateTime, NaiveDateTime, Utc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    sync::Mutex,
     time::timeout,
 };
 
@@ -33,8 +34,14 @@ const ENGINE_CACHE: Duration = Duration::from_secs(5);
 pub struct Scanner {
     socket: PathBuf,
     max_bytes: u64,
-    /// The last engine answered, and when it was asked. Failures are not kept.
-    recent: Arc<Mutex<Option<(Instant, Engine)>>>,
+    /// The last question about the engine, locked while one is being asked.
+    recent: Arc<Mutex<Option<Asked>>>,
+}
+
+struct Asked {
+    at: Instant,
+    answered: Instant,
+    answer: Result<Engine, ScanError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,20 +86,25 @@ impl Scanner {
         }
     }
 
-    /// [`Scanner::engine`], or its answer of a few seconds ago.
+    /// [`Scanner::engine`], asked at most once at a time: whoever was waiting shares the
+    /// answer, and an engine also stands for a few seconds. A failure is not kept.
     pub async fn recent_engine(&self) -> Result<Engine, ScanError> {
-        let asked = Instant::now();
-        if let Ok(recent) = self.recent.lock()
-            && let Some((at, engine)) = recent.as_ref()
-            && at.elapsed() < ENGINE_CACHE
+        let arrived = Instant::now();
+        let mut recent = self.recent.lock().await;
+        if let Some(last) = recent.as_ref()
+            && (last.answered >= arrived
+                || (last.answer.is_ok() && last.at.elapsed() < ENGINE_CACHE))
         {
-            return Ok(engine.clone());
+            return last.answer.clone();
         }
-        let engine = self.engine().await?;
-        if let Ok(mut recent) = self.recent.lock() {
-            *recent = Some((asked, engine.clone()));
-        }
-        Ok(engine)
+        let at = Instant::now();
+        let answer = self.engine().await;
+        *recent = Some(Asked {
+            at,
+            answered: Instant::now(),
+            answer: answer.clone(),
+        });
+        answer
     }
 
     pub async fn engine(&self) -> Result<Engine, ScanError> {
