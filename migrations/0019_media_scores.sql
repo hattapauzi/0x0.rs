@@ -8,7 +8,7 @@ CREATE TABLE fhost.nsfw_policies (
     -- `real` on both sides: 0.01 as a double is larger than 0.01 as a real.
     threshold real NOT NULL CHECK (threshold BETWEEN 0.01::real AND 1),
     frame_seconds integer NOT NULL CHECK (frame_seconds BETWEEN 1 AND 600),
-    max_frames integer NOT NULL CHECK (max_frames BETWEEN 1 AND 600),
+    max_frames integer NOT NULL CHECK (max_frames BETWEEN 4 AND 600),
     max_bytes bigint NOT NULL CHECK (max_bytes > 0),
     activated_at timestamptz NOT NULL DEFAULT clock_timestamp() CHECK (isfinite(activated_at))
 );
@@ -22,7 +22,7 @@ CREATE TABLE fhost.media_scores (
     model text CHECK (model ~ '^[0-9a-f]{64}$'),
     -- The sampling the score was taken with.
     frame_seconds integer CHECK (frame_seconds BETWEEN 1 AND 600),
-    max_frames integer CHECK (max_frames BETWEEN 1 AND 600),
+    max_frames integer CHECK (max_frames BETWEEN 4 AND 600),
     -- The highest of the frames' scores. NaN is greater than 1 here, so it is refused.
     score real CHECK (score BETWEEN 0 AND 1),
     frames integer CHECK (frames BETWEEN 1 AND 600),

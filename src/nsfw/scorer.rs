@@ -27,8 +27,9 @@ use super::{
 };
 
 const IO_DEADLINE: Duration = Duration::from_secs(10);
-/// Connections served at once; each holds at most one frame.
-const MAX_CONNECTIONS: usize = 16;
+/// Connections served at once; each holds at most one frame. More than one server can open:
+/// its uploads (16 at most) and the job.
+const MAX_CONNECTIONS: usize = 64;
 
 /// Load the model, then serve `socket` until SIGINT or SIGTERM.
 pub async fn run(socket: &Path, model: &Path, threads: u16) -> Result<(), String> {

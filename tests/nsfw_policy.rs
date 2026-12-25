@@ -255,7 +255,7 @@ async fn apply_writes_a_policy_only_when_it_changes(pool: PgPool) {
          nsfw revision 2: reject, threshold 0.01, a frame every 600 seconds, at most 600 frames, \
          files up to 1 bytes\n"
     );
-    for (index, value) in [(1, "1"), (2, "1"), (3, "1"), (4, "2")] {
+    for (index, value) in [(1, "1"), (2, "1"), (3, "4"), (4, "2")] {
         let mut changed = all;
         changed[index].1 = value;
         assert!(
@@ -281,7 +281,7 @@ async fn settings_are_named_in_errors(pool: PgPool) {
         ("SCAN_NSFW_THRESHOLD", "high"),
         ("SCAN_NSFW_FRAME_SECONDS", "0"),
         ("SCAN_NSFW_FRAME_SECONDS", "601"),
-        ("SCAN_NSFW_MAX_FRAMES", "0"),
+        ("SCAN_NSFW_MAX_FRAMES", "3"),
         ("SCAN_NSFW_MAX_FRAMES", "601"),
         ("SCAN_NSFW_MAX_BYTES", "0"),
         ("SCAN_NSFW_MAX_BYTES", "9223372036854775808"),
@@ -303,14 +303,14 @@ async fn settings_are_named_in_errors(pool: PgPool) {
     std::fs::write(
         &config,
         "[scan]\nvirus = \"off\"\nnsfw = \"reject\"\nnsfw_threshold = 1\n\
-         nsfw_frame_seconds = 2\nnsfw_max_frames = 3\nnsfw_max_bytes = 4\n",
+         nsfw_frame_seconds = 2\nnsfw_max_frames = 4\nnsfw_max_bytes = 4\n",
     )
     .unwrap();
     let args = ["--config", config.to_str().unwrap(), "policy", "apply"];
     let (_, stdout, stderr) = zero(&pool, &args, &[]).await;
     assert!(
         stdout.ends_with(
-            "nsfw revision 1: reject, threshold 1, a frame every 2 seconds, at most 3 frames, \
+            "nsfw revision 1: reject, threshold 1, a frame every 2 seconds, at most 4 frames, \
              files up to 4 bytes\n"
         ),
         "{stdout}{stderr}"
@@ -828,7 +828,7 @@ async fn score_rows_refuse_nonsense(pool: PgPool) {
         (0, "'short'"),
         (1, "0"),
         (1, "601"),
-        (2, "0"),
+        (2, "3"),
         (2, "601"),
         (3, "-0.1"),
         (3, "1.1"),
@@ -858,11 +858,12 @@ async fn score_rows_refuse_nonsense(pool: PgPool) {
         assert_eq!(code, "23514", "{columns} = {values}: {error}");
     }
     for bad in [
-        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('on', 0.5, 1, 1, 1",
-        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0, 1, 1, 1",
-        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 0, 1, 1",
+        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('on', 0.5, 1, 4, 1",
+        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0, 1, 4, 1",
+        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 0, 4, 1",
         "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 1, 601, 1",
-        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 1, 1, 0",
+        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 1, 3, 1",
+        "mode, threshold, frame_seconds, max_frames, max_bytes) VALUES ('off', 0.5, 1, 4, 0",
     ] {
         let result = sqlx::query(&format!("INSERT INTO fhost.nsfw_policies ({bad})"))
             .execute(&pool)
@@ -991,16 +992,27 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     }
     assert_eq!(status(&pool).await.0, Some(0));
 
-    // A failure needs attention at once, and nothing fails once scoring is off.
-    apply(&pool, &DETECT).await;
+    // Where scores are required any failure needs attention at once. When detecting, only
+    // one of this host does: anyone can upload a damaged file.
     sqlx::query("DELETE FROM fhost.media_scores WHERE digest = sha256('never')")
         .execute(&pool)
         .await
         .unwrap();
-    row(&pool, "never", "failure", "'scorer'").await;
-    let (code, line) = status(&pool).await;
-    assert_eq!(code, Some(1), "{line}");
-    assert!(line.contains(" failing=1 "), "{line}");
+    row(&pool, "never", "failure", "'decoder'").await;
+    for (failure, detecting) in [("decoder", 0), ("scorer", 1), ("storage", 1)] {
+        sqlx::query("UPDATE fhost.media_scores SET failure = $2 WHERE digest = $1")
+            .bind(sha("never"))
+            .bind(failure)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (mode, wanted) in [(&REJECT, 1), (&DETECT, detecting)] {
+            apply(&pool, mode).await;
+            let (code, line) = status(&pool).await;
+            assert_eq!(code, Some(wanted), "{failure}: {line}");
+            assert!(line.contains(" failing=1 "), "{line}");
+        }
+    }
     apply(&pool, &OFF).await;
     assert_eq!(status(&pool).await, off);
 }

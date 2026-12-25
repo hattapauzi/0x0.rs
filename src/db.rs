@@ -104,7 +104,8 @@ mod tests {
         let second_pool = connect(pool.connect_options().as_ref().clone())
             .await
             .unwrap();
-        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        // A deadlock would hang for ever; a loaded machine only takes long.
+        let (a, b) = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(migrate(&pool), migrate(&second_pool))
         })
         .await

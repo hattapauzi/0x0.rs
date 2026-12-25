@@ -4,7 +4,7 @@ pub mod sandbox;
 use std::{
     collections::VecDeque,
     env, fmt,
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, Write},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
@@ -20,6 +20,10 @@ use image::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
+use zune_jpeg::{
+    JpegDecoder,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+};
 
 use crate::{
     catalog::{
@@ -484,10 +488,16 @@ fn write_frames(
     sampling: Sampling,
 ) -> Result<(), MediaError> {
     raster_dimensions(format, input_path)?;
+    if format == ImageFormat::Gif {
+        frames_on_screen(input_path)?;
+    }
     let mut out = io::stdout().lock();
     if let Some(frames) = animation(format, input_path)? {
         write_animation(&mut out, frames, format, input_path, sampling)?;
     } else {
+        if format == ImageFormat::Jpeg {
+            whole_jpeg(input_path)?;
+        }
         let mut decoder = still_decoder(format, input_path)?;
         let orientation = decoder.orientation().map_err(map_image_error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
@@ -495,6 +505,44 @@ fn write_frames(
         write_frame(&mut out, 0, &square(image.into_rgba8()))?;
     }
     out.flush().map_err(|_| MediaError::Unavailable)
+}
+
+/// Every part of a JPEG must decode, which `image` does not insist on. The pixels made here
+/// are dropped at once.
+fn whole_jpeg(input_path: &Path) -> Result<(), MediaError> {
+    let data = fs::read(input_path).map_err(|_| MediaError::Unavailable)?;
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        // The size is checked already.
+        .set_max_width(MAX_RASTER_AXIS as usize)
+        .set_max_height(MAX_RASTER_AXIS as usize);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+    decoder.decode_headers().map_err(|_| MediaError::Invalid)?;
+    // As `image` asks for it: grey stays grey, everything else becomes RGB.
+    if decoder.input_colorspace() == Some(ColorSpace::Luma) {
+        decoder.set_options(options.jpeg_set_out_colorspace(ColorSpace::Luma));
+    }
+    decoder.decode().map_err(|_| MediaError::Invalid)?;
+    Ok(())
+}
+
+/// Every frame of a GIF must lie on its screen: the decoder would check only that part.
+fn frames_on_screen(input_path: &Path) -> Result<(), MediaError> {
+    let file = File::open(input_path).map_err(|_| MediaError::Unavailable)?;
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let mut decoder = options
+        .read_info(BufReader::new(file))
+        .map_err(|_| MediaError::Invalid)?;
+    let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
+    while let Some(frame) = decoder.next_frame_info().map_err(|_| MediaError::Invalid)? {
+        if u32::from(frame.left) + u32::from(frame.width) > width
+            || u32::from(frame.top) + u32::from(frame.height) > height
+        {
+            return Err(MediaError::Unsupported);
+        }
+    }
+    Ok(())
 }
 
 fn still_decoder(format: ImageFormat, input_path: &Path) -> Result<impl ImageDecoder, MediaError> {
@@ -516,9 +564,11 @@ fn write_animation(
     let mut times = Vec::new();
     let mut at = 0u64;
     let mut first = None;
+    let mut alpha = false;
     for frame in frames {
         let frame = frame.map_err(map_image_error)?;
         let delay = delay_ms(&frame);
+        alpha = alpha || frame.buffer().pixels().any(|pixel| pixel[3] < 255);
         if times.is_empty() && format == ImageFormat::Png {
             first = Some(square(frame.into_buffer()));
         }
@@ -536,8 +586,12 @@ fn write_animation(
         let hidden = square(image.into_rgba8());
         if hidden != first {
             write_frame(out, 0, &hidden)?;
-            max -= 1;
+            max = max.saturating_sub(hidden.len());
         }
+    }
+    // Each picture with alpha makes two records, within the same limit.
+    if alpha {
+        max /= 2;
     }
     let mut chosen = choose(&times, gap, max, random)?.into_iter().peekable();
     let again = animation(format, input_path)?.ok_or(MediaError::Invalid)?;
@@ -557,24 +611,39 @@ fn write_animation(
     Ok(())
 }
 
-/// The model's input: blended on white, then stretched to the square, bilinear.
-fn square(mut image: RgbaImage) -> Vec<u8> {
+/// The model's input: stretched to the square, bilinear, and blended on white. A picture
+/// with alpha is blended on black as well, as what it shows depends on what is behind it.
+fn square(mut image: RgbaImage) -> Vec<Vec<u8>> {
+    let mut clear = false;
+    // On black first: the other follows from it and the alpha.
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
+        clear |= alpha < 255;
         for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
         }
-        pixel[3] = 255;
     }
     let side = FRAME_SIDE as u32;
     let square = imageops::resize(&image, side, side, FilterType::Triangle);
-    DynamicImage::ImageRgba8(square).into_rgb8().into_raw()
+    let on_black: Vec<u8> = square.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    if !clear {
+        return vec![on_black];
+    }
+    let on_white = square
+        .pixels()
+        .flat_map(|p| [p[0], p[1], p[2]].map(|channel| channel.saturating_add(255 - p[3])))
+        .collect();
+    vec![on_white, on_black]
 }
 
-fn write_frame(out: &mut impl Write, at_ms: u64, rgb: &[u8]) -> Result<(), MediaError> {
-    out.write_all(&at_ms.to_be_bytes())
-        .and_then(|()| out.write_all(rgb))
-        .map_err(|_| MediaError::Unavailable)
+/// One record per square.
+fn write_frame(out: &mut impl Write, at_ms: u64, squares: &[Vec<u8>]) -> Result<(), MediaError> {
+    for rgb in squares {
+        out.write_all(&at_ms.to_be_bytes())
+            .and_then(|()| out.write_all(rgb))
+            .map_err(|_| MediaError::Unavailable)?;
+    }
+    Ok(())
 }
 
 fn map_image_error(err: image::ImageError) -> MediaError {

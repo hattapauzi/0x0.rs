@@ -48,6 +48,7 @@ These are grouped by theme. The first item in each group is the one we would dis
 - **Ignored malware signatures:** an audited list for known false alarms.
 - **Upload rules by file type**, for operators who fight abuse of one format.
 - **NSFW checks for AVIF and HEIC pictures**, with the same requirements as for video formats.
+- **Colour profiles in the NSFW check:** judge pictures as browsers show them.
 - **Archive listings for staff**, read inside the sandbox.
 - **Audio files in `reject`:** accept `.m4a` and similar files, with a reliable way to tell them from disguised videos.
 
@@ -84,7 +85,7 @@ Identical uploads share one link today. The first three items therefore need lin
 
 - All uploads on a server share four malware scan slots, and in `reject` a limited number of NSFW check slots. Files that are slow to check can delay others.
 - ARM64 is prepared but not tested yet. CI tests it from v0.7, and it is supported from v1.0.
-- The NSFW check looks at samples of a video or animation, so it can miss a short scene. Transparent pictures are scored on a white background.
+- The NSFW check looks at samples of a video or animation, so it can miss a short scene. Transparent pictures are scored on white and on black.
 - The upload page does not yet link its hints to its fields for screen readers.
 
 See also the limits in the [README](README.md#v061-limits).

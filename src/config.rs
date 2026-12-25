@@ -690,7 +690,7 @@ impl Settings {
         const SECONDS: &str =
             "scan: SCAN_NSFW_FRAME_SECONDS or [scan].nsfw_frame_seconds must be between 1 and 600";
         const FRAMES: &str =
-            "scan: SCAN_NSFW_MAX_FRAMES or [scan].nsfw_max_frames must be between 1 and 600";
+            "scan: SCAN_NSFW_MAX_FRAMES or [scan].nsfw_max_frames must be between 4 and 600";
         const BYTES: &str =
             "scan: SCAN_NSFW_MAX_BYTES or [scan].nsfw_max_bytes must be a positive integer";
         let file = Self::read_file_config(cli)?.scan;
@@ -708,9 +708,9 @@ impl Settings {
         if !(0.01..=1.0).contains(&threshold) {
             return Err(ConfigError(THRESHOLD));
         }
-        let count = |name, file, default, guidance| {
+        let count = |name, file, default, least, guidance| {
             let value = access::number(None, lookup(name), file, default, guidance)?;
-            if !(1..=600).contains(&value) {
+            if !(least..=600).contains(&value) {
                 return Err(ConfigError(guidance));
             }
             Ok(value)
@@ -720,9 +720,11 @@ impl Settings {
                 "SCAN_NSFW_FRAME_SECONDS",
                 file.nsfw_frame_seconds,
                 5,
+                1,
                 SECONDS,
             )?,
-            max_frames: count("SCAN_NSFW_MAX_FRAMES", file.nsfw_max_frames, 120, FRAMES)?,
+            // A picture with alpha takes two, and an APNG can have a default picture too.
+            max_frames: count("SCAN_NSFW_MAX_FRAMES", file.nsfw_max_frames, 120, 4, FRAMES)?,
         };
         let max_bytes = match lookup("SCAN_NSFW_MAX_BYTES") {
             Some(raw) => public::parse_u64(&raw, BYTES)?,

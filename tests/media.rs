@@ -1865,20 +1865,130 @@ async fn still_pictures_give_one_frame() {
         assert_colour(found[0].1, RED);
     }
 
-    // Stretched to the square, not cropped, and blended on white.
+    // Stretched to the square, not cropped, and blended on white, then on black.
     let halves = RgbaImage::from_fn(1000, 100, |x, _| {
         Rgba([255, 0, 0, if x < 500 { 0 } else { 128 }])
     });
     let mut scratch = scratch_from(&still(ImageFormat::Png, halves), dir.path()).await;
     let sampling = Sampling {
         seconds: 5,
-        max_frames: 1,
+        max_frames: 4,
     };
     let frames = media::frames(&mut scratch, &format_facts("png"), sampling, &config)
         .await
         .unwrap();
+    assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), [0, 0]);
     assert_colour(pixel(&frames[0], 2, 2), [255, 255, 255]);
     assert_colour(pixel(&frames[0], 381, 381), [255, 127, 127]);
+    assert_colour(pixel(&frames[1], 2, 2), [0, 0, 0]);
+    assert_colour(pixel(&frames[1], 381, 381), [128, 0, 0]);
+}
+
+/// White above, clear below.
+fn half_clear(format: ImageFormat) -> Vec<u8> {
+    let image = RgbaImage::from_fn(64, 64, |_, y| {
+        Rgba([255, 255, 255, if y < 32 { 255 } else { 0 }])
+    });
+    still(format, image)
+}
+
+#[tokio::test]
+async fn transparent_pictures_are_taken_on_white_and_on_black() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    for (token, format) in [("png", ImageFormat::Png), ("webp", ImageFormat::WebP)] {
+        let mut scratch = scratch_from(&half_clear(format), dir.path()).await;
+        let sampling = Sampling {
+            seconds: 5,
+            max_frames: 4,
+        };
+        let frames = media::frames(&mut scratch, &format_facts(token), sampling, &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+        assert_eq!(frames.len(), 2, "{token}");
+        assert_colour(pixel(&frames[0], 192, 373), [255, 255, 255]);
+        assert_colour(pixel(&frames[1], 192, 373), [0, 0, 0]);
+    }
+
+    // An animation with alpha gets half as many pictures, each twice.
+    let clear = |_| RgbaImage::from_fn(8, 8, |x, _| Rgba([255, 0, 0, if x < 4 { 0 } else { 255 }]));
+    let mut gif = Vec::new();
+    let mut encoder = GifEncoder::new_with_speed(&mut gif, 30);
+    for index in 0..10 {
+        let delay = Delay::from_numer_denom_ms(1000, 1);
+        encoder
+            .encode_frame(Frame::from_parts(clear(index), 0, 0, delay))
+            .unwrap();
+    }
+    drop(encoder);
+    for max in [4, 5, 20] {
+        let found = frames_of("gif", &gif, (1, max), &config).await.unwrap();
+        let at = times(&found);
+        assert_eq!(found.len(), (max as usize / 2).min(10) * 2, "{max}: {at:?}");
+        assert!(at.chunks(2).all(|pair| pair[0] == pair[1]), "{max}: {at:?}");
+    }
+}
+
+/// `junk` put `past` bytes into the data of each of the first `scans` scans of a JPEG.
+fn with_junk(jpeg: &[u8], junk: &[u8], past: usize, scans: usize) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    let mut from = 0;
+    for _ in 0..scans {
+        let scan = from + find(&out[from..], &[0xff, 0xda]);
+        let header = usize::from(u16::from_be_bytes([out[scan + 2], out[scan + 3]]));
+        let at = scan + 2 + header + past;
+        out.splice(at..at, junk.iter().copied());
+        from = at + junk.len();
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_jpeg_that_decodes_only_in_part_is_invalid() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let noise = RgbaImage::from_fn(64, 64, |x, y| {
+        let v = ((x * 37 + y * 101) ^ (x * y)) as u8;
+        Rgba([v, v.wrapping_mul(3), v.wrapping_add(91), 255])
+    });
+    let baseline = still(ImageFormat::Jpeg, noise);
+    let progressive: &[u8] = include_bytes!("support/progressive.jpg");
+    for (name, bytes) in [("baseline", &baseline[..]), ("progressive", progressive)] {
+        // Phones write more after the end marker.
+        let followed = [bytes, &b"\0\0more"[..], bytes].concat();
+        for ordinary in [bytes, &followed] {
+            let found = frames_of("jpeg", ordinary, (5, 120), &config).await;
+            assert_eq!(found.map(|f| f.len()), Ok(1), "{name}");
+        }
+    }
+    for (name, bytes) in [
+        ("baseline", with_junk(&baseline, &[0xff, 0x01], 20, 1)),
+        ("progressive", with_junk(progressive, &[0xff, 0x01], 2, 1)),
+        ("every scan", with_junk(progressive, &[0xff, 0x01], 0, 6)),
+    ] {
+        let found = frames_of("jpeg", &bytes, (5, 120), &config).await;
+        assert_eq!(found, Err(MediaError::Invalid), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_gif_frame_outside_the_screen_is_unsupported() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    for frames in [&[(1000, RED)][..], &[(1000, RED), (1000, BLUE)]] {
+        let gif = gif_of(32, frames);
+        // The screen's width, then its height.
+        for at in [6, 8] {
+            let mut cut = gif.clone();
+            cut[at] = 31;
+            let found = frames_of("gif", &cut, (5, 120), &config).await;
+            assert_eq!(found, Err(MediaError::Unsupported), "{at}");
+        }
+        assert!(frames_of("gif", &gif, (5, 120), &config).await.is_ok());
+    }
 }
 
 #[tokio::test]
@@ -2024,15 +2134,16 @@ fn png_chunks(png: &[u8]) -> Vec<(&[u8], &[u8])> {
     chunks
 }
 
-/// An APNG whose default picture is red and no part of its one-frame blue animation.
-fn apng_with_a_hidden_default() -> Vec<u8> {
-    let solid = |[r, g, b]: [u8; 3]| {
+/// An APNG of 32x32 pictures whose default is `red` and no part of its one-frame animation
+/// of `blue`.
+fn apng_with_a_hidden_default_of(red: [u8; 4], blue: [u8; 4]) -> Vec<u8> {
+    let solid = |colour| {
         still(
             ImageFormat::Png,
-            RgbaImage::from_pixel(32, 32, Rgba([r, g, b, 255])),
+            RgbaImage::from_pixel(32, 32, Rgba(colour)),
         )
     };
-    let (red, blue) = (solid(RED), solid(BLUE));
+    let (red, blue) = (solid(red), solid(blue));
     let mut out = red[..8].to_vec();
     let mut push = |kind: &[u8], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -2066,6 +2177,10 @@ fn apng_with_a_hidden_default() -> Vec<u8> {
     out
 }
 
+fn apng_with_a_hidden_default() -> Vec<u8> {
+    apng_with_a_hidden_default_of([255, 0, 0, 255], [0, 0, 255, 255])
+}
+
 #[tokio::test]
 async fn an_apngs_hidden_default_picture_is_scored_first() {
     let _raster = RASTER_SLOTS.lock().await;
@@ -2080,6 +2195,11 @@ async fn an_apngs_hidden_default_picture_is_scored_first() {
     let found = frames_of("png", &apng, (5, 1), &config).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_colour(found[0].1, RED);
+    // The same as the animation's picture on white, not on black.
+    let apng = apng_with_a_hidden_default_of([255, 255, 255, 0], [255, 255, 255, 255]);
+    let found = frames_of("png", &apng, (5, 4), &config).await.unwrap();
+    assert_eq!(times(&found), [0, 0, 0]);
+    assert_colour(found[1].1, [0, 0, 0]);
 }
 
 #[tokio::test]

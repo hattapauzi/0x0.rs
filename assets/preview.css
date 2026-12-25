@@ -165,3 +165,8 @@ body {
   border-radius: 0.25rem;
   background: color-mix(in srgb, Canvas 95%, CanvasText 5%);
 }
+
+/* The NSFW check judges a transparent picture on white and black: show one of the two. */
+.preview-image {
+  background: #fff;
+}
