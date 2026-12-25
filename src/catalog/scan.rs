@@ -1121,6 +1121,10 @@ pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
     .bind(&failed)
     .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    // A transaction of its own: a bulk restore locks both rows of one digest after the
+    // other, so holding every scan row while going for the score rows could deadlock.
+    let mut tx = pool.begin().await?;
     let scores = nsfw::retry_tx(&mut tx).await?;
     tx.commit().await?;
     Ok(due.rows_affected() + scores)

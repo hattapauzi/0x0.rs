@@ -51,11 +51,13 @@ RETURN ARRAY[
     '.ogv', '.3gp', '.3g2', '.m2ts'
 ];
 
--- Media by what inspection detected (`media::is_media_format_token`) or by the last
--- suffix of the name. Either may be unknown.
+-- Media by what inspection detected (the formats of `media::is_media_format_token`, and
+-- those only named so that they need a score) or by the last suffix of the name. Either
+-- may be unknown.
 CREATE FUNCTION fhost.is_media(byte_class text, extension text) RETURNS boolean
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
-RETURN coalesce(byte_class IN ('jpeg', 'png', 'gif', 'webp', 'mp4', 'webm'), false)
+RETURN coalesce(byte_class IN ('jpeg', 'png', 'gif', 'webp', 'mp4', 'webm',
+        'ftyp', 'ebml', 'bmp', 'ico', 'tiff', 'jxl'), false)
     OR coalesce(lower(substring(extension FROM '\.[^.]*$')) = ANY (fhost.media_extensions()),
         false);
 
@@ -80,12 +82,14 @@ BEGIN
     IF known.allowed_at IS NULL
         AND (known.score <= policy.threshold AND known.frame_seconds = policy.frame_seconds
             AND known.max_frames = policy.max_frames) IS NOT TRUE
-        -- What was once taken for media stays media, whatever it is now called.
-        AND (known.score IS NOT NULL OR known.failure IS NOT NULL OR fhost.is_media(
-            (SELECT f.byte_class FROM fhost.payloads p
-             JOIN fhost.generation_facts f ON f.generation = p.generation
-             WHERE p.digest = NEW.digest),
-            NEW.extension))
+        -- What has a score stays media, whatever it is now called. A failure does not: a
+        -- stranger can cause one by uploading another's text under a picture's name. Any
+        -- copy's facts count, as the stored one may have none and the newer upload's
+        -- copy is already marked for removal.
+        AND (known.score IS NOT NULL OR fhost.is_media(NULL, NEW.extension) OR EXISTS (
+            SELECT 1 FROM fhost.generations g
+            JOIN fhost.generation_facts f ON f.generation = g.generation
+            WHERE g.digest = NEW.digest AND fhost.is_media(f.byte_class, NULL)))
     THEN
         RAISE EXCEPTION 'content has not passed NSFW scoring' USING ERRCODE = 'ZS002';
     END IF;

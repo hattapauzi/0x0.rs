@@ -4,14 +4,17 @@ mod support;
 
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
 use support::{WAIT, replica::database_url, session, wait_for_blocker};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zero_host::{
-    catalog::{ByteClass, Limits, nsfw},
+    catalog::{ByteClass, ByteKind, CanonicalName, Limits, nsfw, scan},
     media::Sampling,
+    retention::Retention,
 };
 
 /// `0x0` with nothing but the database and `settings`, its exit code and output.
@@ -327,8 +330,8 @@ async fn sql_and_rust_agree_on_what_is_media(pool: PgPool) {
     let odd = [".JPG", ".Mp4", ".tar.png"];
     // Every class inspection can detect.
     let classes = [
-        "jpeg", "png", "gif", "webp", "mp4", "webm", "pdf", "zip", "svg", "xml", "html", "text",
-        "binary",
+        "jpeg", "png", "gif", "webp", "mp4", "webm", "ftyp", "ebml", "bmp", "ico", "tiff", "jxl",
+        "pdf", "zip", "svg", "xml", "html", "text", "binary",
     ];
     for extension in nsfw::MEDIA_EXTENSIONS.iter().chain(&others).chain(&odd) {
         for class in classes {
@@ -352,6 +355,13 @@ async fn sql_and_rust_agree_on_what_is_media(pool: PgPool) {
     }
     for (extension, expected) in [(".JPG", true), (".tar.png", true), (".jpg.txt", false)] {
         assert_eq!(nsfw::is_media(&ByteClass::Text, extension), expected);
+    }
+    // Pictures and videos inspection names but nothing serves inline.
+    for class in ["ftyp", "ebml", "bmp", "ico", "tiff", "jxl"] {
+        assert!(
+            nsfw::is_media(&ByteClass::Format(class.into()), ".txt"),
+            "{class}"
+        );
     }
 }
 
@@ -405,8 +415,12 @@ async fn reject_holds_an_older_server_to_the_score(pool: PgPool) {
     // Content that was taken for media stays media under a harmless name.
     scored(&pool, "renamed", "0.9", 5).await;
     assert!(refused(publish(&pool, "renamed", ".txt", None).await));
+    // A failure does not: anyone can cause one by uploading another's text as `.jpg`.
     row(&pool, "unreadable", "failure", "'unsupported'").await;
-    assert!(refused(publish(&pool, "unreadable", ".txt", None).await));
+    assert!(refused(publish(&pool, "unreadable", ".jpg", None).await));
+    publish(&pool, "unreadable", ".txt", Some("text"))
+        .await
+        .unwrap();
     // A failure to score again does not take a usable score away.
     scored(&pool, "kept", "0.1", 5).await;
     sqlx::query("UPDATE fhost.media_scores SET failure = 'scorer' WHERE digest = $1")
@@ -440,6 +454,187 @@ async fn reject_holds_an_older_server_to_the_score(pool: PgPool) {
             .await
             .map(drop)
     ));
+}
+
+/// The v0.6 statements for bytes that are stored already: the stored copy stays, and the
+/// upload's own, with the facts it was inspected with, is marked for removal.
+async fn publish_duplicate(
+    pool: &PgPool,
+    name: &str,
+    extension: &str,
+    class: &str,
+) -> Result<(), sqlx::Error> {
+    let generation = staged(pool, name, Some(class)).await;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(7_418_293_105_912_350_i64)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT digest FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
+        .bind(sha(name))
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE fhost.generations SET state = 'deleting' WHERE generation = $1")
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO fhost.links (id, subject_id, digest, extension, canonical_name, state)
+         VALUES ($1 || $3, gen_random_uuid(), $2, $3, $1, 'active')",
+    )
+    .bind(name)
+    .bind(sha(name))
+    .bind(extension)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// A v0.2 file has no facts and stays the stored copy when its bytes are uploaded again.
+#[sqlx::test]
+async fn facts_of_any_copy_make_stored_bytes_media(pool: PgPool) {
+    for name in ["old-jpeg", "old-bitmap", "old-text"] {
+        publish(&pool, name, ".bin", None).await.unwrap();
+    }
+    publish_duplicate(&pool, "old-jpeg", ".dat", "jpeg")
+        .await
+        .unwrap();
+    publish_duplicate(&pool, "old-text", ".dat", "text")
+        .await
+        .unwrap();
+    apply(&pool, &DETECT).await;
+    assert_eq!(
+        status(&pool).await.1,
+        "nsfw=detect scored=0 flagged=0 allowed=0 never_scored=1 not_checkable=0 failing=0 blocked=0"
+    );
+
+    apply(&pool, &REJECT).await;
+    assert!(refused(
+        publish_duplicate(&pool, "old-jpeg", ".txt", "jpeg").await
+    ));
+    assert!(refused(
+        publish_duplicate(&pool, "old-bitmap", ".txt", "bmp").await
+    ));
+    publish_duplicate(&pool, "old-text", ".txt", "text")
+        .await
+        .unwrap();
+    // Nor may the stored link take another extension.
+    assert!(refused(
+        sqlx::query("UPDATE fhost.links SET extension = '.txt' WHERE id = 'old-jpeg'")
+            .execute(&pool)
+            .await
+            .map(drop)
+    ));
+}
+
+/// The same through this server's own publish path.
+#[sqlx::test]
+async fn an_upload_cannot_rename_a_stored_picture_without_facts(pool: PgPool) {
+    let (_root, catalog) = support::catalog(&pool, Limits::default());
+    for (bytes, passes) in [(&b"\xff\xd8\xff\xe0 picture"[..], false), (b"words", true)] {
+        let stage = async || {
+            let chunk = Ok(Bytes::from_static(bytes));
+            catalog.stage(stream::iter([chunk]).boxed()).await.unwrap()
+        };
+        apply(&pool, &OFF).await;
+        catalog
+            .publish(
+                stage().await,
+                CanonicalName::new("old", ".bin"),
+                ByteKind::Binary,
+                Retention::Permanent,
+            )
+            .await
+            .unwrap();
+        apply(&pool, &REJECT).await;
+        let staged = stage().await;
+        let facts = catalog.inspect(&staged).await.unwrap();
+        let name = CanonicalName::new("note", ".txt");
+        let published = catalog
+            .publish_inspected(staged, name, facts, Retention::Permanent)
+            .await;
+        assert_eq!(published.is_ok(), passes, "{published:?}");
+    }
+    assert_eq!(count(&pool, "links").await, 3);
+}
+
+/// Another server starts `policy apply` before this one's commit, or the statement comes
+/// while it runs. Only the NSFW trigger fires for another extension.
+#[sqlx::test]
+async fn a_lowered_threshold_binds_links_being_published(pool: PgPool) {
+    const LOW: [(&str, &str); 2] = [("SCAN_NSFW", "reject"), ("SCAN_NSFW_THRESHOLD", "0.05")];
+    apply(&pool, &REJECT).await;
+    scored(&pool, "x", "0.5", 5).await;
+    publish(&pool, "x", ".jpg", Some("jpeg")).await.unwrap();
+
+    let mut server = session(&pool).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut server)
+        .await
+        .unwrap();
+    let mut tx = server.begin().await.unwrap();
+    sqlx::query("UPDATE fhost.links SET extension = '.png'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let commit = async {
+        wait_for_blocker(&pool, pid).await;
+        assert_eq!(count(&pool, "nsfw_policies").await, 1);
+        tx.commit().await.unwrap();
+    };
+    tokio::join!(apply(&pool, &LOW), commit);
+
+    apply(&pool, &REJECT).await;
+    let mut holder = session(&pool).await;
+    let mut tx = holder.begin().await.unwrap();
+    sqlx::query("LOCK TABLE fhost.nsfw_policies IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let late = async {
+        blocked(&pool, 1).await;
+        let change = "UPDATE fhost.links SET extension = '.gif'";
+        sqlx::query(change).execute(&pool).await.map(drop)
+    };
+    let release = async {
+        blocked(&pool, 2).await;
+        tx.commit().await.unwrap();
+    };
+    let (_, changed, ()) = tokio::join!(apply(&pool, &LOW), late, release);
+    assert!(refused(changed));
+}
+
+/// A bulk restore locks a digest's scan row and then its score row; `retry` must hold
+/// the scan rows no longer once it goes for the score rows.
+#[sqlx::test]
+async fn retry_lets_go_of_the_scans_before_it_takes_the_scores(pool: PgPool) {
+    publish(&pool, "x", ".jpg", Some("jpeg")).await.unwrap();
+    row(&pool, "x", "failure", "'scorer'").await;
+    sqlx::query("INSERT INTO fhost.scans (digest, failure) VALUES ($1, 'scanner')")
+        .bind(sha("x"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut restore = session(&pool).await;
+    let mut tx = restore.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.media_scores FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let restored = async {
+        blocked(&pool, 1).await;
+        sqlx::query("SET LOCAL lock_timeout = '500ms'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM fhost.scans FOR UPDATE")
+            .execute(&mut *tx)
+            .await
+            .expect("retry still holds the scan row");
+        tx.commit().await.unwrap();
+    };
+    let (due, ()) = tokio::join!(scan::retry(&pool), restored);
+    assert_eq!(due.unwrap(), 2);
 }
 
 #[sqlx::test]
@@ -746,6 +941,8 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     row(&pool, "allowed", "allowed_at", "clock_timestamp()").await;
     row(&pool, "limit", "failure", "'limit'").await;
     row(&pool, "unsupported", "failure", "'unsupported'").await;
+    // Nor does `status` take a failure for media.
+    row(&pool, "text", "failure", "'unsupported'").await;
     scored(&pool, "blocked", "0.9", 5).await;
     for sql in [
         "UPDATE fhost.payloads SET blocked = true WHERE digest = sha256('blocked')",

@@ -348,7 +348,49 @@ fn sniff_markup(head: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn classify_head(head: &[u8], is_text: bool) -> (ByteKind, ByteClass) {
+/// Starts with the size of a DIB header that a browser decodes.
+fn is_dib_header(data: &[u8]) -> bool {
+    data.first_chunk()
+        .is_some_and(|&size| matches!(u32::from_le_bytes(size), 12 | 16..=64 | 108 | 124))
+}
+
+/// An ICO or CUR whose directory fits in the file, with an entry that points at a PNG or
+/// a DIB. What lies past `head` is taken for one.
+fn is_icon(head: &[u8], size: u64) -> bool {
+    let Some(&count) = head.get(4..).and_then(|rest| rest.first_chunk()) else {
+        return false;
+    };
+    let end = 6 + 16 * usize::from(u16::from_le_bytes(count));
+    if end == 6 || end as u64 > size {
+        return false;
+    }
+    end > head.len()
+        || head[6..end].chunks_exact(16).any(|entry| {
+            let at = read_u32_le(entry, 12) as usize;
+            at as u64 + 4 <= size
+                && head
+                    .get(at..at + 4)
+                    .is_none_or(|image| image == b"\x89PNG" || is_dib_header(image))
+        })
+}
+
+/// Pictures and videos that are neither decoded nor served inline, named so that they
+/// count as media (`fhost.is_media`). Only what browsers themselves reject a file for may
+/// rule one out, or junk in an ignored field would let a picture through.
+fn other_media(head: &[u8], size: u64) -> Option<&'static str> {
+    Some(match head {
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "ftyp",
+        [0x1A, 0x45, 0xDF, 0xA3, ..] => "ebml",
+        [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..] => "tiff",
+        [0xFF, 0x0A, ..] => "jxl",
+        [0, 0, 0, 0x0C, rest @ ..] if rest.starts_with(b"JXL \r\n\x87\n") => "jxl",
+        [b'B', b'M', ..] if head.get(14..).is_some_and(is_dib_header) => "bmp",
+        [0, 0, 1 | 2, 0, ..] if is_icon(head, size) => "ico",
+        _ => return None,
+    })
+}
+
+fn classify_head(head: &[u8], size: u64, is_text: bool) -> (ByteKind, ByteClass) {
     if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return (ByteKind::Binary, ByteClass::Format("jpeg".into()));
     }
@@ -379,7 +421,10 @@ fn classify_head(head: &[u8], is_text: bool) -> (ByteKind, ByteClass) {
         return (kind, ByteClass::Format(markup.into()));
     }
     if is_text {
+        // Real headers of the formats below hold bytes that no text has.
         (ByteKind::Text, ByteClass::Text)
+    } else if let Some(token) = other_media(head, size) {
+        (ByteKind::Binary, ByteClass::Format(token.into()))
     } else {
         (ByteKind::Binary, ByteClass::Binary)
     }
@@ -764,7 +809,7 @@ impl Catalog {
                 (ByteKind::Binary, ByteClass::Format("zip".into()))
             } else {
                 let is_text = tracker.finish();
-                classify_head(&head, is_text)
+                classify_head(&head, staged.size, is_text)
             }
         };
 

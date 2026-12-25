@@ -902,6 +902,61 @@ async fn preview_csp_nonce_no_304_head_and_filename_escaping(pool: PgPool) {
     assert!(!md_html.contains("evil.example"));
 }
 
+/// A format inspection names only so that it needs an NSFW score is served as before.
+#[sqlx::test]
+async fn pictures_without_a_served_format_remain_attachments(pool: PgPool) {
+    let (_dir, catalog, settings) = setup_catalog(&pool).await;
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
+    let mut bitmap = b"BM".to_vec();
+    bitmap.resize(14, 0);
+    bitmap.extend_from_slice(&40u32.to_le_bytes());
+    bitmap.resize(70, 0);
+
+    for ext in [".txt", ".bmp"] {
+        let staged = catalog
+            .stage(stream::iter([Ok(Bytes::from(bitmap.clone()))]).boxed())
+            .await
+            .unwrap();
+        let facts = catalog.inspect(&staged).await.unwrap();
+        assert_eq!(facts.class, ByteClass::Format("bmp".into()));
+        let link = catalog
+            .publish_inspected(
+                staged,
+                CanonicalName::new("picture", ext),
+                facts,
+                Retention::Fixed { days: 1 },
+            )
+            .await
+            .unwrap();
+        let get = |prefix: &str| {
+            let request = Request::builder()
+                .uri(format!("{prefix}/{}{}", link.id, link.extension))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        for prefix in ["", "/download"] {
+            let resp = get(prefix).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{prefix} {ext}");
+            assert_eq!(
+                resp.headers()[header::CONTENT_TYPE],
+                "application/octet-stream"
+            );
+            assert!(
+                resp.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("attachment;")
+            );
+            assert_eq!(
+                resp.headers()[header::CONTENT_SECURITY_POLICY],
+                "sandbox; default-src 'none'"
+            );
+        }
+        assert_eq!(get("/raw").await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+}
+
 #[sqlx::test]
 async fn disguised_active_documents_remain_attachments_on_both_routes(pool: PgPool) {
     let (_dir, catalog, settings) = setup_catalog(&pool).await;

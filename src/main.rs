@@ -486,7 +486,15 @@ async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -
         Ok(pool) => pool,
         Err(code) => return code,
     };
-    let coverage = tokio::try_join!(scan::coverage(&pool), scoring::coverage(&pool));
+    // One after the other: at once, their parallel plans need more shared memory than a
+    // PostgreSQL container has by default.
+    let coverage = async {
+        Ok::<_, zero_host::catalog::Error>((
+            scan::coverage(&pool).await?,
+            scoring::coverage(&pool).await?,
+        ))
+    }
+    .await;
     pool.close().await;
     let Ok((coverage, scores)) = coverage else {
         eprintln!("policy: status failed");

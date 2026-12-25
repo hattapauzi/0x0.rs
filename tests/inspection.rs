@@ -624,6 +624,105 @@ async fn oversized_zip_metadata_fails_closed(pool: PgPool) {
     );
 }
 
+/// A bitmap whose file size, reserved field and pixel offset are junk: browsers ignore
+/// the first two and repair the third, so only the size of the DIB header counts.
+fn bmp(dib_header: u32) -> Vec<u8> {
+    let mut data = b"BM\xff\xff\xff\xff\xfe\xfe\xfe\xfe\x01\0\0\0".to_vec();
+    data.extend_from_slice(&dib_header.to_le_bytes());
+    data.resize(70, 0);
+    data
+}
+
+/// An icon (`kind` 1) or cursor (2) of `count` images: a junk first directory entry, one
+/// naming `offset`, and `image` there.
+fn ico(kind: u8, count: u16, offset: u32, image: &[u8]) -> Vec<u8> {
+    let mut data = vec![0, 0, kind, 0];
+    data.extend_from_slice(&count.to_le_bytes());
+    data.resize(6 + 32, 0);
+    data[6 + 16 + 12..].copy_from_slice(&offset.to_le_bytes());
+    data.resize(data.len().max(offset as usize), 0);
+    data.extend_from_slice(image);
+    data
+}
+
+#[sqlx::test]
+async fn pictures_and_videos_without_a_format_of_their_own_are_named(pool: PgPool) {
+    let (_root, catalog) = catalog(&pool, Limits::default());
+    let ftyp = |brand: &str| format!("\0\0\0\x18ftyp{brand}\0\0\0\0mif1").into_bytes();
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+    let dib = 40u32.to_le_bytes();
+    let mut long_directory = ico(1, 5000, 38, &[]);
+    long_directory.resize(90_000, 0);
+
+    let mut cases: Vec<(&str, Vec<u8>)> = ["iso8", "avif", "heic", "qt  "]
+        .map(|brand| ("ftyp", ftyp(brand)))
+        .to_vec();
+    cases.extend([
+        ("ebml", b"\x1a\x45\xdf\xa3\x9f\x42\x82\x88matroska".to_vec()),
+        ("bmp", bmp(12)),
+        ("bmp", bmp(40)),
+        ("bmp", bmp(64)),
+        ("bmp", bmp(124)),
+        ("ico", ico(1, 2, 38, &dib)),
+        ("ico", ico(2, 2, 38, png)),
+        // Past what is read: taken for one.
+        ("ico", ico(1, 2, 70_000, png)),
+        ("ico", long_directory),
+        ("tiff", b"II*\0\x08\0\0\0".to_vec()),
+        ("tiff", b"MM\0*\0\0\0\x08".to_vec()),
+        ("tiff", b"II+\0\x08\0\0\0".to_vec()),
+        ("tiff", b"MM\0+\0\x08\0\0".to_vec()),
+        ("jxl", b"\xff\x0a\xfa\x1f\x01".to_vec()),
+        (
+            "jxl",
+            b"\0\0\0\x0cJXL \r\n\x87\x0a\0\0\0\x14ftypjxl ".to_vec(),
+        ),
+    ]);
+    for (token, data) in cases {
+        let staged = stage_bytes(&catalog, &data).await;
+        let found = catalog.inspect(&staged).await.unwrap();
+        assert_eq!(found.class, ByteClass::Format(token.into()), "{data:?}");
+        assert_eq!(found.kind, ByteKind::Binary, "{token}");
+        // No name or serving of their own.
+        let name = canonicalize(Some(b"note"), &found).unwrap();
+        assert_eq!(name.extension(), ".bin", "{token}");
+    }
+}
+
+#[sqlx::test]
+async fn text_and_other_binaries_are_not_taken_for_pictures(pool: PgPool) {
+    let (_root, catalog) = catalog(&pool, Limits::default());
+    for text in [
+        "BMW drivers and their favourite roads, an essay.\n",
+        "BM",
+        "The ftyp box comes first.\nftyp, again.\n",
+    ] {
+        let staged = stage_bytes(&catalog, text.as_bytes()).await;
+        let found = catalog.inspect(&staged).await.unwrap();
+        assert_eq!(found.class, ByteClass::Text, "{text}");
+    }
+    let mut zero_count = ico(1, 0, 38, &40u32.to_le_bytes());
+    zero_count.resize(64, 0);
+    for data in [
+        bmp(0),
+        bmp(11),
+        bmp(65),
+        bmp(0x0001_0028),
+        b"BM\0\x01".to_vec(),
+        zero_count,
+        // Nothing that could be a picture where the entries point.
+        ico(1, 2, 38, &[0; 16]),
+        ico(1, 2, 38, &[]),
+        // A directory longer than the file.
+        ico(1, 40_000, 38, &40u32.to_le_bytes()),
+        b"\0\0\x01\0".to_vec(),
+    ] {
+        let staged = stage_bytes(&catalog, &data).await;
+        let found = catalog.inspect(&staged).await.unwrap();
+        assert_eq!(found.class, ByteClass::Binary, "{data:?}");
+    }
+}
+
 #[sqlx::test]
 async fn prohibited_does_not_persist_facts_and_non_pe_large_mz_passes(pool: PgPool) {
     let (_root, catalog) = catalog(&pool, Limits::default());

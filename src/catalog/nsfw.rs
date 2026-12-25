@@ -24,7 +24,8 @@ pub const MEDIA_EXTENSIONS: [&str; 35] = [
 
 /// `fhost.is_media`: by what inspection detected, or by the last suffix of the name.
 pub fn is_media(class: &ByteClass, extension: &str) -> bool {
-    matches!(class, ByteClass::Format(token) if is_media_format_token(token))
+    matches!(class, ByteClass::Format(token) if is_media_format_token(token)
+            || matches!(token.as_str(), "ftyp" | "ebml" | "bmp" | "ico" | "tiff" | "jxl"))
         || extension.rfind('.').is_some_and(|dot| {
             let suffix = extension[dot..].to_ascii_lowercase();
             MEDIA_EXTENSIONS.contains(&suffix.as_str())
@@ -216,12 +217,15 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              CROSS JOIN fhost.payloads p
              JOIN fhost.generations g
                  ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
-             LEFT JOIN fhost.generation_facts f ON f.generation = p.generation
              LEFT JOIN fhost.media_scores s ON s.digest = p.digest
              LEFT JOIN lifted ON lifted.digest = p.digest
              LEFT JOIN named ON named.digest = p.digest
-             WHERE named.digest IS NOT NULL OR fhost.is_media(f.byte_class, NULL)
-                 OR s.score IS NOT NULL OR s.failure IS NOT NULL),
+             -- Any copy's facts, as in the trigger. Probed per file: joined as a set it
+             -- needs more shared memory than a container has by default.
+             WHERE named.digest IS NOT NULL OR s.score IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM fhost.generations c
+                 JOIN fhost.generation_facts f ON f.generation = c.generation
+                 WHERE c.digest = p.digest AND fhost.is_media(f.byte_class, NULL))),
          counts AS (
              SELECT count(*) FILTER (WHERE state = 'scored') AS scored,
                  count(*) FILTER (WHERE state = 'flagged') AS flagged,
@@ -534,6 +538,30 @@ mod tests {
         let (recorded, ()) = tokio::join!(record(&catalog, lease, Ok(0.1)), release);
         assert!(!recorded);
         check(&pool, "score IS NULL").await;
+    }
+
+    #[sqlx::test]
+    async fn a_lease_that_runs_out_while_the_take_waits_is_taken(pool: PgPool) {
+        let (_root, catalog) = catalog(&pool);
+        apply(&pool, Mode::Detect, 5).await;
+        take(&catalog, MODEL).await.unwrap();
+        run(
+            &pool,
+            "UPDATE fhost.media_scores SET lease_until = clock_timestamp() + interval '1 second'",
+        )
+        .await;
+        // Somebody else holds the row, not the digest, until the lease is over.
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM fhost.media_scores FOR UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            holder.commit().await.unwrap();
+        };
+        let (taken, ()) = tokio::join!(take(&catalog, MODEL), release);
+        assert!(taken.is_some());
     }
 
     #[sqlx::test]
