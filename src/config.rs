@@ -69,6 +69,9 @@ pub struct Cli {
     /// Seconds to take the frames of one file for NSFW scoring, 5 to 600, default 120.
     #[arg(long, global = true)]
     scan_nsfw_decode_seconds: Option<u32>,
+    /// Files that one process takes frames from at once, 1 to 4, default 1.
+    #[arg(long, global = true)]
+    scan_nsfw_decoders: Option<u32>,
     #[arg(long, global = true)]
     access_trusted_proxies: Option<String>,
     #[arg(long, global = true)]
@@ -485,6 +488,11 @@ pub struct Settings {
         expect(dead_code, reason = "the frame decoder's caller passes it on")
     )]
     pub scan_nsfw_decode: Duration,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the frame decoder's caller passes it on")
+    )]
+    pub scan_nsfw_decoders: usize,
     pub expired_link_days: u32,
 }
 
@@ -544,6 +552,7 @@ struct ScanFileConfig {
     rescan_days: Option<u32>,
     nsfw_score_seconds: Option<u32>,
     nsfw_decode_seconds: Option<u32>,
+    nsfw_decoders: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -688,6 +697,7 @@ impl Settings {
             .transpose()?;
         let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
         let scan_nsfw_decode = load_scan_nsfw_decode(cli, &file.scan, &lookup)?;
+        let scan_nsfw_decoders = load_scan_nsfw_decoders(cli, &file.scan, &lookup)?;
         let scan_clamd_socket = cli
             .scan_clamd_socket
             .clone()
@@ -720,6 +730,7 @@ impl Settings {
             scan_max_bytes,
             scan_nsfw_per_frame,
             scan_nsfw_decode,
+            scan_nsfw_decoders,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
@@ -780,6 +791,25 @@ fn load_scan_nsfw_decode(
         return Err(ConfigError(GUIDANCE));
     }
     Ok(Duration::from_secs(seconds.into()))
+}
+
+fn load_scan_nsfw_decoders(
+    cli: &Cli,
+    file: &ScanFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<usize, ConfigError> {
+    const GUIDANCE: &str = "scan: SCAN_NSFW_DECODERS must be between 1 and 4";
+    let decoders = access::number(
+        cli.scan_nsfw_decoders,
+        lookup("SCAN_NSFW_DECODERS"),
+        file.nsfw_decoders,
+        1,
+        GUIDANCE,
+    )?;
+    if !(1..=4).contains(&decoders) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(decoders as usize)
 }
 
 fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, ConfigError> {
@@ -1314,6 +1344,32 @@ mod tests {
         assert_eq!(limit(&["check"], Some("30")), Ok(30));
         let flag = ["--scan-nsfw-decode-seconds", "40", "check"];
         assert_eq!(limit(&flag, Some("30")), Ok(40));
+    }
+
+    #[test]
+    fn scan_nsfw_decoders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let decoders = |value: Option<&str>| {
+            load(&path, &["check"], |key| match key {
+                "SCAN_NSFW_DECODERS" => value.map(str::to_owned),
+                _ => fixture_database(key),
+            })
+            .map(|settings| settings.scan_nsfw_decoders)
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(decoders(None), Ok(1));
+        assert_eq!(decoders(Some("4")), Ok(4));
+        for bad in ["0", "5", "", "two"] {
+            assert_eq!(
+                decoders(Some(bad)),
+                Err("scan: SCAN_NSFW_DECODERS must be between 1 and 4".to_owned()),
+                "{bad}"
+            );
+        }
+        fs::write(&path, "[scan]\nnsfw_decoders = 2\n").unwrap();
+        assert_eq!(decoders(None), Ok(2));
     }
 
     #[test]

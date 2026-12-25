@@ -17,7 +17,7 @@ use image::{
     codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
     imageops::{self, FilterType},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::{
@@ -222,8 +222,8 @@ pub async fn validate_with(
     }
 }
 
-/// Where to take frames: every `seconds`, or wider apart so that at most `max_frames`
-/// spread over the whole length.
+/// Which pictures to take: the first, each next one at least `seconds` later and the last,
+/// but never more than `max_frames`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sampling {
     pub seconds: u32,
@@ -234,10 +234,35 @@ impl Sampling {
     fn valid(self) -> bool {
         self.seconds > 0 && (1..=MAX_FRAMES as u32).contains(&self.max_frames)
     }
+}
 
-    fn step_ms(self, duration_ms: u64) -> u64 {
-        (u64::from(self.seconds) * 1000).max(duration_ms.div_ceil(u64::from(self.max_frames)))
+/// The indices to score of the pictures shown at `times`, ascending, where `gap` is the
+/// sampling distance in the same unit. However short the media, there is a first, a middle
+/// and a last one; beyond `max` they are thinned evenly, both ends kept.
+fn choose(times: &[u64], gap: u64, max: usize) -> Vec<usize> {
+    let Some(last) = times.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    let (mut chosen, mut previous) = (vec![0], times[0]);
+    for (index, &at) in times.iter().enumerate() {
+        if at - previous >= gap {
+            chosen.push(index);
+            previous = at;
+        }
     }
+    if chosen.last() != Some(&last) {
+        chosen.push(last);
+    }
+    if chosen.len() == 2 && last >= 2 {
+        chosen.insert(1, times.len() / 2);
+    }
+    if chosen.len() > max {
+        let spread = chosen.len() - 1;
+        chosen = (0..max)
+            .map(|i| chosen[i * spread / (max.max(2) - 1)])
+            .collect();
+    }
+    chosen
 }
 
 /// A frame and when it is on screen.
@@ -262,20 +287,29 @@ pub async fn frames(
     }
     match token.as_str() {
         "jpeg" | "png" | "gif" | "webp" => {
-            let _permit = raster_permit()?;
+            let _permit = frame_permit(config)?;
             Box::pin(sandbox::run_raster_frames(input, token, sampling, config)).await
         }
         _ => {
             let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
+            // A sidecar takes one job at a time by itself.
+            let _permit = match config.socket {
+                Some(_) => None,
+                None => Some(frame_permit(config)?),
+            };
             // Boxed: the copy buffers make these futures too big for a caller's stack.
             Box::pin(sandbox::video_frames(input, format, sampling, config)).await
         }
     }
 }
 
-fn raster_permit() -> Result<OwnedSemaphorePermit, MediaError> {
-    Arc::clone(raster_slots())
-        .try_acquire_owned()
+/// Frame jobs are long, so they never take the slots that upload validation needs.
+/// The first call sets how many there are.
+fn frame_permit(config: &SandboxConfig) -> Result<SemaphorePermit<'static>, MediaError> {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| Semaphore::new(config.frame_decoders))
+        .try_acquire()
         .map_err(|_| MediaError::Busy)
 }
 
@@ -289,7 +323,9 @@ async fn validate_raster(
     format_token: &str,
     config: &SandboxConfig,
 ) -> Result<MediaFacts, MediaError> {
-    let _permit = raster_permit()?;
+    let _permit = Arc::clone(raster_slots())
+        .try_acquire_owned()
+        .map_err(|_| MediaError::Busy)?;
     let (width, height) = sandbox::run_raster_worker(input, format_token, config).await?;
     Ok(MediaFacts::Image { width, height })
 }
@@ -415,40 +451,82 @@ fn write_frames(
     raster_dimensions(format, input_path)?;
     let mut out = io::stdout().lock();
     if let Some(frames) = animation(format, input_path)? {
-        // The first pass finds the length, so that the samples reach its end.
-        let mut length = 0u64;
-        for frame in frames {
-            length = length.saturating_add(delay_ms(&frame.map_err(map_image_error)?));
-        }
-        if length == 0 {
-            return Err(MediaError::Invalid);
-        }
-        let step = sampling.step_ms(length);
-        let (mut start, mut next) = (0u64, 0u64);
-        for frame in animation(format, input_path)?.ok_or(MediaError::Invalid)? {
-            let frame = frame.map_err(map_image_error)?;
-            let end = start.saturating_add(delay_ms(&frame));
-            if next < end {
-                write_frame(&mut out, next, frame.into_buffer())?;
-                next = end.div_ceil(step).saturating_mul(step);
-            }
-            start = end;
-        }
+        write_animation(&mut out, frames, format, input_path, sampling)?;
     } else {
-        let mut reader = ImageReader::open(input_path).map_err(|_| MediaError::Unavailable)?;
-        reader.set_format(format);
-        reader.limits(raster_limits());
-        let mut decoder = reader.into_decoder().map_err(map_image_error)?;
+        let mut decoder = still_decoder(format, input_path)?;
         let orientation = decoder.orientation().map_err(map_image_error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
         image.apply_orientation(orientation);
-        write_frame(&mut out, 0, image.into_rgba8())?;
+        write_frame(&mut out, 0, &square(image.into_rgba8()))?;
     }
     out.flush().map_err(|_| MediaError::Unavailable)
 }
 
+fn still_decoder(format: ImageFormat, input_path: &Path) -> Result<impl ImageDecoder, MediaError> {
+    let mut reader = ImageReader::open(input_path).map_err(|_| MediaError::Unavailable)?;
+    reader.set_format(format);
+    reader.limits(raster_limits());
+    reader.into_decoder().map_err(map_image_error)
+}
+
+fn write_animation(
+    out: &mut impl Write,
+    frames: Frames<'_>,
+    format: ImageFormat,
+    input_path: &Path,
+    sampling: Sampling,
+) -> Result<(), MediaError> {
+    let gap = u64::from(sampling.seconds) * 1000;
+    // The first pass lists the frames on two clocks: the true one, and one on which no frame
+    // lasts longer than the gap, so that long holds do not crowd out the rest.
+    let (mut times, mut capped) = (Vec::new(), Vec::new());
+    let (mut at, mut short) = (0u64, 0u64);
+    let mut first = None;
+    for frame in frames {
+        let frame = frame.map_err(map_image_error)?;
+        let delay = delay_ms(&frame);
+        if times.is_empty() && format == ImageFormat::Png {
+            first = Some(square(frame.into_buffer()));
+        }
+        times.push(at);
+        capped.push(short);
+        at = at.saturating_add(delay);
+        short = short.saturating_add(delay.min(gap));
+    }
+    if times.is_empty() {
+        return Err(MediaError::Invalid);
+    }
+    let mut max = sampling.max_frames as usize;
+    // An APNG's default picture need not be part of its animation, and some viewers show it.
+    if let Some(first) = first {
+        let image = DynamicImage::from_decoder(still_decoder(format, input_path)?)
+            .map_err(map_image_error)?;
+        let hidden = square(image.into_rgba8());
+        if hidden != first {
+            write_frame(out, 0, &hidden)?;
+            max -= 1;
+        }
+    }
+    let mut chosen = choose(&capped, gap, max).into_iter().peekable();
+    let again = animation(format, input_path)?.ok_or(MediaError::Invalid)?;
+    for (index, frame) in again.enumerate() {
+        if chosen.peek().is_none() {
+            break;
+        }
+        let frame = frame.map_err(map_image_error)?;
+        if chosen.next_if_eq(&index).is_some() {
+            let at = *times.get(index).ok_or(MediaError::Invalid)?;
+            write_frame(out, at, &square(frame.into_buffer()))?;
+        }
+    }
+    if chosen.peek().is_some() {
+        return Err(MediaError::Invalid);
+    }
+    Ok(())
+}
+
 /// The model's input: blended on white, then stretched to the square, bilinear.
-fn write_frame(out: &mut impl Write, at_ms: u64, mut image: RgbaImage) -> Result<(), MediaError> {
+fn square(mut image: RgbaImage) -> Vec<u8> {
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
@@ -458,9 +536,12 @@ fn write_frame(out: &mut impl Write, at_ms: u64, mut image: RgbaImage) -> Result
     }
     let side = FRAME_SIDE as u32;
     let square = imageops::resize(&image, side, side, FilterType::Triangle);
-    let rgb = DynamicImage::ImageRgba8(square).into_rgb8();
+    DynamicImage::ImageRgba8(square).into_rgb8().into_raw()
+}
+
+fn write_frame(out: &mut impl Write, at_ms: u64, rgb: &[u8]) -> Result<(), MediaError> {
     out.write_all(&at_ms.to_be_bytes())
-        .and_then(|()| out.write_all(rgb.as_raw()))
+        .and_then(|()| out.write_all(rgb))
         .map_err(|_| MediaError::Unavailable)
 }
 
