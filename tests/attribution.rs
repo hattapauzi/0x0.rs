@@ -1134,7 +1134,7 @@ async fn ipv6_attribution_vs_throttling_and_db_expiry(pool: PgPool) {
         &csrf,
         "::ffff:198.51.100.0/120",
         Some("spam"),
-        Some(1),
+        Some(5),
     )
     .await;
     assert_eq!(expiring.status, 201);
