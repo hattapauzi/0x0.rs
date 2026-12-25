@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::CString,
     fs,
@@ -31,7 +32,7 @@ use tokio::{
 
 use super::{
     MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError, RASTER_DEADLINE, Sampled,
-    Sampling, choose,
+    Sampling, choose, mp4, random,
 };
 use crate::{
     nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
@@ -52,6 +53,10 @@ const SCRATCH_HEADROOM: u64 = 16 * 1024 * 1024;
 /// Past this many pictures a video is refused: a small file can declare any number.
 const MAX_PICTURES: usize = 2_000_000;
 const MAX_PICTURE_LINE: u64 = 256;
+/// The most that a codec of an MP4 shows pictures out of the order it stores them in.
+const MAX_REORDER: usize = 16;
+/// What ffprobe calls a WebM picture's extra layer, which is where transparency is.
+const ALPHA_SIDE_DATA: &str = "BlockAdditional";
 /// How often the sidecar looks for a client that has left.
 const HANG_UP_POLL: Duration = Duration::from_millis(250);
 
@@ -641,6 +646,8 @@ struct FfprobeJson {
 #[derive(Deserialize)]
 struct FfprobeStream {
     #[serde(default)]
+    tags: HashMap<String, String>,
+    #[serde(default)]
     codec_type: Option<String>,
     #[serde(default)]
     width: Option<u64>,
@@ -935,9 +942,14 @@ impl FrameJob<'_> {
         )
         .await
         .map_err(SpawnError::into_media_error)?;
-        // ffmpeg reads past the end of a cut file with no more than a remark.
+        // More than is kept: the sign looked for below could be in what was dropped.
+        if output.stderr.len() >= MAX_STDERR_BYTES {
+            return Err(MediaError::Invalid);
+        }
+        // ffmpeg stops at the end of a cut file, or at an impossible sample size, with no more
+        // than a remark.
         let said = |text: &[u8]| output.stderr.windows(text.len()).any(|at| at == text);
-        if said(b"File ended prematurely") || said(b"partial file") {
+        if said(b"File ended prematurely") || said(b"partial file") || said(b" is too large") {
             return Err(MediaError::Invalid);
         }
         Ok(output.stdout)
@@ -951,6 +963,108 @@ impl FrameJob<'_> {
         }
     }
 
+    /// Every picture of the video stream, as the file holds them or, with `edits`, as its
+    /// edit list shows them.
+    async fn pictures(&self, edits: bool) -> Result<Vec<Picture>, MediaError> {
+        let mut args = vec!["-v", "error"];
+        args.extend(frames_input_args(self.format, edits));
+        args.extend([
+            "-select_streams",
+            "V:0",
+            "-show_entries",
+            "packet=pts_time,pos,flags:packet_side_data=side_data_type",
+            "-of",
+            "csv=p=0",
+            "-i",
+            self.input_arg()?,
+        ]);
+        // VP8, VP9 and AV1 in WebM are stored in the order they are shown.
+        let reorder = match self.format {
+            VideoFormat::Mp4 => MAX_REORDER,
+            VideoFormat::Webm => 0,
+        };
+        self.run(&self.config.ffprobe_bin, &args, |out| {
+            read_pictures(out, edits, reorder)
+        })
+        .await
+    }
+
+    /// A fragment that ffmpeg cannot read ends its list without a word, and a player goes on.
+    /// So every fragment's own count of samples must come out, whatever the track.
+    async fn check_fragments(&self) -> Result<(), MediaError> {
+        let path = self.input.to_path_buf();
+        let fragments = tokio::task::spawn_blocking(move || {
+            let file = fs::File::open(path).map_err(|_| MediaError::Unavailable)?;
+            mp4::fragments(&file)
+        })
+        .await
+        .map_err(|_| MediaError::Unavailable)??;
+        if fragments.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["-v", "error"];
+        args.extend(frames_input_args(self.format, false));
+        args.extend([
+            // Else the text of chapters is left out of the list.
+            "-ignore_chapters",
+            "1",
+            // A precaution, so that what is counted is the file's samples, never a parser's
+            // own cut of them.
+            "-fflags",
+            "+ignidx+noparse+nofillin",
+            "-show_entries",
+            "packet=pos",
+            "-of",
+            "csv=p=0",
+            "-i",
+            self.input_arg()?,
+        ]);
+        self.run(&self.config.ffprobe_bin, &args, |out| {
+            count_packets(out, fragments)
+        })
+        .await
+    }
+
+    /// Which of `pictures` to decode, ascending.
+    async fn choose_pictures(
+        &self,
+        pictures: &[Picture],
+        sampling: Sampling,
+    ) -> Result<Vec<usize>, MediaError> {
+        let gap = u64::from(sampling.seconds) * 1_000_000;
+        let max = sampling.max_frames as usize;
+        if self.format == VideoFormat::Mp4 {
+            // What an edit list leaves or repeats is what some players show, so where that
+            // is not the file's own pictures, half the samples are drawn from it, or the
+            // only one.
+            let shown = self.pictures(true).await?;
+            if !shown
+                .iter()
+                .map(|p| p.pos)
+                .eq(pictures.iter().map(|p| p.pos))
+            {
+                let mut by_pos: Vec<(u64, usize)> =
+                    pictures.iter().map(|p| p.pos).zip(0..).collect();
+                by_pos.sort_unstable();
+                let mut chosen = choose(&since_first(pictures), gap, max / 2, random)?;
+                for index in choose(&since_first(&shown), gap, max - max / 2, random)? {
+                    let at = by_pos
+                        .binary_search_by_key(&shown[index].pos, |&(pos, _)| pos)
+                        .map_err(|_| MediaError::Invalid)?;
+                    chosen.push(by_pos[at].1);
+                }
+                chosen.sort_unstable();
+                chosen.dedup();
+                // With one frame and an edit list that shows nothing, nothing is left.
+                if chosen.is_empty() {
+                    return Err(MediaError::Invalid);
+                }
+                return Ok(chosen);
+            }
+        }
+        choose(&since_first(pictures), gap, max, random)
+    }
+
     /// Sends every frame that `sampling` asks for, or fails.
     ///
     /// Lengths, indexes and keyframe marks are the uploader's word, so nothing is seeked:
@@ -962,10 +1076,11 @@ impl FrameJob<'_> {
     ) -> Result<(), MediaError> {
         let input = self.input_arg()?;
         let mut args = vec!["-v", "error"];
-        args.extend(frames_input_args(self.format));
+        args.extend(frames_input_args(self.format, false));
         args.extend([
             "-show_entries",
-            "stream=codec_type,width,height:stream_disposition=attached_pic,timed_thumbnails",
+            "stream=codec_type,width,height:stream_disposition=attached_pic,timed_thumbnails:\
+             stream_tags=alpha_mode",
             "-of",
             "json",
             "-i",
@@ -977,36 +1092,23 @@ impl FrameJob<'_> {
             })
             .await?;
         check_video_stream(&streams)?;
+        if self.format == VideoFormat::Mp4 {
+            self.check_fragments().await?;
+        }
 
-        let mut args = vec!["-v", "error"];
-        args.extend(frames_input_args(self.format));
-        args.extend([
-            "-select_streams",
-            "V:0",
-            "-show_entries",
-            "packet=pts_time",
-            "-of",
-            "csv=p=0",
-            "-i",
-            input,
-        ]);
-        let pictures = self
-            .run(&self.config.ffprobe_bin, &args, read_picture_times)
-            .await?;
-        let start = *pictures.first().ok_or(MediaError::Invalid)?;
-        let since_start: Vec<u64> = pictures.iter().map(|&at| at.abs_diff(start)).collect();
-        let chosen = choose(
-            &since_start,
-            u64::from(sampling.seconds) * 1_000_000,
-            sampling.max_frames as usize,
-        );
+        let pictures = self.pictures(false).await?;
+        let since_start = since_first(&pictures);
+        if since_start.is_empty() {
+            return Err(MediaError::Invalid);
+        }
+        let chosen = self.choose_pictures(&pictures, sampling).await?;
 
         // Each chosen picture is asked for by its own time, to within ffprobe's rounding.
         let terms: Vec<String> = chosen
             .iter()
             .map(|&index| {
                 let seconds = |us: i64| us as f64 / 1e6;
-                let at = pictures[index];
+                let at = pictures[index].at;
                 format!("between(t,{:.6},{:.6})", seconds(at - 2), seconds(at + 2))
             })
             .collect();
@@ -1014,7 +1116,7 @@ impl FrameJob<'_> {
         // One more than chosen shows that two pictures answered to one time.
         let limit = (chosen.len() + 1).to_string();
         let mut args = vec!["-v", "error", "-nostdin"];
-        args.extend(frames_input_args(self.format));
+        args.extend(frames_input_args(self.format, false));
         args.extend([
             "-threads",
             "1",
@@ -1086,9 +1188,9 @@ fn scale_filter() -> String {
     format!("scale={FRAME_SIDE}:{FRAME_SIDE}:flags=bilinear+accurate_rnd+full_chroma_int")
 }
 
-/// How both ffprobe and ffmpeg read a video for frames: no index and no edit list, either
-/// of which can leave pictures out.
-fn frames_input_args(format: VideoFormat) -> Vec<&'static str> {
+/// How both ffprobe and ffmpeg read a video for frames: no index and, unless `edits` are
+/// wanted, no edit list, either of which can leave pictures out.
+fn frames_input_args(format: VideoFormat, edits: bool) -> Vec<&'static str> {
     let mut args = vec![
         "-protocol_whitelist",
         "file,pipe",
@@ -1098,14 +1200,10 @@ fn frames_input_args(format: VideoFormat) -> Vec<&'static str> {
         "+ignidx",
     ];
     if format == VideoFormat::Mp4 {
-        args.extend([
-            "-enable_drefs",
-            "0",
-            "-use_absolute_path",
-            "0",
-            "-ignore_editlist",
-            "1",
-        ]);
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+        if !edits {
+            args.extend(["-ignore_editlist", "1"]);
+        }
     }
     args
 }
@@ -1120,7 +1218,8 @@ fn check_video_stream(probe: &[u8]) -> Result<(), MediaError> {
         stream.codec_type.as_deref() == Some("video") && !cover
     });
     let video = videos.next().ok_or(MediaError::Invalid)?;
-    if videos.next().is_some() {
+    // Browsers honour transparency, and what is scored is only what lies under it.
+    if videos.next().is_some() || video.tags.values().any(|alpha| alpha == "1") {
         return Err(MediaError::Unsupported);
     }
     let limit = u64::from(MAX_MEDIA_DIMENSION);
@@ -1130,11 +1229,12 @@ fn check_video_stream(probe: &[u8]) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// Every picture's time in µs, ascending and once each: a VP8 reference that is never shown
-/// shares its time with the picture after it.
-async fn read_picture_times<R: AsyncRead + Unpin>(reader: R) -> Result<Vec<i64>, MediaError> {
+/// The first field and the rest of each line of an ffprobe packet list.
+async fn read_packets<R: AsyncRead + Unpin>(
+    reader: R,
+    mut packet: impl FnMut(&str, &str) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
     let mut reader = tokio::io::BufReader::new(reader);
-    let mut times = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -1144,29 +1244,105 @@ async fn read_picture_times<R: AsyncRead + Unpin>(reader: R) -> Result<Vec<i64>,
             .await
             .map_err(|_| MediaError::Unavailable)?;
         if read == 0 {
-            break;
+            return Ok(());
         }
         if read as u64 == MAX_PICTURE_LINE {
             return Err(MediaError::Invalid);
         }
         // ffmpeg 5.1 adds a comma, and blank lines, for a packet with side data.
         let text = std::str::from_utf8(&line).map_err(|_| MediaError::Invalid)?;
-        let pts = text.split(',').next().unwrap_or_default().trim();
-        if pts.is_empty() {
-            continue;
+        let (first, rest) = text.trim().split_once(',').unwrap_or((text.trim(), ""));
+        if !first.is_empty() {
+            packet(first, rest)?;
+        }
+    }
+}
+
+/// A listed picture: when it is shown, in µs, and where in the file it is.
+struct Picture {
+    at: i64,
+    pos: u64,
+}
+
+/// Every picture, in order, once for each time: a VP8 reference that is never shown shares
+/// its time with the picture after it.
+async fn read_pictures<R: AsyncRead + Unpin>(
+    reader: R,
+    edits: bool,
+    reorder: usize,
+) -> Result<Vec<Picture>, MediaError> {
+    let mut pictures: Vec<Picture> = Vec::new();
+    // The latest time among the pictures too far back to be out of order with the next.
+    let mut settled = i64::MIN;
+    read_packets(reader, |pts, rest| {
+        if rest.contains(ALPHA_SIDE_DATA) {
+            return Err(MediaError::Unsupported);
+        }
+        let mut rest = rest.split(',');
+        let pos = rest.next().and_then(|pos| pos.parse().ok());
+        // A picture that ffmpeg will not give out. Before the start of an edit it is not
+        // shown. Otherwise its time did not move on, and other players still show it.
+        if rest.next().is_some_and(|flags| flags.contains('D')) {
+            return if edits {
+                Ok(())
+            } else {
+                Err(MediaError::Invalid)
+            };
         }
         let seconds: f64 = pts.parse().map_err(|_| MediaError::Invalid)?;
         if !seconds.is_finite() || seconds.abs() > 1e9 {
             return Err(MediaError::Invalid);
         }
-        if times.len() == MAX_PICTURES {
+        if pictures.len() == MAX_PICTURES {
             return Err(MediaError::TooLarge);
         }
-        times.push((seconds * 1e6).round() as i64);
+        let at = (seconds * 1e6).round() as i64;
+        // A player may go by the order of the file, and the clock that is sampled by time.
+        if let Some(index) = pictures.len().checked_sub(reorder + 1) {
+            settled = settled.max(pictures[index].at);
+        }
+        if !edits && at < settled {
+            return Err(MediaError::Invalid);
+        }
+        pictures.push(Picture {
+            at,
+            pos: pos.unwrap_or(u64::MAX),
+        });
+        Ok(())
+    })
+    .await?;
+    pictures.sort_by_key(|picture| picture.at);
+    pictures.dedup_by_key(|picture| picture.at);
+    Ok(pictures)
+}
+
+/// Each picture's time counted from the first.
+fn since_first(pictures: &[Picture]) -> Vec<u64> {
+    let first = pictures.first().map_or(0, |picture| picture.at);
+    pictures.iter().map(|p| p.at.abs_diff(first)).collect()
+}
+
+/// The packets listed between one fragment's start and the next must be the ones it declares.
+async fn count_packets<R: AsyncRead + Unpin>(
+    reader: R,
+    fragments: Vec<mp4::Fragment>,
+) -> Result<(), MediaError> {
+    let mut listed = vec![0u64; fragments.len()];
+    read_packets(reader, |pos, _| {
+        // Cover art has none, and is in no fragment.
+        if let Ok(pos) = pos.parse::<u64>() {
+            let after = fragments.partition_point(|fragment| fragment.start <= pos);
+            if let Some(index) = after.checked_sub(1) {
+                listed[index] += 1;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    if !listed.iter().eq(fragments.iter().map(|f| &f.samples)) {
+        return Err(MediaError::Invalid);
     }
-    times.sort_unstable();
-    times.dedup();
-    Ok(times)
+    Ok(())
 }
 
 /// The sum of `terms` as a balanced tree: ffmpeg refuses a long flat one.
@@ -2480,6 +2656,26 @@ mod tests {
             .collect())
     }
 
+    /// The order of a packet list whose pictures are shown in the order `times`.
+    async fn listed(times: impl IntoIterator<Item = u32>, reorder: usize) -> bool {
+        let list: String = times
+            .into_iter()
+            .map(|at| format!("{at},0,___\n"))
+            .collect();
+        super::read_pictures(list.as_bytes(), false, reorder)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn pictures_go_back_no_further_than_a_codec_reorders() {
+        // The last picture is shown ahead of the 16, or 17, that are stored before it.
+        assert!(listed((1..=16).chain([0]), 16).await);
+        assert!(!listed((1..=17).chain([0]), 16).await);
+        assert!(!listed([1, 0], 0).await);
+        assert!(listed([0, 0, 1], 0).await);
+    }
+
     #[tokio::test]
     async fn the_sidecar_answers_frames_like_the_local_sandbox() {
         let dir = tempfile::tempdir().unwrap();
@@ -2494,9 +2690,11 @@ mod tests {
         };
         let video = video(dir.path());
 
+        // Ten windows and the two ends, which alone are the same twice.
         let found = ask(&video, 120, &remote).await.unwrap();
-        assert_eq!(found.len(), 11);
-        assert!(found == ask(&video, 120, &local).await.unwrap());
+        let again = ask(&video, 120, &local).await.unwrap();
+        assert!((11..=12).contains(&found.len()), "{}", found.len());
+        assert!(found[0] == again[0] && found.last() == again.last());
 
         assert_eq!(
             ask(b"not a video", 120, &remote).await.err(),

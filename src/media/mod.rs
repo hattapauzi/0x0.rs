@@ -1,3 +1,4 @@
+mod mp4;
 pub mod sandbox;
 
 use std::{
@@ -222,8 +223,7 @@ pub async fn validate_with(
     }
 }
 
-/// Which pictures to take: the first, each next one at least `seconds` later and the last,
-/// but never more than `max_frames`.
+/// How to take pictures: one for every `seconds` of them, never more than `max_frames`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sampling {
     pub seconds: u32,
@@ -236,33 +236,55 @@ impl Sampling {
     }
 }
 
-/// The indices to score of the pictures shown at `times`, ascending, where `gap` is the
-/// sampling distance in the same unit. However short the media, there is a first, a middle
-/// and a last one; beyond `max` they are thinned evenly, both ends kept.
-fn choose(times: &[u64], gap: u64, max: usize) -> Vec<usize> {
-    let Some(last) = times.len().checked_sub(1) else {
-        return Vec::new();
+/// The indices to score of the pictures that appear at `times`, ascending, where `gap` is the
+/// sampling distance in the same unit. Each picture is on screen until the next, but counts for
+/// at most twice the gap. That time is cut into equal windows no longer than the gap, unless
+/// `max` makes them so, and the picture shown at a random moment of each is taken: a fixed
+/// schedule can be dodged. The first and last pictures are always taken, given `max` of 3.
+fn choose(
+    times: &[u64],
+    gap: u64,
+    max: usize,
+    mut random: impl FnMut() -> Result<u64, MediaError>,
+) -> Result<Vec<usize>, MediaError> {
+    let count = times.len();
+    if count <= max.min(2) {
+        return Ok((0..count).collect());
+    }
+    // With room for them the two ends are certain and need no window. Without, nothing is
+    // fixed: one or two moments are drawn from the whole file.
+    let ends = usize::from(max >= 3);
+    let cap = 2 * gap;
+    // A last picture has no known end, and stays when a player stops.
+    let span = |index: usize| {
+        times
+            .get(index + 1)
+            .map_or(cap, |next| (next - times[index]).min(cap))
     };
-    let (mut chosen, mut previous) = (vec![0], times[0]);
-    for (index, &at) in times.iter().enumerate() {
-        if at - previous >= gap {
+    let total: u64 = (ends..count - ends).map(span).sum();
+    let windows = total.div_ceil(gap).min((max - 2 * ends) as u64);
+    let mut chosen: Vec<usize> = (0..ends).collect();
+    let (mut index, mut before) = (ends, 0);
+    for window in 0..windows {
+        let from = window * total / windows;
+        let moment = from + random()? % ((window + 1) * total / windows - from);
+        while before + span(index) <= moment {
+            before += span(index);
+            index += 1;
+        }
+        if chosen.last() != Some(&index) {
             chosen.push(index);
-            previous = at;
         }
     }
-    if chosen.last() != Some(&last) {
-        chosen.push(last);
+    if ends == 1 {
+        chosen.push(count - 1);
     }
-    if chosen.len() == 2 && last >= 2 {
-        chosen.insert(1, times.len() / 2);
-    }
-    if chosen.len() > max {
-        let spread = chosen.len() - 1;
-        chosen = (0..max)
-            .map(|i| chosen[i * spread / (max.max(2) - 1)])
-            .collect();
-    }
-    chosen
+    Ok(chosen)
+}
+
+/// Where in its window each sample falls. Never a fixed stand-in when there is no randomness.
+fn random() -> Result<u64, MediaError> {
+    getrandom::u64().map_err(|_| MediaError::Unavailable)
 }
 
 /// A frame and when it is on screen.
@@ -477,10 +499,9 @@ fn write_animation(
     sampling: Sampling,
 ) -> Result<(), MediaError> {
     let gap = u64::from(sampling.seconds) * 1000;
-    // The first pass lists the frames on two clocks: the true one, and one on which no frame
-    // lasts longer than the gap, so that long holds do not crowd out the rest.
-    let (mut times, mut capped) = (Vec::new(), Vec::new());
-    let (mut at, mut short) = (0u64, 0u64);
+    // The first pass lists when each frame appears.
+    let mut times = Vec::new();
+    let mut at = 0u64;
     let mut first = None;
     for frame in frames {
         let frame = frame.map_err(map_image_error)?;
@@ -489,9 +510,7 @@ fn write_animation(
             first = Some(square(frame.into_buffer()));
         }
         times.push(at);
-        capped.push(short);
         at = at.saturating_add(delay);
-        short = short.saturating_add(delay.min(gap));
     }
     if times.is_empty() {
         return Err(MediaError::Invalid);
@@ -507,7 +526,7 @@ fn write_animation(
             max -= 1;
         }
     }
-    let mut chosen = choose(&capped, gap, max).into_iter().peekable();
+    let mut chosen = choose(&times, gap, max, random)?.into_iter().peekable();
     let again = animation(format, input_path)?.ok_or(MediaError::Invalid)?;
     for (index, frame) in again.enumerate() {
         if chosen.peek().is_none() {
@@ -906,6 +925,74 @@ mod tests {
         assert!(matches!(miss, Err(MediaError::RateLimited(_))), "{miss:?}");
 
         held.release().await.unwrap();
+    }
+
+    /// `choose` with these draws, one for each window: how far into it the moment falls.
+    fn chosen(times: &[u64], gap: u64, max: usize, draws: &[u64]) -> Vec<usize> {
+        let mut draws = draws.iter();
+        let found = choose(times, gap, max, || Ok(*draws.next().expect("a draw"))).unwrap();
+        assert_eq!(draws.next(), None, "a draw left over");
+        found
+    }
+
+    #[test]
+    fn a_picture_is_taken_at_a_random_moment_of_each_window() {
+        let second: Vec<u64> = (0..10).collect();
+        // Eight seconds between the ends, in windows of 2, 3 and 3.
+        assert_eq!(chosen(&second, 3, 600, &[0, 0, 0]), [0, 1, 3, 6, 9]);
+        assert_eq!(chosen(&second, 3, 600, &[1, 2, 2]), [0, 2, 5, 8, 9]);
+        // A draw past the window wraps within it.
+        assert_eq!(chosen(&second, 3, 600, &[2, 3, 3]), [0, 1, 3, 6, 9]);
+    }
+
+    #[test]
+    fn a_long_hold_counts_for_twice_the_gap() {
+        // Blue, ten minutes of red, two more blue ones: red is all but one of the windows.
+        let held = [0, 100, 600_100, 600_200];
+        assert_eq!(chosen(&held, 5000, 120, &[0, 0, 0]), [0, 1, 3]);
+        // The last moment of the last window falls in the picture after the hold.
+        assert_eq!(chosen(&held, 5000, 120, &[3365, 3365, 3366]), [0, 1, 2, 3]);
+        // A picture on screen for two windows is taken once.
+        assert_eq!(chosen(&[0, 1, 11, 12], 1, 600, &[0; 3]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn however_short_there_is_a_middle_sample() {
+        assert_eq!(chosen(&[0, 1, 2], 1000, 120, &[0]), [0, 1, 2]);
+        assert_eq!(chosen(&[0, 7], 1000, 120, &[]), [0, 1]);
+        assert_eq!(chosen(&[0], 1000, 1, &[]), [0]);
+        assert!(chosen(&[], 1000, 120, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_frame_limit_holds() {
+        let many: Vec<u64> = (0..2000).collect();
+        for max in [1, 2, 3, 600] {
+            let mut next = 0u64;
+            let found = choose(&many, 2, max, || {
+                next = next.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                Ok(next)
+            });
+            let found = found.unwrap();
+            assert!(
+                (max.min(3)..=max).contains(&found.len()),
+                "{max}: {found:?}"
+            );
+            assert!(found.is_sorted_by(|a, b| a < b));
+            if max >= 3 {
+                assert_eq!((found[0], found[found.len() - 1]), (0, 1999));
+            }
+        }
+        // Below three nothing is certain, and every picture is within reach, the ends too.
+        assert_eq!(chosen(&many, 2, 1, &[0]), [0]);
+        assert_eq!(chosen(&many, 2, 1, &[2001]), [1999]);
+        assert_eq!(chosen(&many, 2, 2, &[0, 0]), [0, 1001]);
+    }
+
+    #[test]
+    fn no_randomness_is_an_error_and_not_a_schedule() {
+        let found = choose(&[0, 1, 2], 1, 120, || Err(MediaError::Unavailable));
+        assert_eq!(found, Err(MediaError::Unavailable));
     }
 
     #[test]
