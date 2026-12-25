@@ -19,6 +19,7 @@ pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
+pub use nsfw::ScoreGate;
 pub(crate) use nsfw::ScorePhase;
 pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
@@ -72,6 +73,11 @@ pub struct Catalog {
     scoring: Option<Arc<(Scorer, SandboxConfig)>>,
     // Clones share the server's upload scan slots.
     scan_slots: Arc<Semaphore>,
+    /// Apart from the scan slots, so that an upload of anything else never waits for a
+    /// picture to be scored.
+    // shortcut: one client can fill every slot, and a video that waits for the frame sidecar
+    // keeps its own, holding up pictures. Cap running scorings per client if it bites.
+    score_slots: Arc<Semaphore>,
 }
 
 impl Catalog {
@@ -95,6 +101,7 @@ impl Catalog {
             scanner: None,
             scoring: None,
             scan_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
+            score_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
         })
     }
 
@@ -148,7 +155,8 @@ pub enum Error {
     },
     InvalidPolicy,
     Conflict,
-    /// The policy wants a clean scan of these bytes and there is none.
+    /// The policy wants a check of these bytes that they have not passed: a malware scan,
+    /// or an NSFW score.
     Unscanned,
 }
 
@@ -168,7 +176,7 @@ impl fmt::Display for Error {
             Self::Unsatisfiable { .. } => "unsatisfiable byte range",
             Self::InvalidPolicy => "invalid retention policy",
             Self::Conflict => "catalog transaction conflict",
-            Self::Unscanned => "content has not passed a malware scan",
+            Self::Unscanned => "content has not passed a required check",
         })
     }
 }
@@ -193,8 +201,8 @@ impl From<sqlx::Error> for Error {
             .as_deref()
         {
             Some("23505" | "40001") => Self::Conflict,
-            // fhost.require_scan, migration 0017.
-            Some("ZS001") => Self::Unscanned,
+            // fhost.require_scan and fhost.require_score, migrations 0017 and 0019.
+            Some("ZS001" | "ZS002") => Self::Unscanned,
             _ => Self::Unavailable,
         }
     }

@@ -9,15 +9,16 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use tokio::{
     io::AsyncReadExt,
+    sync::OwnedSemaphorePermit,
     time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
 
 use super::{
-    ByteClass, Catalog, Error, FileFacts, Pace,
+    ByteClass, Catalog, Error, FileFacts, Pace, Staged,
     inspect::{HEAD_LIMIT, classify_head},
     publish::lock_digest,
-    scan::{self, FIRST_RETRY_SECONDS, RENEW, Rescan, STORED, hold},
+    scan::{self, FIRST_RETRY_SECONDS, POLL, RENEW, Rescan, STORED, hold, persist},
 };
 use crate::{
     jobs::{self, Failure, JobError, JobKind, Lease},
@@ -121,6 +122,54 @@ pub(crate) async fn locked_revision(
 ) -> Result<Option<i32>, Error> {
     scan::lock_policy_tx(tx).await?;
     Ok(newest(&mut **tx).await?.map(|policy| policy.revision))
+}
+
+/// Whether the policy in force lets this content have a link under `extension`: the rule of
+/// `fhost.require_score` (0019), which never sees a link that is handed out unchanged. The
+/// caller holds the policy and the digest.
+pub(super) async fn passes_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+    extension: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM (SELECT mode, threshold, frame_seconds, max_frames
+                            FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1) r
+             WHERE r.mode = 'reject' AND fhost.is_media_content($1, $2) AND NOT EXISTS (
+                 SELECT 1 FROM fhost.media_scores s
+                 WHERE s.digest = $1 AND (s.allowed_at IS NOT NULL
+                     OR (s.score <= r.threshold AND s.frame_seconds = r.frame_seconds
+                         AND s.max_frames = r.max_frames))))",
+    )
+    .bind(digest.as_slice())
+    .bind(extension)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// While scoring is on, puts stored media that has no score row where the next run looks
+/// first: the walk of all files reaches an old one only late. The caller holds the digest.
+pub(super) async fn note_unscored_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO fhost.media_scores (digest, next_at)
+         SELECT $1, clock_timestamp() FROM fhost.payloads p
+         JOIN fhost.generations g
+             ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
+         WHERE p.digest = $1
+             AND (SELECT mode FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1) <> 'off'
+             AND (fhost.is_media_content($1, NULL) OR EXISTS (
+                 SELECT 1 FROM fhost.links WHERE digest = $1 AND state = 'active'
+                     AND fhost.is_media(NULL, extension)))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(digest.as_slice())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Adds `rule` unless it is already in force; no policy at all means off. The caller
@@ -411,6 +460,51 @@ async fn record_score_tx(
     };
     Ok(recorded.rows_affected() == 1)
 }
+
+/// The least [`Catalog::ensure_scored`] gets.
+const FIRST_LOOK: Duration = Duration::from_secs(5);
+
+/// Why a staged upload may not be published under `reject`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScoreGate {
+    /// Over the threshold, or blocked for any reason.
+    Refused,
+    /// Larger than what is scored.
+    TooLarge,
+    Unavailable,
+}
+
+fn unavailable<E>(_: E) -> ScoreGate {
+    ScoreGate::Unavailable
+}
+
+/// What a waiting upload needs to know of its content.
+#[derive(sqlx::FromRow)]
+struct Gate {
+    media: bool,
+    blocked: bool,
+    purging: bool,
+    allowed: bool,
+    /// Taken with the current sampling, by `model`.
+    score: Option<f32>,
+    model: Option<String>,
+    /// Still in its back-off.
+    failure: Option<String>,
+    leased: bool,
+}
+
+const GATE: &str = "SELECT fhost.is_media_content(k.digest, $2) AS media,
+        coalesce(p.blocked, false) AS blocked, coalesce(p.purge_pending, false) AS purging,
+        s.allowed_at IS NOT NULL AS allowed,
+        CASE WHEN s.frame_seconds = $3 AND s.max_frames = $4 THEN s.score END AS score, s.model,
+        -- That a stored copy could not be read says nothing about the bytes just sent.
+        CASE WHEN CASE WHEN s.failure IN ('unsupported', 'limit') THEN s.failed_revision = $5
+                       WHEN s.failure <> 'storage' THEN s.next_at > clock_timestamp() END
+             THEN s.failure END AS failure,
+        coalesce(s.lease_until > clock_timestamp(), false) AS leased
+    FROM (SELECT $1::bytea AS digest) k
+    LEFT JOIN fhost.payloads p ON p.digest = k.digest
+    LEFT JOIN fhost.media_scores s ON s.digest = k.digest";
 
 /// Renewed while the work goes on, so that a crash holds the digest up only this long.
 const SCORE_LEASE: Duration = Duration::from_secs(60);
@@ -828,6 +922,205 @@ impl Catalog {
         Ok(())
     }
 
+    /// Under `reject`, returns once the staged bytes, if they are media, have a score at or
+    /// below the threshold or an allowance, scoring them if nobody else is, or says why not.
+    /// Waits at most `wait`; a scoring that was started goes on and records its result.
+    pub async fn ensure_scored(
+        &self,
+        staged: &Staged,
+        extension: &str,
+        wait: Duration,
+    ) -> Result<(), ScoreGate> {
+        if !Arc::ptr_eq(&self.origin, &staged.origin) {
+            return Err(ScoreGate::Unavailable);
+        }
+        // A scan may have used the whole wait: what needs no waiting still gets its answer.
+        timeout(
+            wait.max(FIRST_LOOK),
+            self.score_or_follow(staged, extension),
+        )
+        .await
+        .unwrap_or(Err(ScoreGate::Unavailable))
+    }
+
+    async fn score_or_follow(&self, staged: &Staged, extension: &str) -> Result<(), ScoreGate> {
+        // Kept across rounds to hold our place in the queue.
+        let mut queued = None;
+        loop {
+            let policy = self.nsfw_policy().await.map_err(unavailable)?;
+            let Some(policy) = policy.filter(|policy| policy.mode == Mode::Reject) else {
+                return Ok(());
+            };
+            let found: Gate = sqlx::query_as(GATE)
+                .bind(staged.digest.as_slice())
+                .bind(extension)
+                .bind(policy.sampling.seconds as i32)
+                .bind(policy.sampling.max_frames as i32)
+                .bind(policy.revision)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(unavailable)?;
+            if !found.media {
+                return Ok(());
+            }
+            if found.blocked {
+                self.discard_staged(staged).await;
+                return Err(ScoreGate::Refused);
+            }
+            if found.allowed {
+                return Ok(());
+            }
+            if found.leased {
+                // A slot must not sit in a queue place that nobody polls.
+                queued = None;
+                sleep(POLL).await;
+                continue;
+            }
+            let Some((scorer, _)) = self.scoring() else {
+                tracing::warn!("NSFW scoring is required but no scorer socket is configured");
+                return Err(ScoreGate::Unavailable);
+            };
+            if let (Some(score), Some(model)) = (found.score, found.model)
+                && scorer.model().await.map_err(unavailable)?.as_str() == model
+            {
+                if score <= policy.threshold {
+                    return Ok(());
+                }
+                self.discard_staged(staged).await;
+                return Err(ScoreGate::Refused);
+            }
+            if staged.size > policy.max_bytes {
+                return Err(ScoreGate::TooLarge);
+            }
+            match found.failure.as_deref() {
+                Some("limit") => return Err(ScoreGate::TooLarge),
+                Some(_) => return Err(ScoreGate::Unavailable),
+                // No lease is given on content that is being purged.
+                None if found.purging => return Err(ScoreGate::Unavailable),
+                None => {}
+            }
+            // The slot comes before the lease: a queued upload holds no digest.
+            let slot =
+                queued.get_or_insert_with(|| Box::pin(self.score_slots.clone().acquire_owned()));
+            let slot = tokio::select! {
+                slot = slot => slot.map_err(unavailable)?,
+                () = sleep(POLL) => continue,
+            };
+            queued = None;
+            let catalog = self.clone();
+            let copy = Staged {
+                origin: staged.origin.clone(),
+                ..*staged
+            };
+            // Detached, so that a client that goes away stops nothing.
+            let leader = tokio::spawn(async move { catalog.lead_score(copy, slot).await });
+            if let Some(gate) = leader.await.map_err(unavailable)? {
+                return Err(gate);
+            }
+        }
+    }
+
+    /// Scores the staged bytes under the lease of their digest. `Some` refuses this upload;
+    /// `None` sends it back to the row, which says the rest.
+    async fn lead_score(&self, staged: Staged, slot: OwnedSemaphorePermit) -> Option<ScoreGate> {
+        let scoring = self.scoring()?;
+        let Ok(model) = scoring.0.model().await else {
+            tracing::warn!("NSFW scorer unavailable");
+            return Some(ScoreGate::Unavailable);
+        };
+        let model = model.as_str();
+        let lease = self.take_score_lease(staged.digest, model, SCORE_LEASE);
+        let (token, policy) = match lease.await {
+            Ok(Some(lease)) => lease,
+            // Somebody else was quicker.
+            Ok(None) => {
+                drop(slot);
+                sleep(POLL).await;
+                return None;
+            }
+            Err(_) => return Some(ScoreGate::Unavailable),
+        };
+        let file = (staged.generation, staged.size, staged.digest);
+        let judged = self.judge_leased(scoring, &policy, file, [false; 2], token);
+        let judged = judged.await;
+        // The slot is for the frames; recording may take a while.
+        drop(slot);
+        let outcome = match judged {
+            Ok(scored) => Ok(scored),
+            // A staged copy that cannot be read back says nothing about a stored one.
+            Err(Unjudged::File(failure)) if !matches!(failure, ScoreFailure::Storage) => {
+                tracing::warn!(?failure, "upload could not be scored");
+                Err(failure)
+            }
+            Err(_) => {
+                tracing::warn!("upload could not be scored: nobody's failure");
+                // A lease that cannot be given back lapses.
+                let _ = self.release_score_lease(staged.digest, token, None).await;
+                return Some(ScoreGate::Unavailable);
+            }
+        };
+        let refused = policy.mode == Mode::Reject
+            && matches!(&outcome, Ok(scored) if scored.score > policy.threshold);
+        let recorded = persist(false, Instant::now(), || {
+            self.record_score(staged.digest, token, &policy, model, &outcome)
+        })
+        .await;
+        let recorded = matches!(recorded, Ok(true));
+        if !recorded {
+            tracing::warn!("score was not recorded");
+        }
+        // Here, so that a client that went away leaves no refused copy behind. Refused even
+        // if it could not be recorded.
+        if refused {
+            // These bytes may have a link from before they were scored: the job blocks it.
+            self.queue_scoring();
+            self.discard_staged(&staged).await;
+            return Some(ScoreGate::Refused);
+        }
+        (!recorded).then_some(ScoreGate::Unavailable)
+    }
+
+    async fn record_score(
+        &self,
+        digest: [u8; 32],
+        token: Uuid,
+        policy: &Policy,
+        model: &str,
+        outcome: &Result<Scored, ScoreFailure>,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await?;
+        let ours = record_score_tx(&mut tx, digest, token, policy, model, outcome).await?;
+        if ours {
+            tx.commit().await?;
+        }
+        Ok(ours)
+    }
+
+    /// [`judge`], renewing the score lease meanwhile.
+    async fn judge_leased(
+        &self,
+        scoring: &(Scorer, SandboxConfig),
+        policy: &Policy,
+        file: (Uuid, u64, [u8; 32]),
+        skip: [bool; 2],
+        token: Uuid,
+    ) -> Result<Scored, Unjudged> {
+        // A panic is the file's failure, and so is recorded and frees the digest.
+        let judged = judge(&self.store, scoring, policy, file, skip);
+        let judged = AssertUnwindSafe(judged).catch_unwind();
+        let renewing = async {
+            loop {
+                sleep(RENEW).await;
+                // A database away for a moment decides nothing: recording will tell.
+                let _ = self.renew_score_lease(file.2, token).await;
+            }
+        };
+        tokio::select! {
+            judged = judged => judged.unwrap_or(Err(Unjudged::File(ScoreFailure::Decoder))),
+            () = renewing => unreachable!("renewing never ends"),
+        }
+    }
+
     /// Scores one stored file for the job. The result is recorded, and a block made, only
     /// while the job's lease and the file's are both still ours. `undecoded` counts the
     /// pictures and the videos of this run whose frames could not be taken, and `unfit`
@@ -862,28 +1155,13 @@ impl Catalog {
             return Ok(Rescan::Skipped);
         };
         let size = u64::try_from(size).map_err(|_| JobError::Unavailable)?;
-        let judged = judge(
-            &self.store,
+        let work = self.judge_leased(
             scoring,
             &policy,
             (generation, size, digest),
             undecoded.map(|count| count >= UNDECODED),
+            token,
         );
-        // A panic is the file's failure, and so is recorded and frees the digest.
-        let judged = AssertUnwindSafe(judged).catch_unwind();
-        let renewing = async {
-            loop {
-                sleep(RENEW).await;
-                // A database away for a moment decides nothing: recording will tell.
-                let _ = self.renew_score_lease(digest, token).await;
-            }
-        };
-        let work = async {
-            tokio::select! {
-                judged = judged => judged,
-                () = renewing => unreachable!("renewing never ends"),
-            }
-        };
         // Dropping the work closes its connections and kills its decoder.
         let judged = match hold(pace.lease, pace.stop.clone(), work).await {
             Ok(Some(judged)) => judged,
@@ -898,7 +1176,7 @@ impl Catalog {
                 return Err(lost);
             }
         };
-        let outcome = match judged.unwrap_or(Err(Unjudged::File(ScoreFailure::Decoder))) {
+        let outcome = match judged {
             Ok(scored) => Ok(scored),
             Err(Unjudged::File(failure)) => Err(failure),
             Err(Unjudged::Unreachable) => {

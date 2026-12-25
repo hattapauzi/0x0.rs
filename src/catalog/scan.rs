@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// How often a waiting upload looks at the row again.
-const POLL: Duration = Duration::from_millis(500);
+pub(super) const POLL: Duration = Duration::from_millis(500);
 /// Outlives [`SCAN_BUDGET`] with room to record the result.
 const LEASE_SECONDS: f64 = 330.0;
 /// Opening the staged copy and the client's own 280 s limit.
@@ -601,7 +601,7 @@ async fn record_scan_tx(
 
 /// Records until it works: a detection while its lease could still record it, anything
 /// else a few times.
-async fn persist<T, E, F: Future<Output = Result<T, E>>>(
+pub(super) async fn persist<T, E, F: Future<Output = Result<T, E>>>(
     detection: bool,
     lease_over: Instant,
     mut record: impl FnMut() -> F,
@@ -1093,7 +1093,8 @@ pub(crate) async fn queue_for_restore_tx(
              CROSS JOIN (SELECT revision, virus, rescan_days FROM fhost.scan_policies
                          ORDER BY revision DESC LIMIT 1) p
              LEFT JOIN fhost.scans s ON s.digest = r.digest
-             WHERE r.id = ANY($1) AND r.source = 'manual' AND r.scope = 'digest' AND p.virus
+             WHERE r.id = ANY($1) AND (r.source = 'manual' OR r.kind = 'nsfw')
+                 AND r.scope = 'digest' AND p.virus
                  AND NOT coalesce(s.failure IS NULL AND s.clean_revision = p.revision
                      AND s.clean_at + make_interval(days => p.rescan_days) > clock_timestamp(),
                      false))",

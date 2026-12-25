@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Borrow, sync::Arc};
 
 use sqlx::{
     Postgres, Transaction,
@@ -11,7 +11,7 @@ use super::{
     attribution::{self, UploadContext},
     cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
     facts::{FileFacts, encode_facts, verify_generation_facts},
-    scan,
+    nsfw, scan,
 };
 use crate::{
     names::is_prohibited_extension,
@@ -96,7 +96,7 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
     ) -> Result<Link, Error> {
-        self.publish_with_facts(staged, name, kind, policy, None, None)
+        self.publish_with_facts(&staged, name, kind, policy, None, None)
             .await
     }
 
@@ -114,14 +114,16 @@ impl Catalog {
         facts: FileFacts,
         policy: Retention,
     ) -> Result<Link, Error> {
-        self.publish_inspected_inner(staged, name, facts, policy, None)
+        self.publish_inspected_inner(&staged, name, facts, policy, None)
             .await
     }
 
     /// Publish a public HTTP upload with server-derived client attribution and network ban checks.
+    /// Takes a borrow too, for a caller that checks again and retries after
+    /// [`Error::Unscanned`].
     pub async fn publish_upload(
         &self,
-        staged: Staged,
+        staged: impl Borrow<Staged>,
         name: CanonicalName,
         facts: FileFacts,
         policy: Retention,
@@ -130,13 +132,13 @@ impl Catalog {
         if context.attribution_days > attribution::MAX_CATALOG_ATTRIBUTION_DAYS {
             return Err(Error::InvalidPolicy);
         }
-        self.publish_inspected_inner(staged, name, facts, policy, Some(context))
+        self.publish_inspected_inner(staged.borrow(), name, facts, policy, Some(context))
             .await
     }
 
     async fn publish_inspected_inner(
         &self,
-        staged: Staged,
+        staged: &Staged,
         name: CanonicalName,
         facts: FileFacts,
         policy: Retention,
@@ -155,7 +157,7 @@ impl Catalog {
 
     async fn publish_with_facts(
         &self,
-        staged: Staged,
+        staged: &Staged,
         name: CanonicalName,
         kind: ByteKind,
         policy: Retention,
@@ -167,7 +169,7 @@ impl Catalog {
         }
         for _ in 0..ATTEMPTS {
             match self
-                .publish_attempt(&staged, &name, kind, policy, expected_facts, context)
+                .publish_attempt(staged, &name, kind, policy, expected_facts, context)
                 .await
             {
                 Err(Error::Conflict) => continue,
@@ -318,6 +320,9 @@ impl Catalog {
                 _ => return Err(Error::Unscanned),
             }
         }
+        if !nsfw::passes_tx(&mut tx, staged.digest, &name.extension).await? {
+            return Err(Error::Unscanned);
+        }
         let deadline = policy
             .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
             .map_err(|_| Error::InvalidPolicy)?;
@@ -406,6 +411,10 @@ impl Catalog {
             }
             (id, deadline)
         };
+        // A copy that was there already may never have been scored.
+        if !use_candidate {
+            nsfw::note_unscored_tx(&mut tx, staged.digest).await?;
+        }
         tx.commit().await?;
         Ok(Link {
             id,

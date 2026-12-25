@@ -362,11 +362,18 @@ pub enum TokenCommand {
 
 #[derive(Subcommand)]
 pub enum FileCommand {
-    List(PageArgs),
-    /// Find a link's subjects from its public URL or `<id><ext>`; the URL is never fetched.
-    Find {
-        link: String,
+    List {
+        /// Scored over the current NSFW threshold, not allowed or blocked; highest first.
+        #[arg(long, conflicts_with = "recheck")]
+        flagged: bool,
+        /// Blocked as malware with no stored copy left: what `action apply recheck` takes.
+        #[arg(long)]
+        recheck: bool,
+        #[command(flatten)]
+        page: PageArgs,
     },
+    /// Find a link's subjects from its public URL or `<id><ext>`; the URL is never fetched.
+    Find { link: String },
     Inspect {
         subject: Uuid,
         #[command(flatten)]
@@ -393,6 +400,10 @@ pub enum ActionType {
     ReleaseHold,
     Restore,
     Purge,
+    /// Allow content whatever it scores, and lift its NSFW block.
+    Allow,
+    /// Forget a malware detection whose bytes are gone, so the next upload is scanned (Admin).
+    Recheck,
 }
 
 impl ActionType {
@@ -405,6 +416,8 @@ impl ActionType {
             Self::ReleaseHold => "release_hold",
             Self::Restore => "restore",
             Self::Purge => "purge",
+            Self::Allow => "allow",
+            Self::Recheck => "recheck",
         }
     }
 }

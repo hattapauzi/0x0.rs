@@ -8,7 +8,8 @@ use axum::{
 use tokio::time::Instant;
 use zero_host::{
     catalog::{
-        ByteClass, Error as CatalogError, InspectError, ScanGate, Staged, UploadContext, nsfw,
+        ByteClass, Error as CatalogError, InspectError, ScanGate, ScoreGate, Staged, UploadContext,
+        nsfw,
     },
     limits::{Class, LimitError, Permit, RateKey},
     media,
@@ -24,9 +25,11 @@ use super::{
     multipart,
 };
 
-/// The longest wait for a scan result, from the end of the body.
+/// The longest wait for the checks' results, from the end of the body.
 const SCAN_WAIT: Duration = Duration::from_secs(300);
-/// What a client is told to wait when the scanner cannot vouch for its file.
+/// Further rounds of the checks for an upload that a policy change overtook.
+const RECHECKS: u32 = 2;
+/// What a client is told to wait when its file cannot be checked now.
 const SCAN_RETRY_SECONDS: u32 = 30;
 /// How often a waiting upload keeps its concurrency slot alive.
 const PERMIT_RENEWAL: Duration = Duration::from_secs(10);
@@ -40,6 +43,7 @@ pub enum UploadError {
     UnsupportedMedia,
     Empty,
     Unscannable,
+    Unscorable,
     RateLimited(u32),
     Saturated(u32),
     Unavailable,
@@ -56,6 +60,9 @@ impl UploadError {
             Self::Empty => PublicError::UnprocessableEntity("empty file"),
             Self::Unscannable => {
                 PublicError::UnprocessableEntity("file exceeds the malware scan limits")
+            }
+            Self::Unscorable => {
+                PublicError::UnprocessableEntity("file exceeds the content check limits")
             }
             Self::RateLimited(retry_after) => {
                 PublicError::RateLimited("too many requests", retry_after)
@@ -130,15 +137,47 @@ pub(super) async fn await_scan(
     permit: &mut Permit,
 ) -> Result<(), UploadError> {
     let gate = state.catalog.ensure_scanned(scanner, staged, wait);
-    tokio::pin!(gate);
+    renewing(permit, gate).await.map_err(gate_error)
+}
+
+/// Keeps the upload's concurrency slot alive while `work` goes on.
+async fn renewing<T>(permit: &mut Permit, work: impl Future<Output = T>) -> T {
+    tokio::pin!(work);
     loop {
         tokio::select! {
-            result = &mut gate => return result.map_err(gate_error),
+            done = &mut work => return done,
             () = tokio::time::sleep(PERMIT_RENEWAL) => {
                 let _ = permit.renew().await;
             }
         }
     }
+}
+
+/// What the policies want of a staged upload before it gets a link: a clean scan and, under
+/// `reject`, a score for a picture or video. The scan first: no decoder sees infected bytes.
+async fn check(
+    state: &PublicState,
+    scanner: Option<&Scanner>,
+    staged: &Staged,
+    extension: &str,
+    received: Instant,
+    permit: &mut Permit,
+) -> Result<(), UploadError> {
+    // Scanning may have been required while the body came in.
+    let scanner = match scanner {
+        Some(scanner) => Some(scanner),
+        None => required_scanner(state).await?,
+    };
+    let left = || SCAN_WAIT.saturating_sub(received.elapsed());
+    if let Some(scanner) = scanner {
+        await_scan(state, scanner, staged, left(), permit).await?;
+    }
+    let gate = state.catalog.ensure_scored(staged, extension, left());
+    renewing(permit, gate).await.map_err(|gate| match gate {
+        ScoreGate::Refused => UploadError::Restricted,
+        ScoreGate::TooLarge => UploadError::Unscorable,
+        ScoreGate::Unavailable => UploadError::Saturated(SCAN_RETRY_SECONDS),
+    })
 }
 
 async fn handle_upload(state: PublicState, request: Request) -> Result<Response, UploadError> {
@@ -218,10 +257,7 @@ async fn run_upload(
     })?;
 
     // Before any decoder sees the bytes.
-    if let Some(scanner) = scanner {
-        let wait = SCAN_WAIT.saturating_sub(received.elapsed());
-        await_scan(state, scanner, &staged, wait, permit).await?;
-    }
+    check(state, scanner, &staged, name.extension(), received, permit).await?;
 
     // Validate media-signature uploads once before publication; never probe on page view.
     // Skip wasted decode/sandbox work when the canonical extension cannot serve inline media.
@@ -270,26 +306,45 @@ async fn run_upload(
 
     let context = UploadContext::new(ip, state.access.attribution_days);
     let media = nsfw::is_media(&facts.class, name.extension());
-    let link = state
-        .catalog
-        .publish_upload(staged, name, facts, state.settings.retention, context)
-        .await
-        .map_err(|err| match err {
-            CatalogError::Empty => UploadError::Empty,
-            CatalogError::TooLarge => UploadError::TooLarge,
-            CatalogError::Timeout => UploadError::Timeout,
-            CatalogError::Input => UploadError::BadRequest,
-            CatalogError::Restricted => UploadError::Restricted,
-            CatalogError::Unscanned => UploadError::Saturated(SCAN_RETRY_SECONDS),
-            CatalogError::Unavailable
-            | CatalogError::Stale
-            | CatalogError::Absent
-            | CatalogError::Integrity
-            | CatalogError::NotFound
-            | CatalogError::Unsatisfiable { .. }
-            | CatalogError::InvalidPolicy
-            | CatalogError::Conflict => UploadError::Unavailable,
-        })?;
+    let mut rechecks = 0;
+    let published = loop {
+        let published = state.catalog.publish_upload(
+            &staged,
+            name.clone(),
+            facts.clone(),
+            state.settings.retention,
+            context,
+        );
+        match published.await {
+            // The policy moved under the upload: check it again. Only under `reject`; a
+            // scan policy that moved keeps its 503.
+            Err(CatalogError::Unscanned)
+                if rechecks < RECHECKS
+                    && matches!(state.catalog.nsfw_policy().await,
+                        Ok(Some(policy)) if policy.mode == nsfw::Mode::Reject) =>
+            {
+                rechecks += 1;
+                check(state, scanner, &staged, name.extension(), received, permit).await?;
+            }
+            published => break published,
+        }
+    };
+    let link = published.map_err(|err| match err {
+        CatalogError::Empty => UploadError::Empty,
+        CatalogError::TooLarge => UploadError::TooLarge,
+        CatalogError::Timeout => UploadError::Timeout,
+        CatalogError::Input => UploadError::BadRequest,
+        CatalogError::Restricted => UploadError::Restricted,
+        CatalogError::Unscanned => UploadError::Saturated(SCAN_RETRY_SECONDS),
+        CatalogError::Unavailable
+        | CatalogError::Stale
+        | CatalogError::Absent
+        | CatalogError::Integrity
+        | CatalogError::NotFound
+        | CatalogError::Unsatisfiable { .. }
+        | CatalogError::InvalidPolicy
+        | CatalogError::Conflict => UploadError::Unavailable,
+    })?;
 
     if media {
         state.catalog.queue_scoring();
