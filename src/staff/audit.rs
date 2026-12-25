@@ -24,6 +24,8 @@ const MODERATOR_ACTIONS: &[AuditAction] = &[
     AuditAction::ContentPurge,
     AuditAction::MalwareBlock,
     AuditAction::NsfwBlock,
+    AuditAction::NsfwAllow,
+    AuditAction::MalwareRecheck,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,8 @@ pub enum AuditAction {
     MalwareBlock,
     /// The NSFW check blocked a stored file; the system is the actor.
     NsfwBlock,
+    NsfwAllow,
+    MalwareRecheck,
 }
 
 impl AuditAction {
@@ -93,6 +97,8 @@ impl AuditAction {
             Self::ContentPurge => "content_purge",
             Self::MalwareBlock => "malware_block",
             Self::NsfwBlock => "nsfw_block",
+            Self::NsfwAllow => "nsfw_allow",
+            Self::MalwareRecheck => "malware_recheck",
         }
     }
 }

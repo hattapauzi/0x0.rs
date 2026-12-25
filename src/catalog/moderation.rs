@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{
     Catalog, Error,
     facts::{DbFacts, decode_facts},
+    nsfw,
     publish::lock_digest,
     scan::{self, Cleared},
 };
@@ -92,6 +93,14 @@ pub enum ModerationError {
     ScanLimit,
     StillInfected,
     BytesGone,
+    // Why a recheck of blocked malware was refused.
+    NotMalware,
+    CopyStored,
+    /// A copy that is not stored: being uploaded or removed.
+    CopyPending,
+    OtherBlock,
+    /// The score rule of migration 0019 refused the change.
+    NotScored,
     Conflict,
     Absent,
     Integrity,
@@ -115,6 +124,11 @@ impl fmt::Display for ModerationError {
             Self::ScanLimit => "moderation: file exceeds the scan limits",
             Self::StillInfected => "moderation: still detected as malware",
             Self::BytesGone => "moderation: stored bytes are gone",
+            Self::NotMalware => "moderation: content is not blocked as malware",
+            Self::CopyStored => "moderation: a copy is still stored",
+            Self::CopyPending => "moderation: a copy is being uploaded or removed",
+            Self::OtherBlock => "moderation: another block is on the content",
+            Self::NotScored => "moderation: content has not passed NSFW scoring",
             Self::Conflict => "moderation: concurrent state conflict",
             Self::Absent => "moderation: backing object absent",
             Self::Integrity => "moderation: backing object integrity check failed",
@@ -145,6 +159,7 @@ impl From<sqlx::Error> for ModerationError {
             .as_deref()
         {
             Some("23505" | "40001") => Self::Conflict,
+            Some("ZS002") => Self::NotScored,
             _ => Self::Unavailable,
         }
     }
@@ -391,6 +406,16 @@ pub(super) async fn insert_digest_restriction_tx(
     actor_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(Uuid, bool), ModerationError> {
+    // A block by staff withdraws an earlier allowance.
+    let withdrawn = sqlx::query(
+        "UPDATE fhost.media_scores SET allowed_at = NULL
+         WHERE digest = $1 AND allowed_at IS NOT NULL",
+    )
+    .bind(digest.as_slice())
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1;
     let new_id = Uuid::new_v4();
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO fhost.restrictions (
@@ -423,7 +448,7 @@ pub(super) async fn insert_digest_restriction_tx(
     .bind(kind)
     .fetch_one(&mut **tx)
     .await?;
-    Ok((existing, false))
+    Ok((existing, withdrawn))
 }
 
 async fn check_generation_facts_tx(
@@ -572,6 +597,7 @@ pub(crate) async fn quarantine_tx(
     hold: Option<HoldDeadline>,
     now: DateTime<Utc>,
 ) -> Result<Outcome, ModerationError> {
+    lock_score_tx(tx, digest).await?;
     let mut hold_changed = false;
     let hold_until = if let Some(deadline) = hold {
         let requested = resolve_hold_timestamp(deadline, now)?;
@@ -753,6 +779,18 @@ pub(crate) enum RestoreStep {
     Done(Outcome),
 }
 
+/// Locks the score row, which comes directly after the scan row and before links.
+async fn lock_score_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), ModerationError> {
+    sqlx::query("SELECT 1 FROM fhost.media_scores WHERE digest = $1 FOR UPDATE")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Lifts one restriction. The caller holds the digest lock and has revalidated the actor.
 pub(crate) async fn restore_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -768,6 +806,7 @@ pub(crate) async fn restore_tx(
         .bind(digest.as_slice())
         .execute(&mut **tx)
         .await?;
+    lock_score_tx(tx, digest).await?;
     let r_row = sqlx::query(
         "SELECT r.scope, r.source, r.kind, r.link_id, r.lifted_at,
                 p.subject_id AS payload_subject_id,
@@ -802,9 +841,12 @@ pub(crate) async fn restore_tx(
     if lifted_at.is_some() {
         return Err(ModerationError::Conflict);
     }
-    // Of the scanner's blocks only malware can be released, by an admin and a fresh scan.
-    let malware = source == "scanner" && r_row.get::<String, _>("kind") == "malware";
-    if source != "manual" && !(malware && actor_role.allows(Permission::Purge)) {
+    // Of the scanner's blocks, an nsfw one is lifted like a manual one; malware only by an
+    // admin and after a fresh scan.
+    let kind: String = r_row.get("kind");
+    let nsfw = source == "scanner" && kind == "nsfw";
+    let malware = source == "scanner" && kind == "malware";
+    if source != "manual" && !nsfw && !(malware && actor_role.allows(Permission::Purge)) {
         return Err(ModerationError::Forbidden);
     }
     // Lifting the ban that an admin-only purge left is admin only too.
@@ -1012,6 +1054,13 @@ pub(crate) async fn restore_tx(
     let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
     let hold_until = current_hold_tx(tx, digest).await?;
     let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+    // Or the job would block it again.
+    if nsfw {
+        allow_digest_tx(tx, digest, now).await?;
+    }
+    if !digest_blocked {
+        nsfw::note_unscored_tx(tx, digest).await?;
+    }
 
     audit::append(
         tx,
@@ -1032,6 +1081,184 @@ pub(crate) async fn restore_tx(
         hold_until,
         visible_links_remaining,
     }))
+}
+
+/// Allows the content whatever it scores; whether that is new.
+async fn allow_digest_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+    now: DateTime<Utc>,
+) -> Result<bool, ModerationError> {
+    let allowed = sqlx::query(
+        "INSERT INTO fhost.media_scores AS s (digest, allowed_at) VALUES ($1, $2)
+         ON CONFLICT (digest) DO UPDATE SET allowed_at = $2 WHERE s.allowed_at IS NULL",
+    )
+    .bind(digest.as_slice())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(allowed.rows_affected() == 1)
+}
+
+/// Allows the content and lifts its nsfw block, with the checks of a restore. No other
+/// block is touched. The caller holds what [`restore_tx`] asks for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn allow_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    actor_role: Role,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+    verified: &[Checked],
+) -> Result<RestoreStep, ModerationError> {
+    let block: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM fhost.restrictions
+         WHERE digest = $1 AND scope = 'digest' AND kind = 'nsfw' AND lifted_at IS NULL",
+    )
+    .bind(digest.as_slice())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (outcome, changed) = match block {
+        Some(block) => {
+            let step = restore_tx(tx, actor_id, actor_role, block, digest, reason, verified);
+            match step.await? {
+                RestoreStep::Done(outcome) => (outcome, true),
+                verify => return Ok(verify),
+            }
+        }
+        None => {
+            let changed = allow_digest_tx(tx, digest, now).await?;
+            let outcome = Outcome {
+                subject_id: payload_subject_id,
+                restriction_id: None,
+                link_restricted: None,
+                digest_blocked: recompute_payload_blocked_tx(tx, digest).await?,
+                hold_until: current_hold_tx(tx, digest).await?,
+                visible_links_remaining: visible_links_remaining_tx(tx, digest, now).await?,
+            };
+            (outcome, changed)
+        }
+    };
+    if changed {
+        audit::append(
+            tx,
+            AuditEvent::new(
+                AuditActor::Staff(actor_id),
+                payload_subject_id,
+                AuditAction::NsfwAllow,
+                reason,
+            ),
+        )
+        .await?;
+    }
+    Ok(RestoreStep::Done(outcome))
+}
+
+/// Whether blocked malware may be forgotten, so that the next upload of it is scanned: it
+/// is the only block, no copy is stored to release instead, and a scanner is required. The
+/// caller holds the digest lock.
+pub(crate) async fn check_recheckable_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), ModerationError> {
+    let (malware, other): (bool, bool) = sqlx::query_as(
+        "SELECT coalesce(bool_or(kind = 'malware'), false),
+                coalesce(bool_or(kind <> 'malware'), false)
+         FROM fhost.restrictions
+         WHERE digest = $1 AND scope = 'digest' AND lifted_at IS NULL",
+    )
+    .bind(digest.as_slice())
+    .fetch_one(&mut **tx)
+    .await?;
+    if !malware {
+        return Err(ModerationError::NotMalware);
+    }
+    if has_pending_purge_tx(tx, digest).await? {
+        return Err(ModerationError::PurgePending);
+    }
+    if other {
+        return Err(ModerationError::OtherBlock);
+    }
+    let (stored, pending, scanned): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM fhost.generations
+                        WHERE digest = $1 AND state = 'present'),
+                EXISTS (SELECT 1 FROM fhost.generations
+                        WHERE digest = $1 AND state <> 'absent'),
+                coalesce((SELECT virus FROM fhost.scan_policies
+                          ORDER BY revision DESC LIMIT 1), false)",
+    )
+    .bind(digest.as_slice())
+    .fetch_one(&mut **tx)
+    .await?;
+    if stored {
+        return Err(ModerationError::CopyStored);
+    }
+    if pending {
+        return Err(ModerationError::CopyPending);
+    }
+    if !scanned {
+        return Err(ModerationError::NoScanner);
+    }
+    Ok(())
+}
+
+/// Lifts the malware block of bytes that are gone and forgets what was found of them, so
+/// that nothing but a new scan can publish them. The caller holds the digest lock, the scan
+/// row and the links, has revalidated an admin and has passed [`check_recheckable_tx`].
+pub(crate) async fn recheck_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let restriction_id: Uuid = sqlx::query_scalar(
+        "UPDATE fhost.restrictions
+         SET lifted_by_kind = 'staff', lifted_by = $2, lifted_at = $3, lift_reason = $4
+         WHERE digest = $1 AND scope = 'digest' AND kind = 'malware' AND lifted_at IS NULL
+         RETURNING id",
+    )
+    .bind(digest.as_slice())
+    .bind(actor_id)
+    .bind(now)
+    .bind(reason.as_str())
+    .fetch_one(&mut **tx)
+    .await?;
+    // The whole row: an earlier clean result would publish the next upload unscanned.
+    sqlx::query("DELETE FROM fhost.scans WHERE digest = $1")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "UPDATE fhost.links SET state = 'expired'
+         WHERE digest = $1 AND state = 'active' AND expires_at IS NOT NULL AND expires_at <= $2",
+    )
+    .bind(digest.as_slice())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    let digest_blocked = recompute_payload_blocked_tx(tx, digest).await?;
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(actor_id),
+            payload_subject_id,
+            AuditAction::MalwareRecheck,
+            reason,
+        ),
+    )
+    .await?;
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: Some(restriction_id),
+        link_restricted: None,
+        digest_blocked,
+        hold_until: None,
+        visible_links_remaining: false,
+    })
 }
 
 impl Catalog {
@@ -1273,6 +1500,7 @@ impl Catalog {
                 }
                 RestoreStep::Done(outcome) => {
                     tx.commit().await?;
+                    self.queue_scoring();
                     return Ok(outcome);
                 }
             }

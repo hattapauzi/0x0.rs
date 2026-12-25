@@ -411,6 +411,10 @@ impl Catalog {
             }
             (id, deadline)
         };
+        // A copy that was there already may never have been scored.
+        if !use_candidate {
+            nsfw::note_unscored_tx(&mut tx, staged.digest).await?;
+        }
         tx.commit().await?;
         Ok(Link {
             id,

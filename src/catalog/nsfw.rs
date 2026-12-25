@@ -152,6 +152,30 @@ pub(super) async fn passes_tx(
     .await?)
 }
 
+/// While scoring is on, puts stored media that has no score row where the next run looks
+/// first: the walk of all files reaches an old one only late. The caller holds the digest.
+pub(super) async fn note_unscored_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO fhost.media_scores (digest, next_at)
+         SELECT $1, clock_timestamp() FROM fhost.payloads p
+         JOIN fhost.generations g
+             ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
+         WHERE p.digest = $1
+             AND (SELECT mode FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1) <> 'off'
+             AND (fhost.is_media_content($1, NULL) OR EXISTS (
+                 SELECT 1 FROM fhost.links WHERE digest = $1 AND state = 'active'
+                     AND fhost.is_media(NULL, extension)))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(digest.as_slice())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Adds `rule` unless it is already in force; no policy at all means off. The caller
 /// holds the policy lock exclusively.
 pub(super) async fn apply_tx(

@@ -7,10 +7,12 @@ use serde::Serialize;
 use uuid::Uuid;
 use zero_host::staff::{
     audit::{self, AuditEntry, MAX_AUDIT_PAGE_LIMIT},
-    impact::{self, Alias, FileSummary, MAX_FILE_PAGE_LIMIT, RestrictionSummary},
+    impact::{self, Alias, FileFilter, FileSummary, MAX_FILE_PAGE_LIMIT, RestrictionSummary},
 };
 
-use super::{StaffHttpError, StaffState, authenticate_session, json_response, parse_page_query};
+use super::{
+    StaffHttpError, StaffState, authenticate_session, json_response, parse_page, parse_page_query,
+};
 
 #[derive(Serialize)]
 pub(super) struct AliasView {
@@ -49,6 +51,7 @@ struct FileView {
     hold_until: Option<String>,
     link_count: i64,
     restriction_count: i64,
+    nsfw_score: Option<f32>,
 }
 
 impl From<&FileSummary> for FileView {
@@ -62,6 +65,7 @@ impl From<&FileSummary> for FileView {
             hold_until: file.hold_until.map(|ts| ts.to_rfc3339()),
             link_count: file.link_count,
             restriction_count: file.restriction_count,
+            nsfw_score: file.nsfw_score,
         }
     }
 }
@@ -125,6 +129,18 @@ struct ScanFailureView {
 }
 
 #[derive(Serialize)]
+struct NsfwView {
+    score: Option<f32>,
+    threshold: Option<f32>,
+    /// Over the threshold in force when scored, not the one above.
+    over_threshold_when_scored_ms: Option<Vec<i64>>,
+    model: Option<String>,
+    allowed_at: Option<String>,
+    failure: Option<String>,
+    retry_at: Option<String>,
+}
+
+#[derive(Serialize)]
 struct FileDetailResponse {
     #[serde(flatten)]
     file: FileView,
@@ -132,6 +148,7 @@ struct FileDetailResponse {
     restrictions: Vec<RestrictionView>,
     malware: Option<MalwareView>,
     scan_failure: Option<ScanFailureView>,
+    nsfw: Option<NsfwView>,
     next_after: Option<String>,
 }
 
@@ -184,9 +201,20 @@ async fn handle_list_files(
         let alias = impact::find_file(state.staff.pool(), &principal, link).await?;
         return json_response(StatusCode::OK, &AliasView::from(&alias));
     }
-    let (after, limit) = parse_page_query(uri, MAX_FILE_PAGE_LIMIT, MAX_FILE_PAGE_LIMIT)?;
+    let (filters, rest): (Vec<&str>, Vec<&str>) = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .partition(|pair| matches!(*pair, "flagged=true" | "recheck=true"));
+    let filter = match filters[..] {
+        [] => FileFilter::All,
+        ["flagged=true"] => FileFilter::Flagged,
+        ["recheck=true"] => FileFilter::Recheck,
+        _ => return Err(StaffHttpError::BadRequest),
+    };
+    let (after, limit) = parse_page(&rest.join("&"), MAX_FILE_PAGE_LIMIT, MAX_FILE_PAGE_LIMIT)?;
     let principal = authenticate_session(state, headers).await?;
-    let page = impact::list_files(state.staff.pool(), &principal, after, limit).await?;
+    let page = impact::list_files(state.staff.pool(), &principal, filter, after, limit).await?;
     json_response(
         StatusCode::OK,
         &FileListResponse {
@@ -257,6 +285,15 @@ async fn handle_get_file(
                 detection: malware.detection,
                 detected_at: malware.detected_at.to_rfc3339(),
                 deletes_at: malware.deletes_at.map(|ts| ts.to_rfc3339()),
+            }),
+            nsfw: detail.nsfw.map(|nsfw| NsfwView {
+                score: nsfw.score,
+                threshold: nsfw.threshold,
+                over_threshold_when_scored_ms: nsfw.flagged_ms,
+                model: nsfw.model,
+                allowed_at: nsfw.allowed_at.map(|ts| ts.to_rfc3339()),
+                failure: nsfw.failure,
+                retry_at: nsfw.retry_at.map(|ts| ts.to_rfc3339()),
             }),
             next_after: detail.next_after.map(|id| id.to_string()),
         },
