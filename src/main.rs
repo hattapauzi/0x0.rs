@@ -12,8 +12,8 @@ use std::{
 
 use clap::Parser;
 use config::{
-    Cli, Command, DatabaseSettings, MaintenanceCommand, PolicyCommand, Settings, StaffCommand,
-    StaffRemote,
+    Cli, Command, DatabaseSettings, MaintenanceCommand, ModelCommand, PolicyCommand, Settings,
+    StaffCommand, StaffRemote,
 };
 use http::PublicState;
 use sqlx::PgPool;
@@ -27,6 +27,7 @@ use zero_host::{
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
+    nsfw,
     scan::Scanner,
     staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
 };
@@ -94,6 +95,46 @@ async fn async_main(cli: Cli) -> ExitCode {
         };
     }
 
+    // The scorer and the model download need no database or storage settings either.
+    if let Command::NsfwScorer {
+        socket,
+        model,
+        threads,
+    } = &cli.command
+    {
+        return match nsfw::scorer::run(socket, model, *threads).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if let Command::Model {
+        command: ModelCommand::Fetch { dir, from, sha256 },
+    } = &cli.command
+    {
+        let done = match from {
+            Some(from) => nsfw::model::install(dir, from, sha256.as_deref()),
+            None => nsfw::model::fetch(dir).await,
+        };
+        return match done {
+            Ok(installed) => {
+                let what = if installed {
+                    "installed"
+                } else {
+                    "already present"
+                };
+                println!("model: {what}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let lookup = |key: &str| env::var_os(key).map(|value| value.into_string().unwrap_or_default());
 
     match &cli.command {
@@ -133,6 +174,8 @@ async fn async_main(cli: Cli) -> ExitCode {
         Command::Scheduler { once } => return run_scheduler(&cli, *once, lookup).await,
         Command::Check | Command::Serve | Command::Worker { .. } => {}
         Command::MediaSandbox { .. }
+        | Command::NsfwScorer { .. }
+        | Command::Model { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
     }
@@ -170,6 +213,8 @@ async fn async_main(cli: Cli) -> ExitCode {
         | Command::Scheduler { .. }
         | Command::Prune { .. }
         | Command::MediaSandbox { .. }
+        | Command::NsfwScorer { .. }
+        | Command::Model { .. }
         | Command::DecodeRaster { .. }
         | Command::MediaLandlockProbe { .. } => unreachable!(),
     }

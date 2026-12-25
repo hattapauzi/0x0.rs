@@ -143,6 +143,21 @@ pub enum Command {
         #[arg(long, default_value_t = zero_host::media::sandbox::SIDECAR_DEFAULT_MAX_INPUT)]
         max_input_bytes: u64,
     },
+    /// Run the networkless, secretless NSFW scorer; needs ONNX Runtime at ORT_DYLIB_PATH.
+    NsfwScorer {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        /// Threads of one inference.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=256))]
+        threads: u16,
+    },
+    /// The NSFW model file.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
     /// Internal worker that decodes and validates a single raster image without DB/storage config.
     DecodeRaster {
         #[arg(long)]
@@ -184,6 +199,22 @@ fn job_kind(value: &str) -> Result<JobKind, String> {
         let kinds = JobKind::ALL.map(JobKind::as_str).join(", ");
         format!("expected one of {kinds}")
     })
+}
+
+#[derive(Subcommand)]
+pub enum ModelCommand {
+    /// Download the pinned model, or install a local copy, after verifying it.
+    Fetch {
+        /// The directory that receives model.onnx.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Install this file instead of downloading.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Accept a custom compatible model with this SHA-256.
+        #[arg(long, requires = "from")]
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]

@@ -23,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libc = "0.2"
 num-bigint = "0.4.6"
 object_store = { version = "0.14.3", features = ["aws"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
