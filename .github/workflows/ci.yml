@@ -185,9 +185,11 @@ jobs:
           cache-directories: ${{ runner.temp }}/nsfw
           cache-targets: false
           cache-bin: false
+          cache-on-failure: true
 
       # With an empty cache the test downloads through the program, which also checks that an
-      # interrupted download leaves nothing behind; a cached copy skips that part.
+      # interrupted download leaves nothing behind; a cached copy skips that part. The copy is
+      # fetched and kept first: a download that outruns the signal then fails one run, not every one.
       - name: Run the NSFW model test (real model)
         run: |
           set -euo pipefail
@@ -195,11 +197,12 @@ jobs:
           if [[ -f $model ]]; then
             NSFW_MODEL_FILE=$model bash tests/nsfw-model.sh
           else
-            bash tests/nsfw-model.sh
             mkdir -p "$RUNNER_TEMP/nsfw"
             curl -fsSL --proto '=https' -o "$model" \
               https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx
-            echo "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404  $model" | sha256sum -c -
+            echo "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404  $model" | sha256sum -c - ||
+              { rm -f -- "$model"; exit 1; }
+            bash tests/nsfw-model.sh
           fi
 
       - name: Run Compose smoke test
