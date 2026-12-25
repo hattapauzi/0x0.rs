@@ -200,6 +200,8 @@ wait_for "the video's score" scored "$video_subject"
 echo "scores: picture $(score_of "$picture_subject"), video $(score_of "$video_subject")"
 
 echo "== reject at 0.01: a new picture is refused, stored files are blocked by the job"
+is 200 "$picture" || fail "the scored picture is no longer served"
+is 200 "$video" || fail "the scored video is no longer served"
 policy reject 0.01
 upload "$tmp/grey1.png" grey1.png
 expect 451 "a new picture over the threshold"

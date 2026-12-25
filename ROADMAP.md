@@ -66,6 +66,7 @@ Identical uploads share one link today. The first three items therefore need lin
 - **Several files at once and QR codes** on the upload page.
 - **Ready-made client settings**, such as a ShareX profile and shell helpers.
 - **Better link previews** for videos shared in chat applications.
+- **Pictures over 40 megapixels:** a setting for the limit, so that large phone pictures get previews and NSFW checks. It needs more memory for the decoder.
 
 **Operations**
 

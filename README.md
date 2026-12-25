@@ -68,7 +68,7 @@ Set these in `.env` (or the shell) with Compose, then run `docker compose up -d`
 | `PUBLIC_MAX_DAYS` | `365` | `dynamic` only. Days the smallest files get close to. Up to about 95 million. |
 | `PUBLIC_FIXED_DAYS` | none | `fixed` only, and required there. 1 to about 95 million. |
 | `PUBLIC_UI` | `true` | `true` or `false`. With `false`, `/` answers plain text to browsers too. |
-| `DATABASE_MAX_CONNECTIONS` | `32` | 1 to 4096 database connections for each server, worker or scheduler. |
+| `DATABASE_MAX_CONNECTIONS` | `32` | 1 to 4096 database connections for each server, worker or scheduler. All processes together must stay below PostgreSQL's `max_connections`, 100 in the shipped `db`. |
 
 A day setting that does not belong to the mode, or a value set but empty, is refused at startup. A new retention applies to later uploads; existing links keep their expiry.
 
@@ -119,7 +119,7 @@ This also starts the `scheduler` and `worker` services, which run [scheduled mai
 
 The scanner needs, on top of the rest of the stack:
 
-- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB (`CLAMAV_MEMORY`). Give the host at least 4 GiB, and count the [NSFW check](#nsfw-check) on top.
+- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB (`CLAMAV_MEMORY`). Give the host at least 4 GiB, and count the [NSFW check](#nsfw-check) on top. `app` can also use up to `SCRATCH_SIZE` of memory on top. Small servers in `detect` or `off` can set `SCRATCH_SIZE=512m`.
 - **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
 - **Internet:** `clamav` downloads signatures from `database.clamav.net`.
 
@@ -262,10 +262,10 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 - In very long files (longer than `SCAN_NSFW_FRAME_SECONDS` × `SCAN_NSFW_MAX_FRAMES`, 10 minutes by default) samples are spread out after the start, so **short scenes later on can be missed.**
 - **It is not a check for child abuse material** and must not be used as one.
 - Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM.
-- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, and files over `SCAN_NSFW_MAX_BYTES`. SVG does not count as an image.
+- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, and files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
 - **Failing** (tried again): damaged files, such as a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
-- **Audio-only MP4 and WebM files** (such as `.m4a`) are not checked: accepted in `detect` without a warning, refused in `reject`.
-- Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit.
+- **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
+- Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
 - In `reject`, files that are not recognised as pictures or videos (audio such as MP3 included) can still be downloaded, but other sites cannot embed them any more. `detect` and `off` change nothing here.
 - Changing the threshold or the mode later does not lift blocks already made. Staff can [allow](#nsfw-decisions) a file that was flagged by mistake.
 
@@ -321,7 +321,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
-**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1g` fits that; several large ones at the same moment need more. Raise it with any of the four.
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1g` fits that; several large ones at the same moment need more. Raise it with any of the four. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -376,7 +376,7 @@ The threads (`--threads`, with `TasksMax` well above it), the size limit and the
 
 ## Reverse-Proxy Example (Nginx)
 
-Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: allow more for long videos):
+Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: this includes the wait for the score; a file that takes longer answers `503`, and the check goes on, so sending it again later can succeed):
 
 ```nginx
 location / {
@@ -750,7 +750,7 @@ It needs malware scanning to be on, no stored copy, and no other block on the co
 
 ### NSFW decisions
 
-`0x0 staff file list --flagged` lists content that scored over the current threshold and is neither blocked nor allowed, highest first. That includes uploads that `reject` refused (`"stored": false`). Files that are already blocked are not in it: find one from its link with `file find`.
+`0x0 staff file list --flagged` lists content that scored over the current threshold and is neither blocked nor allowed, highest first. That includes uploads that `reject` refused (`"stored": false`). Files that are already blocked are not in it: find one from its link with `file find`. It also lists files whose bytes have since been deleted, and scores taken with earlier sampling settings, which `policy status` does not count as flagged.
 
 `file list` shows the score of each file as `nsfw_score`. `file inspect <subject>` shows more under `nsfw`: `score`, the current `threshold`, `model`, `allowed_at`, `failure` and `retry_at`. Its `over_threshold_when_scored_ms` holds the times of the samples that were over the threshold **of the moment they were scored**, so an empty list does not mean that nothing is over the current one.
 
