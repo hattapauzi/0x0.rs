@@ -226,6 +226,19 @@ async fn service_answers_only_an_exact_request() {
     assert_eq!(send(&socket, &good).await, reply(&[0.0]), "still serving");
 }
 
+/// One server's uploads and the job may all be asking at once.
+#[tokio::test]
+async fn service_takes_more_callers_than_one_server_has() {
+    let (_dir, socket) = service();
+    let mut idle = Vec::new();
+    for _ in 0..40 {
+        idle.push(UnixStream::connect(&socket).await.unwrap());
+    }
+    let good = request(b"0X0N", 1, 2, 1, FRAME_BYTES);
+    let answered = timeout(Duration::from_secs(5), send(&socket, &good)).await;
+    assert_eq!(answered.expect("no free connection"), reply(&[0.0]));
+}
+
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_0x0"));
     command.env_clear();

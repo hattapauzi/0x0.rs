@@ -284,6 +284,8 @@ pub struct Coverage {
     /// Unsupported or too large.
     pub not_checkable: i64,
     pub failing: i64,
+    /// Of those, the ones that are the host's fault: the scorer or storage, not the file.
+    pub failing_here: i64,
     pub blocked: i64,
     /// Some file has been waiting for a score for more than a day.
     pub late: bool,
@@ -317,7 +319,7 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              SELECT DISTINCT digest FROM fhost.links
              WHERE state = 'active' AND fhost.is_media(NULL, extension)),
          files AS (
-             SELECT CASE
+             SELECT s.failure, CASE
                      WHEN p.blocked THEN 'blocked'
                      WHEN s.allowed_at IS NOT NULL THEN 'allowed'
                      WHEN s.frame_seconds = policy.frame_seconds
@@ -350,6 +352,8 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
                  count(*) FILTER (WHERE state = 'never_scored') AS never_scored,
                  count(*) FILTER (WHERE state = 'not_checkable') AS not_checkable,
                  count(*) FILTER (WHERE state = 'failing') AS failing,
+                 count(*) FILTER (WHERE state = 'failing' AND failure IN ('scorer', 'storage'))
+                     AS failing_here,
                  count(*) FILTER (WHERE state = 'blocked') AS blocked,
                  coalesce(bool_or(state = 'never_scored' AND due <= at - interval '24 hours'),
                      false) AS late
@@ -784,15 +788,18 @@ async fn judge(
         ScoreError::Unreachable => Unjudged::Unreachable,
         ScoreError::Unavailable => Unjudged::File(ScoreFailure::Scorer),
     })?;
+    let mut flagged_ms: Vec<i64> = times
+        .into_iter()
+        .zip(&scores)
+        .filter(|(_, score)| **score > policy.threshold)
+        .map(|(at, _)| i64::try_from(at).unwrap_or(i64::MAX))
+        .collect();
+    // A picture with alpha is scored twice.
+    flagged_ms.dedup();
     Ok(Scored {
         score: scores.iter().copied().fold(0.0, f32::max),
         frames: scores.len() as u32,
-        flagged_ms: times
-            .into_iter()
-            .zip(&scores)
-            .filter(|(_, score)| **score > policy.threshold)
-            .map(|(at, _)| i64::try_from(at).unwrap_or(i64::MAX))
-            .collect(),
+        flagged_ms,
     })
 }
 

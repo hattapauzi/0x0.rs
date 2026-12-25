@@ -3527,6 +3527,7 @@ dependencies = [
  "csv-core",
  "futures-util",
  "getrandom 0.4.4",
+ "gif",
  "hmac",
  "image",
  "ipnet",
@@ -3551,6 +3552,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]

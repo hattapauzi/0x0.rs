@@ -256,14 +256,16 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 
 ### What it can and cannot do
 
+- **The check is for ordinary uploads.** Someone who prepares a picture or video on purpose can get it past the check.
 - **The model is strict by design:** pictures with much skin count as NSFW, so harmless swimwear or portraits can score high.
 - By its maker's own figures it is about 96.5% accurate, and about 86% on AI-generated pictures. It misses some things and flags others wrongly.
 - Videos and animations are sampled, not watched: **a short scene between two samples can be missed.**
 - In very long files (longer than `SCAN_NSFW_FRAME_SECONDS` × `SCAN_NSFW_MAX_FRAMES`, 10 minutes by default) samples are spread out after the start, so **short scenes later on can be missed.**
 - **It is not a check for child abuse material** and must not be used as one.
 - Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM.
-- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
-- **Failing** (tried again): damaged files, such as a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
+- Transparent pictures are checked twice, on white and on black. A transparent animation gets half as many samples.
+- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, GIFs with a frame that reaches outside the picture, files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
+- **Failing** (tried again): damaged files, such as a JPEG with bad or missing data or a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
 - **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
 - Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
 - In `reject`, files that are not recognised as pictures or videos (audio such as MP3 included) can still be downloaded, but other sites cannot embed them any more. `detect` and `off` change nothing here.
@@ -282,7 +284,7 @@ docker compose exec worker 0x0 policy retry    # try failed files again now
 
 The `nsfw` job takes, in this order: in `reject`, stored scores over the threshold (blocked without the model); files with no current score, newest first; then failed files that are due again. Only one run goes at a time and a file is not interrupted, so one very long file at the highest settings delays blocking from stored scores.
 
-While the check is on, `policy status` exits `1` if files are failing, or if one has waited more than a day for a current score. In `reject` it also exits `1` while any stored file is `not_checkable`.
+While the check is on, `policy status` exits `1` if a file has waited more than a day for a current score. In `reject` it also exits `1` while any stored file is failing or `not_checkable`. In `detect`, failing files count towards it only when the scorer or storage was at fault; damaged ones show under `failing` and no more, as anyone can upload one.
 
 **Without internet:** get [the model file](https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx) (88,500,985 bytes) on another machine, make it readable by others (`chmod 644`), and install it. It is verified like a download.
 
@@ -306,7 +308,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `SCAN_NSFW` | `detect` in Compose, `off` natively | `off`, `detect` or `reject`. |
 | `SCAN_NSFW_THRESHOLD` | `0.8` | 0.01 to 1. A score above it counts as NSFW. Lower flags more, including more harmless pictures. |
 | `SCAN_NSFW_FRAME_SECONDS` | `5` | 1 to 600. Time between samples of a video or animation. Lower misses less and takes longer. |
-| `SCAN_NSFW_MAX_FRAMES` | `120` | 1 to 600. Samples per file; a longer file is sampled further apart after the start. 120 take about 50 s to score, and each is 432 KiB of memory in the `worker` or `app`. |
+| `SCAN_NSFW_MAX_FRAMES` | `120` | 4 to 600. Samples per file, two for each transparent picture; a longer file is sampled further apart after the start. 120 take about 50 s to score, and each is 432 KiB of memory in the `worker` or `app`. |
 | `SCAN_NSFW_MAX_BYTES` | `100663296` (96 MiB) | Largest file checked. Raise `NSFW_FRAMES_TMP` and `NSFW_FRAMES_MEMORY` with it, see below. |
 | `SCAN_NSFW_SCORE_SECONDS` | `10` | 1 to 300. Time allowed per picture. It must exceed the time for one picture times the number of files scored at once. |
 | `SCAN_NSFW_DECODE_SECONDS` | `120` | 5 to 600. Time to take the pictures out of one file. Higher lets longer videos pass, and one can hold `frames` that long. |
@@ -758,7 +760,7 @@ It needs malware scanning to be on, no stored copy, and no other block on the co
 0x0 staff action apply allow --reason false_positive --subject <subject>
 ```
 
-`allow` lets the content through whatever it scores, and lifts its NSFW block if it has one; `restore` on that block does the same. A refused upload has to be sent again. Other blocks are not touched, and a later quarantine, ban or purge withdraws the allowance.
+`allow` lets the content through whatever it scores, and lifts its NSFW block if it has one; `restore` on that block does the same. A refused upload has to be sent again. Other blocks are not touched, and a later quarantine, ban or purge withdraws the allowance. Restoring a quarantined file does not bring an earlier allowance back.
 
 ### Roles and revocation
 

@@ -19,6 +19,7 @@ futures-util = "0.3"
 hmac = "0.12"
 ipnet = "2"
 getrandom = "0.4.4"
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 libc = "0.2"
 num-bigint = "0.4.6"
@@ -40,6 +41,7 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 argon2 = { version = "0.5.3", features = ["zeroize"] }
 zeroize = "1.9.2"
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std", "x86", "neon"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

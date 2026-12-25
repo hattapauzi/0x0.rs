@@ -13,7 +13,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use image::{ImageFormat, Rgb, RgbImage};
+use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use support::replica::{Site, database_url};
@@ -525,6 +525,22 @@ async fn reject_blocks_a_stored_file_as_it_records_its_score(pool: PgPool) {
     );
 }
 
+/// Scored on white and on black, one time in the file.
+#[sqlx::test]
+async fn a_flagged_time_is_listed_once(pool: PgPool) {
+    let library = library(&pool).await;
+    let mut png = Cursor::new(Vec::new());
+    RgbaImage::from_fn(8, 8, |x, _| Rgba([240, 0, 0, if x < 4 { 0 } else { 255 }]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let mut rule = rule(nsfw::Mode::Detect, 0.3);
+    rule.sampling.max_frames = 4;
+    publish(&library.catalog, png.get_ref(), ".png").await;
+    policy(&pool, rule).await;
+    assert_eq!(pass(&library).await, DONE);
+    assert!(row(&pool, png.get_ref(), "frames = 2 AND flagged_ms = '{0}'").await);
+}
+
 #[sqlx::test]
 async fn stored_scores_are_enough_to_block(pool: PgPool) {
     let library = library(&pool).await;
@@ -818,8 +834,13 @@ async fn a_long_scoring_keeps_its_lease_and_a_stop_gives_it_back(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    sleep(Duration::from_secs(6)).await;
-    assert!(row(&pool, &bytes, &format!("lease_until > '{first}'")).await);
+    timeout(SLOW, async {
+        while !row(&pool, &bytes, &format!("lease_until > '{first}'")).await {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the lease was not renewed");
 
     stop.send_replace(true);
     assert_eq!(finished(running).await, Ran::Released(JobKind::Nsfw));
