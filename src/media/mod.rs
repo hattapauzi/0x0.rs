@@ -507,10 +507,12 @@ fn write_frames(
     out.flush().map_err(|_| MediaError::Unavailable)
 }
 
-/// Every part of a JPEG must decode, which `image` does not insist on. The pixels made here
-/// are dropped at once.
+/// The strict decoder refuses damage that `image` reads past, though not all of it; it lets
+/// restart markers of any number through, so their order is checked here. The pixels made
+/// here are dropped at once.
 fn whole_jpeg(input_path: &Path) -> Result<(), MediaError> {
     let data = fs::read(input_path).map_err(|_| MediaError::Unavailable)?;
+    restarts_in_order(&data).ok_or(MediaError::Invalid)?;
     let options = DecoderOptions::default()
         .set_strict_mode(true)
         // The size is checked already.
@@ -524,6 +526,57 @@ fn whole_jpeg(input_path: &Path) -> Result<(), MediaError> {
     }
     decoder.decode().map_err(|_| MediaError::Invalid)?;
     Ok(())
+}
+
+/// In each scan up to the first end marker, restart markers run RST0 to RST7 in turn, and
+/// only where a restart interval is set. `None` if not, or if the markers cannot be followed.
+fn restarts_in_order(data: &[u8]) -> Option<()> {
+    let mut rest = data.strip_prefix(&[0xff, 0xd8])?;
+    let mut interval = 0;
+    loop {
+        rest = rest.strip_prefix(&[0xff])?;
+        while let Some(after) = rest.strip_prefix(&[0xff]) {
+            rest = after;
+        }
+        let (&marker, after) = rest.split_first()?;
+        match marker {
+            0xd9 => return Some(()),
+            // No length follows.
+            0x01 => {
+                rest = after;
+                continue;
+            }
+            0x00 | 0xd0..=0xd8 => return None,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes([*after.first()?, *after.get(1)?]));
+        let segment = after.get(2..length)?;
+        rest = after.get(length..)?;
+        if marker == 0xdd {
+            interval = u16::from_be_bytes([*segment.first()?, *segment.get(1)?]);
+        } else if marker == 0xda {
+            let mut next = 0;
+            // The scan's data ends before the first marker that is not a restart.
+            loop {
+                let marked = &rest[rest.iter().position(|&byte| byte == 0xff)?..];
+                let code = marked.iter().position(|&byte| byte != 0xff)?;
+                match marked[code] {
+                    0x00 => {}
+                    found @ 0xd0..=0xd7 => {
+                        if interval == 0 || found != 0xd0 + next {
+                            return None;
+                        }
+                        next = (next + 1) % 8;
+                    }
+                    _ => {
+                        rest = marked;
+                        break;
+                    }
+                }
+                rest = &marked[code + 1..];
+            }
+        }
+    }
 }
 
 /// Every frame of a GIF must lie on its screen: the decoder would check only that part.
@@ -1089,6 +1142,35 @@ mod tests {
     fn no_randomness_is_an_error_and_not_a_schedule() {
         let found = choose(&[0, 1, 2], 1, 120, || Err(MediaError::Unavailable));
         assert_eq!(found, Err(MediaError::Unavailable));
+    }
+
+    #[test]
+    fn restart_markers_are_followed_through_every_scan() {
+        // An interval of 1; an APP1 that holds markers; scan data with FF 00 and fill bytes.
+        let head = b"\xff\xd8\xff\xe1\0\x06\xff\xda\xff\xd9\xff\xdd\0\x04\0\x01";
+        let sos = b"\xff\xda\0\x02";
+        let turn: Vec<u8> = (0..10).flat_map(|i| [7, 0xff, 0xd0 + i % 8]).collect();
+        let jpeg = |scan: &[u8]| [&head[..], sos, &turn, sos, scan, b"\xff\xd9"].concat();
+        assert_eq!(restarts_in_order(&jpeg(&turn)), Some(()));
+        let filled = b"\xff\0\xff\xff\xd0\xff\xff\0\xff\xd1";
+        assert_eq!(restarts_in_order(&jpeg(filled)), Some(()));
+        for scan in [&b"\xff\xd1"[..], b"\xff\xd0\xff\xd0"] {
+            assert_eq!(restarts_in_order(&jpeg(scan)), None, "{scan:?}");
+        }
+        let off = b"\xff\xdd\0\x04\0\0";
+        let turned_off = [&head[..], off, sos, b"\xff\xd0\xff\xd9"].concat();
+        assert_eq!(restarts_in_order(&turned_off), None);
+        for cut in [
+            &b"\xff\xe0\0\x01"[..],
+            b"\xff\xe0\0\x09ab",
+            b"\xff\xda\0\x02ab\xff",
+        ] {
+            assert_eq!(
+                restarts_in_order(&[&head[..], cut].concat()),
+                None,
+                "{cut:?}"
+            );
+        }
     }
 
     #[test]

@@ -1974,6 +1974,28 @@ async fn a_jpeg_that_decodes_only_in_part_is_invalid() {
 }
 
 #[tokio::test]
+async fn restart_markers_in_a_jpeg_must_be_in_order() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let baseline: &[u8] = include_bytes!("support/baseline-restart.jpg");
+    let restarts: &[u8] = include_bytes!("support/progressive-restart.jpg");
+    for (name, bytes) in [("baseline", baseline), ("progressive", restarts)] {
+        let found = frames_of("jpeg", bytes, (5, 120), &config).await;
+        assert_eq!(found.map(|f| f.len()), Ok(1), "{name}");
+    }
+    let plain: &[u8] = include_bytes!("support/progressive.jpg");
+    for (name, bytes) in [
+        ("first scan", with_junk(restarts, &[0xff, 0xd0], 0, 1)),
+        ("every scan", with_junk(restarts, &[0xff, 0xd0], 0, 10)),
+        ("no interval", with_junk(plain, &[0xff, 0xd0], 0, 1)),
+    ] {
+        let found = frames_of("jpeg", &bytes, (5, 120), &config).await;
+        assert_eq!(found, Err(MediaError::Invalid), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_gif_frame_outside_the_screen_is_unsupported() {
     let _raster = RASTER_SLOTS.lock().await;
     let dir = tempfile::tempdir().unwrap();

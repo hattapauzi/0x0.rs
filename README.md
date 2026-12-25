@@ -265,7 +265,7 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 - Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM.
 - Transparent pictures are checked twice, on white and on black. A transparent animation gets half as many samples.
 - **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, GIFs with a frame that reaches outside the picture, files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
-- **Failing** (tried again): damaged files, such as a JPEG with bad or missing data or a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
+- **Failing** (tried again): damaged files, such as most damaged JPEG files or a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
 - **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
 - Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
 - In `reject`, files that are not recognised as pictures or videos (audio such as MP3 included) can still be downloaded, but other sites cannot embed them any more. `detect` and `off` change nothing here.
