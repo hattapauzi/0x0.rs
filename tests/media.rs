@@ -3071,6 +3071,38 @@ async fn an_edit_list_cannot_hide_what_it_shows() {
     assert_colour(found[0].1, RED);
 }
 
+/// ffmpeg indexes nothing past an impossible sample size and lists a shorter video, while a
+/// player goes on: here to the red that follows, with sound beside it.
+#[tokio::test]
+async fn a_damaged_sample_table_does_not_shorten_a_video() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let source = "color=c=blue:s=64x48:r=10:d=20,drawbox=c=red:t=fill:enable='between(t,6,11.9)'";
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        source,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=20",
+    ];
+    args.extend([
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "20", "-bf", "0",
+    ]);
+    args.extend(["-sc_threshold", "0", "-c:a", "aac"]);
+    let mut video = encode("s.mp4", &args);
+    // The picture's table is first: its kind, flags, a shared size and a count, then the sizes.
+    let sizes = find_nth(&video, b"stsz", 0) + 16;
+    video[sizes + 4 * 30] = 0x7f;
+    assert_eq!(
+        frames_of("mp4", &video, (1, 120), &config).await,
+        Err(MediaError::Invalid)
+    );
+}
+
 /// A WebM plays in the order of the file. Clusters dated back would get almost no time on the
 /// sorted clock, and a player still shows them.
 #[tokio::test]
