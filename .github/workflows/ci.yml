@@ -211,6 +211,13 @@ jobs:
           NSFW_MODEL_FILE: ${{ runner.temp }}/nsfw/model.onnx
         run: bash tests/compose.sh
 
+      # After compose.sh, whose image layers it reuses.
+      - name: Run the NSFW contract (real model, server, worker and staff CLI)
+        timeout-minutes: 15
+        env:
+          NSFW_MODEL_FILE: ${{ runner.temp }}/nsfw/model.onnx
+        run: bash tests/nsfw-contract.sh
+
       - name: Verify runtime, media and nsfw images exclude Node and Playwright
         run: |
           set -euo pipefail

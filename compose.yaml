@@ -80,8 +80,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 3g
-    pids_limit: 64
+    mem_limit: ${CLAMAV_MEMORY:-3g}
+    pids_limit: ${CLAMAV_PIDS:-64}
     networks:
       - clamav
     volumes:
@@ -101,14 +101,15 @@ services:
       context: .
       target: media
     restart: unless-stopped
-    # 96 MiB input cap leaves headroom inside the 128 MiB /tmp tmpfs and 512 MiB mem_limit.
+    # MEDIA_TMP must be more than MEDIA_MAX_INPUT_BYTES plus 16 MiB, or it refuses to start;
+    # MEDIA_MEMORY includes it.
     command:
       [
         "media-sandbox",
         "--socket",
         "/run/0x0-media/sandbox.sock",
         "--max-input-bytes",
-        "100663296",
+        "${MEDIA_MAX_INPUT_BYTES:-100663296}",
       ]
     read_only: true
     network_mode: none
@@ -116,11 +117,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
-    pids_limit: 64
-    cpus: 1.0
+    mem_limit: ${MEDIA_MEMORY:-512m}
+    pids_limit: ${MEDIA_PIDS:-64}
+    cpus: ${MEDIA_CPUS:-1.0}
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=128m,uid=10001,gid=10001,mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,size=${MEDIA_TMP:-128m},uid=10001,gid=10001,mode=0700
     volumes:
       - media_ipc:/run/0x0-media
     stop_grace_period: 10s
@@ -256,6 +257,8 @@ services:
       SCAN_NSFW_SCORE_SECONDS:
       SCAN_NSFW_DECODE_SECONDS:
       SCAN_NSFW_DECODERS:
+      # 4 when unset, 1 to 16. Each can put a SCAN_NSFW_MAX_BYTES copy in scratch.
+      SCAN_NSFW_UPLOADS:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
       # 512 MiB when unset, 1 to 9223372036854775807, and never above SCAN_MAX_BYTES.
       PUBLIC_MAX_BYTES:
@@ -288,7 +291,7 @@ services:
       - nsfw_run:/run/0x0-nsfw:ro
       - frames_run:/run/0x0-frames:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1g}
     ports:
       - "127.0.0.1:${PUBLIC_PORT:-8081}:8080"
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
@@ -359,7 +362,7 @@ services:
       - nsfw_run:/run/0x0-nsfw:ro
       - frames_run:/run/0x0-frames:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1g}
     secrets:
       - database_url
     # One object delete can take 30 s.

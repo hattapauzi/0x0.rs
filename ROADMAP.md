@@ -42,13 +42,14 @@ These are grouped by theme. The first item in each group is the one we would dis
 
 - **Abuse reports:** a public contact and report page that feeds a queue for staff. It needs protection against spam, and rules for how long a reporter's details are kept.
 - **Operator text** on the home page and on the page for blocked files, such as terms and an abuse contact.
-- **Review of refused uploads:** staff can release an upload that a check refused by mistake. Today its bytes are deleted at once.
+- **Review of refused uploads:** keep the bytes of a refused upload for a while, so that staff can look before they release it. Today they are deleted at once, and a release (`allow` or `recheck`) only lets the next upload through.
 - **Block lists:** import SHA-256 lists of files to refuse. Matches are exact only.
 - **Matching against databases of known child abuse material**, through a recognised service. It needs legal advice before any code, and it would send data to a third party.
 - **Ignored malware signatures:** an audited list for known false alarms.
 - **Upload rules by file type**, for operators who fight abuse of one format.
 - **NSFW checks for AVIF and HEIC pictures**, with the same requirements as for video formats.
 - **Archive listings for staff**, read inside the sandbox.
+- **Audio files in `reject`:** accept `.m4a` and similar files, with a reliable way to tell them from disguised videos.
 
 **Control for uploaders**
 
@@ -64,7 +65,6 @@ Identical uploads share one link today. The first three items therefore need lin
 - **Private instances:** uploads only with a token.
 - **Several files at once and QR codes** on the upload page.
 - **Ready-made client settings**, such as a ShareX profile and shell helpers.
-- **Larger video previews:** a setting for the size limit, which is 96 MiB today.
 - **Better link previews** for videos shared in chat applications.
 
 **Operations**
