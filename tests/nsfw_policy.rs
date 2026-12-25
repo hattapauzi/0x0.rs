@@ -947,12 +947,13 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     for sql in [
         "UPDATE fhost.payloads SET blocked = true WHERE digest = sha256('blocked')",
         "UPDATE fhost.generations SET state = 'deleting' WHERE digest = sha256('gone')",
-        // Stored bytes count with or without a live link.
+        // Stored bytes count with or without a live link, but a name alone only while its
+        // link is live, as for the job: `by-name` waits for nothing.
         "UPDATE fhost.links SET state = 'expired' WHERE id IN ('never', 'by-name')",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
-    let line = "scored=1 flagged=1 allowed=1 never_scored=4 not_checkable=2 failing=0 blocked=1";
+    let line = "scored=1 flagged=1 allowed=1 never_scored=3 not_checkable=2 failing=0 blocked=1";
     assert_eq!(status(&pool).await, (Some(0), counts(line)));
 
     // Waiting for more than a day fails the command; not checkable does not, when

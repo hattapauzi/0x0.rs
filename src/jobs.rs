@@ -400,11 +400,21 @@ impl Lease {
     }
 
     pub async fn complete(self) -> Result<(), JobError> {
-        self.update(
+        self.complete_in(&self.pool).await
+    }
+
+    /// [`Lease::complete`] on `executor`, such as a transaction from [`Lease::begin`].
+    async fn complete_in(&self, executor: impl PgExecutor<'_>) -> Result<(), JobError> {
+        let sql = fenced(
             "state = 'succeeded', failure = NULL, finished_at = clock_timestamp(),
              lease_token = NULL, lease_until = NULL",
-        )
-        .await
+        );
+        let changed = sqlx::query(&sql)
+            .bind(self.id)
+            .bind(self.token)
+            .execute(executor)
+            .await?;
+        owned(changed.rows_affected())
     }
 
     /// Back to pending now with a full set of attempts, for work left to do.

@@ -16,7 +16,7 @@ use super::{Failure, JobError, JobKind, Lease, claim, postpone, schedule_due, sw
 use crate::{
     catalog::{
         Catalog, Deletion, DuePhase, Error, Pace, Reclaimed, Rescan, ScorePhase, Stop, attribution,
-        nsfw::Mode,
+        nsfw::{self, Mode},
     },
     staff::sessions,
 };
@@ -48,6 +48,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How a run that kept its lease ended.
 enum End {
     Done,
+    /// Done, unless the NSFW policy is no longer the one of `revision`: then again.
+    /// `results`: the run got some.
+    Scored {
+        revision: Option<i32>,
+        results: bool,
+    },
     Again,
     /// Asked to stop with work left.
     Stopped,
@@ -95,10 +101,26 @@ impl Maintenance {
     pub async fn work_within(&self, drain: bool, run: Duration, scans: Duration) -> bool {
         let began = Instant::now();
         // Scoring can take hours, so it has a lane of its own and holds up no other kind.
-        let (others, scoring) = tokio::join!(
-            self.lane(false, drain, run, (began, scans)),
-            self.lane(true, drain, run, (began, scans)),
-        );
+        let (scored, mut scoring_ended) = watch::channel(false);
+        let scoring = async {
+            let clean = self.lane(true, drain, run, (began, scans)).await;
+            scored.send_replace(true);
+            clean
+        };
+        // A drain goes on serving the other kinds while it scores: no timer starts another
+        // process until this one has ended.
+        let others = async {
+            let mut clean = true;
+            loop {
+                let last = !drain || *scoring_ended.borrow();
+                clean &= self.lane(false, drain, run, (began, scans)).await;
+                if last || self.stopping() {
+                    return clean;
+                }
+                let _ = timeout(WORKER_POLL, scoring_ended.wait_for(|ended| *ended)).await;
+            }
+        };
+        let (others, scoring) = tokio::join!(others, scoring);
         others && scoring
     }
 
@@ -190,6 +212,9 @@ impl Maintenance {
                 lease.complete().await?;
                 return Ok(Ran::Done(kind));
             }
+            Ok(End::Scored { revision, results }) => {
+                return self.complete_scoring(lease, revision, results).await;
+            }
             Ok(End::Again) => {
                 lease.again().await?;
                 return Ok(Ran::Again(kind));
@@ -204,6 +229,32 @@ impl Maintenance {
         };
         lease.fail(failure).await?;
         Ok(Ran::Failed(kind))
+    }
+
+    /// Completes the `nsfw` job only while the policy it worked under is the newest: a
+    /// `policy apply` that finds the job running queues nothing.
+    async fn complete_scoring(
+        &self,
+        lease: Lease,
+        revision: Option<i32>,
+        results: bool,
+    ) -> Result<Ran, JobError> {
+        let mut tx = lease.begin().await?;
+        let now = nsfw::locked_revision(&mut tx)
+            .await
+            .map_err(|_| JobError::Unavailable)?;
+        if now == revision {
+            lease.complete_in(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(Ran::Done(JobKind::Nsfw));
+        }
+        // Ends the lock on the job row, which the next two take.
+        tx.rollback().await?;
+        if results {
+            lease.progressed().await?;
+        }
+        lease.again().await?;
+        Ok(Ran::Again(JobKind::Nsfw))
     }
 
     async fn batches(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
@@ -447,12 +498,17 @@ impl Maintenance {
     }
 
     /// Blocks what stored scores show under `reject`, then scores what is due: files with no
-    /// current score newest first, then retries.
+    /// current score newest first, then retries, then the newest again while uploads keep
+    /// arriving.
     async fn scores(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
         let unavailable = |_| JobError::Unavailable;
         let policy = self.catalog.nsfw_policy().await.map_err(unavailable)?;
+        let revision = policy.map(|policy| policy.revision);
         let Some(policy) = policy.filter(|policy| policy.mode != Mode::Off) else {
-            return Ok(End::Done);
+            return Ok(End::Scored {
+                revision,
+                results: false,
+            });
         };
         let pace = Pace {
             lease,
@@ -464,6 +520,9 @@ impl Maintenance {
             Mode::Reject => &[ScorePhase::Flagged, ScorePhase::New, ScorePhase::Retry],
             _ => &[ScorePhase::New, ScorePhase::Retry],
         };
+        // Without this, every upload would cost a walk of everything stored.
+        let whole = self.catalog.whole_walk_due(policy.revision).await;
+        let whole = whole.map_err(unavailable)?;
         let mut model = String::new();
         let mut attempted = false;
         let mut results = false;
@@ -471,10 +530,16 @@ impl Maintenance {
         // Frames that could not be taken, of pictures and of videos.
         let mut undecoded = [0; 2];
         let mut unfit = false;
-        // What the pass has come to, so that the look back below cannot go round forever.
+        // What the run has come to, so that looking again cannot go round for ever.
         let mut seen = HashSet::new();
-        for &phase in phases {
-            if phase == ScorePhase::New {
+        for round in 0.. {
+            // After the lists, the newest once more: uploads during the run found this job
+            // running and queued nothing.
+            let (phase, again) = match phases.get(round) {
+                Some(&phase) => (phase, false),
+                None => (ScorePhase::New, true),
+            };
+            if phase == ScorePhase::New && !again {
                 let Some((scorer, _)) = self.catalog.scoring() else {
                     tracing::warn!("NSFW scoring is on, and this worker has no scorer socket");
                     return Ok(End::Failed(Failure::Scorer));
@@ -489,8 +554,9 @@ impl Maintenance {
                     return Ok(End::Failed(Failure::Storage));
                 }
             }
+            let mut found = false;
             let mut after = None;
-            loop {
+            while !phase.given_up(undecoded) {
                 let (due, next) = self
                     .catalog
                     .due_scores(policy, &model, phase, after.as_ref(), PAGE)
@@ -501,7 +567,8 @@ impl Maintenance {
                     return Ok(End::Stopped);
                 }
                 lease.renew().await?;
-                for digest in due {
+                let nothing = due.iter().all(|(digest, _)| seen.contains(digest));
+                for (digest, video) in due {
                     if self.stopping() {
                         return Ok(End::Stopped);
                     }
@@ -517,7 +584,14 @@ impl Maintenance {
                         results = true;
                         continue;
                     }
-                    seen.insert(digest);
+                    if phase.given_up(undecoded) {
+                        break;
+                    }
+                    let new = seen.insert(digest);
+                    if (again && !new) || nsfw::skips_video(video, undecoded) {
+                        continue;
+                    }
+                    found = true;
                     match self
                         .catalog
                         .rescore(digest, &mut undecoded, &mut unfit, pace)
@@ -544,30 +618,21 @@ impl Maintenance {
                     }
                 }
                 match next {
-                    Some(next) => after = Some(next),
-                    None => break,
+                    // Unless this run reads the whole list, a page with nothing due ends it.
+                    Some(next) if phase != ScorePhase::New || (whole && !again) || !nothing => {
+                        after = Some(next);
+                    }
+                    _ => break,
                 }
+            }
+            if again && !found {
+                break;
             }
         }
         if unfit {
             return Ok(End::Failed(Failure::Scorer));
         }
-        // A `policy apply` or an upload during the pass found this job running and queued
-        // nothing.
-        let now = self.catalog.nsfw_policy().await.map_err(unavailable)?;
-        if now.map(|now| now.revision) != Some(policy.revision) {
-            return Ok(End::Again);
-        }
-        let (newest, _) = self
-            .catalog
-            .due_scores(policy, &model, ScorePhase::New, None, PAGE)
-            .await
-            .map_err(unavailable)?;
-        Ok(if newest.iter().any(|digest| !seen.contains(digest)) {
-            End::Again
-        } else {
-            End::Done
-        })
+        Ok(End::Scored { revision, results })
     }
 
     /// The server's marker, then a sample of the known files: the sample also covers a server

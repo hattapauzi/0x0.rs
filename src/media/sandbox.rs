@@ -1937,7 +1937,8 @@ async fn call_sidecar(
 
 /// The frames request is the usual header, then the sampling and the time limit in ms. The
 /// sidecar accepts it before the video is sent, then answers one record per frame and an
-/// empty one at the end. A failure is an empty record with its status.
+/// empty one at the end. A failure is an empty record with its status. Once the sidecar has
+/// accepted, its going away or giving up is put down to the video.
 async fn sidecar_frames(
     socket: &Path,
     format: VideoFormat,
@@ -1945,10 +1946,8 @@ async fn sidecar_frames(
     input: &mut Scratch,
     config: &SandboxConfig,
 ) -> Result<Vec<Sampled>, MediaError> {
-    // The job itself, after up to one job timeout to send the video.
-    let deadline = config.frames_timeout.saturating_add(config.timeout);
-    let work = async {
-        let size = input_size(input, config.max_input_bytes).await?;
+    let size = input_size(input, config.max_input_bytes).await?;
+    let accepted = async {
         let mut stream = UnixStream::connect(socket)
             .await
             .map_err(|_| MediaError::SandboxUnavailable)?;
@@ -1962,11 +1961,19 @@ async fn sidecar_frames(
             .await
             .map_err(|_| MediaError::SandboxUnavailable)?;
         match read_reply_header(&mut stream).await? {
-            (STATUS_OK, 0) => {}
+            (STATUS_OK, 0) => Ok(stream),
             // A sidecar from before this operation calls it invalid.
-            (STATUS_INVALID, _) => return Err(MediaError::SandboxUnavailable),
-            (status, _) => return Err(status_error(status)),
+            (STATUS_INVALID, _) => Err(MediaError::SandboxUnavailable),
+            (status, _) => Err(status_error(status)),
         }
+    };
+    let mut stream = timeout(config.timeout, accepted)
+        .await
+        .unwrap_or(Err(MediaError::SandboxUnavailable))?;
+
+    // The job itself, after up to one job timeout to send the video.
+    let deadline = config.frames_timeout.saturating_add(config.timeout);
+    let work = async {
         send_input(&mut stream, input, size).await?;
 
         let mut frames = Vec::new();
@@ -1985,9 +1992,11 @@ async fn sidecar_frames(
         }
     };
 
-    timeout(deadline, work)
-        .await
-        .unwrap_or(Err(MediaError::Timeout))
+    match timeout(deadline, work).await {
+        Ok(Err(MediaError::SandboxUnavailable)) => Err(MediaError::Invalid),
+        Ok(done) => done,
+        Err(_) => Err(MediaError::Timeout),
+    }
 }
 
 async fn input_size(input: &mut Scratch, max_bytes: u64) -> Result<u64, MediaError> {
@@ -2864,6 +2873,48 @@ mod tests {
             ask(b"video", 1, &config).await.err(),
             Some(MediaError::SandboxUnavailable)
         );
+    }
+
+    /// What the client makes of a sidecar that reads the request, sends `replies` and, with
+    /// `hangs`, holds the connection.
+    async fn asked(replies: &'static [u8], hangs: bool) -> Option<MediaError> {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 28];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(replies).await.unwrap();
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+        });
+        let config = SandboxConfig {
+            socket: Some(socket),
+            scratch_dir: dir.path().to_path_buf(),
+            timeout: Duration::from_millis(200),
+            frames_timeout: Duration::from_secs(2),
+            ..SandboxConfig::default()
+        };
+        ask(b"video", 1, &config).await.err()
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_answers_for_the_video_only_once_it_has_taken_it() {
+        // Gone, or unable to go on, before it took the video: that says nothing about it.
+        for replies in [b"".as_slice(), b"0X0R\x04\0\0\0\0"] {
+            let before = asked(replies, false).await;
+            assert_eq!(before, Some(MediaError::SandboxUnavailable));
+        }
+        assert_eq!(asked(b"", true).await, Some(MediaError::SandboxUnavailable));
+        // Afterwards the video did it.
+        for replies in [
+            b"0X0R\0\0\0\0\0".as_slice(),
+            b"0X0R\0\0\0\0\x000X0R\x04\0\0\0\0",
+        ] {
+            assert_eq!(asked(replies, false).await, Some(MediaError::Invalid));
+        }
     }
 
     #[test]

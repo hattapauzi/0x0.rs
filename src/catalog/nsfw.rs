@@ -115,6 +115,14 @@ async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> 
     .await?)
 }
 
+/// The newest revision, which stays the newest until `tx` ends.
+pub(crate) async fn locked_revision(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<i32>, Error> {
+    scan::lock_policy_tx(tx).await?;
+    Ok(newest(&mut **tx).await?.map(|policy| policy.revision))
+}
+
 /// Adds `rule` unless it is already in force; no policy at all means off. The caller
 /// holds the policy lock exclusively.
 pub(super) async fn apply_tx(
@@ -214,7 +222,8 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              SELECT digest, max(lifted_at) AS at FROM fhost.restrictions
              WHERE scope = 'digest' AND lifted_at IS NOT NULL GROUP BY digest),
          named AS (
-             SELECT DISTINCT digest FROM fhost.links WHERE fhost.is_media(NULL, extension)),
+             SELECT DISTINCT digest FROM fhost.links
+             WHERE state = 'active' AND fhost.is_media(NULL, extension)),
          files AS (
              SELECT CASE
                      WHEN p.blocked THEN 'blocked'
@@ -413,6 +422,24 @@ const DEFER: Duration = Duration::from_secs(5 * 60);
 /// A run stops trying after this many files of one sort whose frames could not be taken.
 const UNDECODED: u32 = 3;
 
+impl ScorePhase {
+    /// Whether a run whose pictures and videos could not be decoded this often should end
+    /// its walk of this list.
+    pub(crate) fn given_up(self, undecoded: [u32; 2]) -> bool {
+        self != Self::Flagged && undecoded.iter().all(|count| *count >= UNDECODED)
+    }
+}
+
+/// Whether to pass over a file that the page calls a video, before any work on it.
+pub(crate) fn skips_video(video: bool, undecoded: [u32; 2]) -> bool {
+    video && undecoded[1] >= UNDECODED
+}
+
+/// Whether some copy of `g`'s bytes was inspected and found to be a video that is scored.
+const VIDEO: &str = "EXISTS (SELECT 1 FROM fhost.generations c
+    JOIN fhost.generation_facts f ON f.generation = c.generation
+    WHERE c.digest = g.digest AND f.byte_class IN ('mp4', 'webm'))";
+
 /// Whether the job may score the stored file `p`, `g`, `m` now; `$1` to `$4` are the model,
 /// the sampling and the policy revision. A file is media by the rule publishing uses, and
 /// its malware state is the one publishing asks for. The lease is not looked at.
@@ -466,14 +493,15 @@ pub(crate) struct ScoreCursor {
     digest: Vec<u8>,
 }
 
-/// One page of a list.
-type Due = (Vec<[u8; 32]>, Option<ScoreCursor>);
+/// One page of a list: each due file and whether its facts say video, and where the next
+/// page starts.
+type Due = (Vec<([u8; 32], bool)>, Option<ScoreCursor>);
 
 /// The page size is written into the text, as for scans.
 fn page_query(phase: ScorePhase, limit: u32) -> String {
     match phase {
         ScorePhase::Flagged => format!(
-            "SELECT s.digest, s.score::text, {FLAGGED}
+            "SELECT s.digest, s.score::text, CASE WHEN {FLAGGED} THEN false END
              FROM (SELECT * FROM fhost.media_scores
                    WHERE score IS NOT NULL AND allowed_at IS NULL
                        AND (score, digest) > ($1::real, $2)
@@ -482,9 +510,10 @@ fn page_query(phase: ScorePhase, limit: u32) -> String {
         ),
         // Every stored file is read, as none needs a row: a page at a time, along its index.
         ScorePhase::New => format!(
-            "SELECT g.digest, g.lease_until::text, coalesce(
+            "SELECT g.digest, g.lease_until::text, CASE WHEN
                      m.failure IS NULL AND m.next_at IS NULL
-                     AND (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}, false)
+                     AND (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}
+                     THEN {VIDEO} END
              FROM (SELECT digest, generation, state, lease_until FROM fhost.generations
                    WHERE state = 'present' AND (lease_until, digest) < ($5::timestamptz, $6)
                    ORDER BY lease_until DESC, digest DESC LIMIT {limit}) g
@@ -493,8 +522,9 @@ fn page_query(phase: ScorePhase, limit: u32) -> String {
              ORDER BY g.lease_until DESC, g.digest DESC"
         ),
         ScorePhase::Retry => format!(
-            "SELECT m.digest, f.at::text, coalesce(
-                     (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}, false)
+            "SELECT m.digest, f.at::text, CASE WHEN
+                     (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}
+                     THEN {VIDEO} END
              FROM (SELECT digest, coalesce(next_at, '-infinity'::timestamptz) AS at
                    FROM fhost.media_scores
                    WHERE (failure IS NOT NULL OR next_at IS NOT NULL)
@@ -549,8 +579,8 @@ async fn judge(
         }
         _ => return Err(Unjudged::File(ScoreFailure::Unsupported)),
     };
-    // shortcut: a file skipped here still costs a lease and a head read in every run; tell
-    // videos apart in the page query if a backlog behind a dead sidecar makes that show.
+    // shortcut: a file skipped here still costs a lease and a head read in every run. The page
+    // query names videos by their facts, so only those without any still pay that.
     if skip[usize::from(video)] {
         return Err(Unjudged::Undecoded { video, down: false });
     }
@@ -587,7 +617,10 @@ async fn judge(
     let sampled = sampled.map_err(|error| match error {
         MediaError::Busy => Unjudged::Undecoded { video, down: false },
         MediaError::SandboxUnavailable => Unjudged::Undecoded { video, down: true },
-        MediaError::Invalid | MediaError::Timeout => Unjudged::File(ScoreFailure::Decoder),
+        // `Unavailable` is the decoder giving up: storage is not to blame.
+        MediaError::Invalid | MediaError::Timeout | MediaError::Unavailable => {
+            Unjudged::File(ScoreFailure::Decoder)
+        }
         MediaError::TooLarge => Unjudged::File(ScoreFailure::Limit),
         MediaError::Unsupported => Unjudged::File(ScoreFailure::Unsupported),
         _ => storage(),
@@ -655,7 +688,25 @@ impl Catalog {
         });
     }
 
-    /// The files of one page of `phase` that are due, and where the next page starts.
+    /// Whether an `nsfw` job has still to read every page of the newest-first list: none
+    /// queued in this clock hour (the schedule's) and since `revision` came in has
+    /// succeeded.
+    pub(crate) async fn whole_walk_due(&self, revision: i32) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM fhost.jobs j, fhost.nsfw_policies p
+                 WHERE p.revision = $1 AND j.kind = 'nsfw' AND j.state = 'succeeded'
+                     AND j.created_at > p.activated_at
+                     AND j.created_at
+                         >= to_timestamp(floor(extract(epoch FROM clock_timestamp()) / $2) * $2))",
+        )
+        .bind(revision)
+        .bind(JobKind::Nsfw.cadence().as_secs() as i64)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Reads one page of `phase`.
     pub(crate) async fn due_scores(
         &self,
         policy: Policy,
@@ -682,19 +733,21 @@ impl Catalog {
                 .bind(policy.sampling.max_frames as i32)
                 .bind(policy.revision);
         }
-        let rows: Vec<(Vec<u8>, String, bool)> =
+        // The last column is null for a file that is not due, else whether it is a video.
+        let rows: Vec<(Vec<u8>, String, Option<bool>)> =
             query.bind(key).bind(digest).fetch_all(&self.pool).await?;
         let full = rows.len() == limit as usize;
         let mut due = Vec::new();
         let mut last = None;
-        for (digest, key, is_due) in rows {
-            if is_due {
-                due.push(
+        for (digest, key, video) in rows {
+            if let Some(video) = video {
+                due.push((
                     digest
                         .as_slice()
                         .try_into()
                         .map_err(|_| Error::Unavailable)?,
-                );
+                    video,
+                ));
             }
             last = Some(ScoreCursor { key, digest });
         }

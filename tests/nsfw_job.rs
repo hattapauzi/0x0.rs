@@ -5,6 +5,7 @@ mod support;
 
 use std::{
     io::Cursor,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -19,7 +20,7 @@ use support::replica::{Site, database_url};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UnixListener},
+    net::{TcpStream, UnixListener, UnixStream},
     sync::watch,
     time::{sleep, timeout},
 };
@@ -849,30 +850,32 @@ async fn a_policy_change_during_a_pass_gets_another_pass(pool: PgPool) {
     reject(&pool).await;
     library.fake.go.send(()).unwrap();
     assert_eq!(finished(running).await, Ran::Again(JobKind::Nsfw));
+    // The run got somewhere: `maintenance status` says it is working, not stuck.
+    let progressed = "progress_at >= (SELECT max(scored_at) FROM fhost.media_scores)
+         FROM fhost.jobs";
+    assert!(truth(&pool, progressed).await);
     let next = timeout(SLOW, maintenance(&library).run_one()).await;
     assert_eq!(next.unwrap().unwrap(), DONE);
     assert!(nsfw_blocked(&pool, &flagged).await);
 }
 
+/// Each upload arrives while the one before it is in the scorer, and finds the job running.
 #[sqlx::test]
-async fn an_upload_during_a_pass_is_scored_by_it(pool: PgPool) {
+async fn uploads_during_a_pass_are_scored_by_it(pool: PgPool) {
     let library = library(&pool).await;
     publish(&library.catalog, &picture(10, 0, 1), ".png").await;
     detect(&pool).await;
 
     let running = passing(maintenance(&library));
-    library.fake.shown(1).await;
-    publish(&library.catalog, &picture(20, 0, 0), ".png").await;
+    for (shown, red) in [(1, 20), (2, 30), (3, 40)] {
+        library.fake.shown(shown).await;
+        publish(&library.catalog, &picture(red, 0, 1), ".png").await;
+        library.fake.go.send(()).unwrap();
+    }
+    library.fake.shown(4).await;
     library.fake.go.send(()).unwrap();
-    assert_eq!(finished(running).await, Ran::Again(JobKind::Nsfw));
-    assert_eq!(
-        timeout(SLOW, maintenance(&library).run_one())
-            .await
-            .unwrap()
-            .unwrap(),
-        DONE
-    );
-    assert_eq!(library.fake.seen(), [10, 20]);
+    assert_eq!(finished(running).await, DONE);
+    assert_eq!(library.fake.seen(), [10, 20, 30, 40]);
 }
 
 #[sqlx::test]
@@ -910,11 +913,11 @@ async fn a_decoder_that_is_down_holds_up_no_other_file(pool: PgPool) {
     assert_eq!(pass(&library).await, DONE);
 }
 
-/// Videos that take the sidecar down come back after their wait, and must not use up the
-/// run's tries again before the others had one.
-#[sqlx::test]
-async fn videos_that_kill_the_decoder_do_not_starve_the_others(pool: PgPool) {
-    let mut library = library(&pool).await;
+/// Frames from a fake sidecar that reads the request, then does what `answer` says.
+fn with_sidecar<F: Future<Output = ()> + Send>(
+    library: &mut Library,
+    answer: impl Fn(UnixStream) -> F + Send + 'static,
+) {
     let socket = library.fake.dir.path().join("frames.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move {
@@ -922,32 +925,271 @@ async fn videos_that_kill_the_decoder_do_not_starve_the_others(pool: PgPool) {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 28];
             stream.read_exact(&mut request).await.unwrap();
-            stream.write_all(b"0X0R\0\0\0\0\0").await.unwrap();
-            let mut input = video(0);
-            stream.read_exact(&mut input).await.unwrap();
-            // The first one is found invalid; the others end the connection.
-            if input == video(0) {
-                stream.write_all(b"0X0R\x01\0\0\0\0").await.unwrap();
-            }
+            answer(stream).await;
         }
     });
-    let scorer = Scorer::new(library.fake.socket.clone(), Duration::from_secs(1));
     let config = sandbox(library.fake.dir.path(), Some(socket));
-    library.catalog = library.catalog.with_scorer(scorer, config);
+    with_config(library, config);
+}
+
+fn with_config(library: &mut Library, config: SandboxConfig) {
+    let scorer = Scorer::new(library.fake.socket.clone(), Duration::from_secs(1));
+    library.catalog = library.catalog.clone().with_scorer(scorer, config);
+}
+
+/// A sidecar that dies on a video it has taken leaves that video's failure, so that none
+/// is tried for ever and none stops another.
+#[sqlx::test]
+async fn videos_that_kill_the_decoder_do_not_starve_the_others(pool: PgPool) {
+    let mut library = library(&pool).await;
+    with_sidecar(&mut library, async |mut stream| {
+        stream.write_all(b"0X0R\0\0\0\0\0").await.unwrap();
+        let mut input = video(0);
+        stream.read_exact(&mut input).await.unwrap();
+        // The first is told that the job cannot go on; the others find the connection closed.
+        if input == video(0) {
+            stream.write_all(b"0X0R\x04\0\0\0\0").await.unwrap();
+        }
+    });
     for n in 0..4 {
         publish(&library.catalog, &video(n), ".mp4").await;
     }
     detect(&pool).await;
 
+    assert_eq!(pass(&library).await, DONE);
+    for n in 0..4 {
+        let holds = "failure = 'decoder' AND failures = 1 AND next_at > clock_timestamp()";
+        assert!(row(&pool, &video(n), holds).await, "{n}");
+    }
+}
+
+#[sqlx::test]
+async fn a_video_the_decoder_never_took_is_nobodys_failure(pool: PgPool) {
+    let mut library = library(&pool).await;
+    with_sidecar(&mut library, async |stream| drop(stream));
+    publish(&library.catalog, &video(0), ".mp4").await;
+    detect(&pool).await;
+
     assert_eq!(pass(&library).await, FAILED);
-    assert!(!row(&pool, &video(0), "failure IS NOT NULL").await);
+    assert_eq!(job_failure(&pool).await.as_deref(), Some("scorer"));
+    let holds = "failure IS NULL AND lease_token IS NULL AND next_at > clock_timestamp()";
+    assert!(row(&pool, &video(0), holds).await);
+}
+
+/// What upload inspection records and `publish` here does not.
+async fn inspected(pool: &PgPool, bytes: &[u8], class: &str) {
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts (generation, revision, byte_kind, byte_class)
+         SELECT generation, 1, 'binary', $2 FROM fhost.generations WHERE digest = $1",
+    )
+    .bind(sha(bytes))
+    .bind(class)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Pictures, then newer videos that inspection saw.
+async fn pictures_behind_videos(library: &Library, pictures: u8, videos: u8) {
+    for red in 0..pictures {
+        publish(&library.catalog, &picture(red, 0, 0), ".png").await;
+    }
+    for n in 0..videos {
+        publish(&library.catalog, &video(n), ".mp4").await;
+        inspected(&library.pool, &video(n), "mp4").await;
+    }
+}
+
+#[sqlx::test]
+async fn a_sidecar_outage_over_many_videos_costs_each_run_only_a_few(pool: PgPool) {
+    let library = library(&pool).await;
+    pictures_behind_videos(&library, 2, 20).await;
+    detect(&pool).await;
+
+    // Three videos are tried; the others are passed over before any work on them.
+    assert_eq!(pass(&library).await, FAILED);
+    assert_eq!(rows(&pool).await, 3 + 2);
+    assert_eq!(library.fake.seen(), [1, 0]);
+    assert_eq!(pass(&library).await, FAILED);
+    assert_eq!(rows(&pool).await, 6 + 2);
+}
+
+#[sqlx::test]
+async fn with_both_decoders_down_a_run_ends_early(pool: PgPool) {
+    let mut library = library(&pool).await;
+    let config = SandboxConfig {
+        decode_bin: Some("/nonexistent".into()),
+        ..sandbox(library.fake.dir.path(), None)
+    };
+    with_config(&mut library, config);
+    pictures_behind_videos(&library, 10, 10).await;
+    detect(&pool).await;
+
+    assert_eq!(pass(&library).await, FAILED);
+    assert_eq!(rows(&pool).await, 3 + 3);
+}
+
+#[sqlx::test]
+async fn a_decoder_that_breaks_is_not_taken_for_broken_storage(pool: PgPool) {
+    let mut library = library(&pool).await;
+    // A worker that exits as `decode-raster` does when it cannot go on.
+    let decoder = library.fake.dir.path().join("decoder");
+    std::fs::write(&decoder, "#!/bin/sh\nexit 13\n").unwrap();
+    std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = SandboxConfig {
+        decode_bin: Some(decoder),
+        ..sandbox(library.fake.dir.path(), None)
+    };
+    with_config(&mut library, config);
+    publish(&library.catalog, &picture(10, 0, 0), ".png").await;
+    detect(&pool).await;
+
+    assert_eq!(pass(&library).await, DONE);
+    assert!(row(&pool, &picture(10, 0, 0), "failure = 'decoder'").await);
+}
+
+/// The job again, with the history of those before it.
+async fn next_pass(library: &Library) -> Ran {
+    jobs::enqueue(&library.pool, JobKind::Nsfw).await.unwrap();
+    let ran = timeout(SLOW, maintenance(library).run_one()).await;
+    ran.unwrap().unwrap()
+}
+
+/// Once a run has read every page in this hour, later ones stop at the first with nothing due.
+/// A page of nothing due lies between the newest upload and the picture behind.
+#[sqlx::test]
+async fn one_run_an_hour_reads_every_page(pool: PgPool) {
+    let library = library(&pool).await;
+    let behind = picture(10, 0, 0);
+    publish(&library.catalog, &behind, ".png").await;
+    detect(&pool).await;
+    for statement in [
+        "CREATE TABLE public.seed AS
+         SELECT sha256(n::text::bytea) AS digest, gen_random_uuid() AS generation
+         FROM generate_series(1, 2500) n",
+        "INSERT INTO fhost.generations
+             (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+         SELECT generation, 'private/' || generation, 'ordinary', 'present', generation,
+             clock_timestamp(), digest, 1 FROM seed",
+        "INSERT INTO fhost.payloads (digest, subject_id, size, kind, generation)
+         SELECT digest, gen_random_uuid(), 1, 'binary', generation FROM seed",
+        // The published picture is the oldest.
+        "UPDATE fhost.generations SET lease_until = '2000-01-01'
+         WHERE digest NOT IN (SELECT digest FROM seed)",
+    ] {
+        sql(&pool, statement).await;
+    }
+    // The storage check samples stored files.
+    let keys: Vec<String> = sqlx::query_scalar("SELECT 'private/' || generation FROM public.seed")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for key in keys {
+        std::fs::write(library.root.path().join(key), b"x").unwrap();
+    }
+    let due_again = "DELETE FROM fhost.media_scores";
+
+    assert_eq!(pass(&library).await, DONE);
+    assert_eq!(library.fake.seen(), [10]);
+    // Moved within the hour, so that the test can run across the turn of one.
     sql(
         &pool,
-        "UPDATE fhost.media_scores SET next_at = next_at - interval '1 hour'",
+        "UPDATE fhost.jobs SET created_at = clock_timestamp() + interval '1 minute'",
     )
     .await;
-    assert_eq!(pass(&library).await, FAILED);
-    assert!(row(&pool, &video(0), "failure = 'decoder'").await);
+    sql(&pool, due_again).await;
+    publish(&library.catalog, &picture(20, 0, 0), ".png").await;
+    assert_eq!(next_pass(&library).await, DONE);
+    assert_eq!(library.fake.seen(), [10, 20]);
+
+    // The next hour's run reads on.
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET created_at = clock_timestamp() - interval '2 hours'",
+    )
+    .await;
+    assert_eq!(next_pass(&library).await, DONE);
+    assert_eq!(library.fake.seen(), [10, 20, 10]);
+
+    // So does the first under a new policy.
+    sql(&pool, due_again).await;
+    policy(&pool, rule(nsfw::Mode::Detect, 0.7)).await;
+    assert_eq!(next_pass(&library).await, DONE);
+    assert_eq!(library.fake.seen(), [10, 20, 10, 20, 10]);
+}
+
+/// The apply commits after the pass has read everything and before the job is complete.
+#[sqlx::test]
+async fn a_policy_applied_as_the_job_ends_is_not_lost(pool: PgPool) {
+    let library = library(&pool).await;
+    detect(&pool).await;
+    let mut applying = pool.begin().await.unwrap();
+    // The lock and the row of `policy apply`.
+    for statement in [
+        "SELECT pg_advisory_xact_lock(7418293105912350)",
+        "INSERT INTO fhost.nsfw_policies (mode, threshold, frame_seconds, max_frames, max_bytes)
+         VALUES ('reject', 0.8, 5, 120, 4000)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *applying)
+            .await
+            .unwrap();
+    }
+    let running = passing(maintenance(&library));
+    timeout(SLOW, async {
+        let waits = "EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+             WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)";
+        while !running.is_finished() && !truth(&pool, waits).await {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    applying.commit().await.unwrap();
+    assert_eq!(finished(running).await, Ran::Again(JobKind::Nsfw));
+}
+
+/// A timer's drain does not start again while it runs, so the other kinds are still served.
+#[sqlx::test]
+async fn a_drain_runs_other_jobs_while_it_scores(pool: PgPool) {
+    let library = library(&pool).await;
+    publish(&library.catalog, &picture(10, 0, 1), ".png").await;
+    detect(&pool).await;
+    due_job(&pool).await;
+    let worker = maintenance(&library);
+    let others = async {
+        library.fake.shown(1).await;
+        sleep(Duration::from_millis(500)).await;
+        jobs::enqueue(&pool, JobKind::Bans).await.unwrap();
+        let done = "state = 'succeeded' FROM fhost.jobs WHERE kind = 'bans'";
+        let served = timeout(Duration::from_secs(20), async {
+            while !truth(&pool, done).await {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        library.fake.go.send(()).unwrap();
+        served.expect("the bans job waited for the scoring");
+    };
+    let (clean, ()) = timeout(SLOW, async { tokio::join!(worker.work(true), others) })
+        .await
+        .unwrap();
+    assert!(clean);
+    assert!(truth(&pool, "bool_and(state = 'succeeded') FROM fhost.jobs").await);
+}
+
+/// The report counts what the job takes: a name counts while its link is active.
+#[sqlx::test]
+async fn the_report_does_not_wait_for_what_the_job_does_not_take(pool: PgPool) {
+    let library = library(&pool).await;
+    publish(&library.catalog, b"text under a picture's name", ".png").await;
+    detect(&pool).await;
+    let waiting = async || nsfw::coverage(&pool).await.unwrap().unwrap().never_scored;
+    assert_eq!(waiting().await, 1);
+    sql(&pool, "UPDATE fhost.links SET state = 'expired'").await;
+    assert_eq!(waiting().await, 0);
+    assert_eq!(pass(&library).await, DONE);
+    assert_eq!(rows(&pool).await, 0);
 }
 
 #[sqlx::test]
