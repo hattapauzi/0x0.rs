@@ -66,6 +66,9 @@ pub struct Cli {
     /// times the number of files scored at once.
     #[arg(long, global = true)]
     scan_nsfw_score_seconds: Option<u32>,
+    /// Seconds to take the frames of one file for NSFW scoring, 5 to 600, default 120.
+    #[arg(long, global = true)]
+    scan_nsfw_decode_seconds: Option<u32>,
     #[arg(long, global = true)]
     access_trusted_proxies: Option<String>,
     #[arg(long, global = true)]
@@ -170,6 +173,11 @@ pub enum Command {
         format: String,
         #[arg(long)]
         input: PathBuf,
+        /// With `--max-frames`, write frames for the NSFW scorer instead of the dimensions.
+        #[arg(long, requires = "max_frames", value_parser = clap::value_parser!(u32).range(1..))]
+        frame_seconds: Option<u32>,
+        #[arg(long, requires = "frame_seconds", value_parser = clap::value_parser!(u32).range(1..=600))]
+        max_frames: Option<u32>,
     },
     /// Internal diagnostic probe verifying per-job Landlock ruleset enforcement.
     #[command(hide = true)]
@@ -472,6 +480,11 @@ pub struct Settings {
         expect(dead_code, reason = "the scorer's caller passes it on")
     )]
     pub scan_nsfw_per_frame: Duration,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the frame decoder's caller passes it on")
+    )]
+    pub scan_nsfw_decode: Duration,
     pub expired_link_days: u32,
 }
 
@@ -530,6 +543,7 @@ struct ScanFileConfig {
     virus: Option<String>,
     rescan_days: Option<u32>,
     nsfw_score_seconds: Option<u32>,
+    nsfw_decode_seconds: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -673,6 +687,7 @@ impl Settings {
             })
             .transpose()?;
         let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
+        let scan_nsfw_decode = load_scan_nsfw_decode(cli, &file.scan, &lookup)?;
         let scan_clamd_socket = cli
             .scan_clamd_socket
             .clone()
@@ -704,6 +719,7 @@ impl Settings {
             scan_clamd_socket,
             scan_max_bytes,
             scan_nsfw_per_frame,
+            scan_nsfw_decode,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
@@ -742,6 +758,25 @@ fn load_scan_nsfw_per_frame(
         GUIDANCE,
     )?;
     if !(1..=300).contains(&seconds) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(Duration::from_secs(seconds.into()))
+}
+
+fn load_scan_nsfw_decode(
+    cli: &Cli,
+    file: &ScanFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Duration, ConfigError> {
+    const GUIDANCE: &str = "scan: SCAN_NSFW_DECODE_SECONDS must be between 5 and 600";
+    let seconds = access::number(
+        cli.scan_nsfw_decode_seconds,
+        lookup("SCAN_NSFW_DECODE_SECONDS"),
+        file.nsfw_decode_seconds,
+        120,
+        GUIDANCE,
+    )?;
+    if !(5..=600).contains(&seconds) {
         return Err(ConfigError(GUIDANCE));
     }
     Ok(Duration::from_secs(seconds.into()))
@@ -1249,6 +1284,36 @@ mod tests {
         assert_eq!(per_frame(&["check"], Some("30")), Ok(30));
         let flag = ["--scan-nsfw-score-seconds", "40", "check"];
         assert_eq!(per_frame(&flag, Some("30")), Ok(40));
+    }
+
+    #[test]
+    fn scan_nsfw_decode_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let limit = |args: &[&str], value: Option<&str>| {
+            load(&path, args, |key| match key {
+                "SCAN_NSFW_DECODE_SECONDS" => value.map(str::to_owned),
+                _ => fixture_database(key),
+            })
+            .map(|settings| settings.scan_nsfw_decode.as_secs())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(limit(&["check"], None), Ok(120));
+        assert_eq!(limit(&["check"], Some("5")), Ok(5));
+        assert_eq!(limit(&["check"], Some("600")), Ok(600));
+        for bad in ["4", "601", "", "-1", "1m"] {
+            assert_eq!(
+                limit(&["check"], Some(bad)),
+                Err("scan: SCAN_NSFW_DECODE_SECONDS must be between 5 and 600".to_owned()),
+                "{bad}"
+            );
+        }
+        fs::write(&path, "[scan]\nnsfw_decode_seconds = 20\n").unwrap();
+        assert_eq!(limit(&["check"], None), Ok(20));
+        assert_eq!(limit(&["check"], Some("30")), Ok(30));
+        let flag = ["--scan-nsfw-decode-seconds", "40", "check"];
+        assert_eq!(limit(&flag, Some("30")), Ok(40));
     }
 
     #[test]

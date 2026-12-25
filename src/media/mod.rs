@@ -4,14 +4,19 @@ use std::{
     collections::VecDeque,
     env, fmt,
     fs::File,
-    io::{BufReader, Seek},
+    io::{self, BufReader, Write},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use image::{ImageFormat, ImageReader, Limits as ImageLimits};
+use image::{
+    AnimationDecoder, DynamicImage, Frames, ImageDecoder, ImageFormat, ImageReader,
+    Limits as ImageLimits, RgbaImage,
+    codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
+    imageops::{self, FilterType},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -21,6 +26,7 @@ use crate::{
         purge::DERIVATIVE_TTL,
     },
     limits::{Class, LimitError, Limiter, RateKey},
+    nsfw::{FRAME_SIDE, Frame, MAX_FRAMES},
     storage::Scratch,
 };
 use sandbox::{SandboxConfig, VideoFormat};
@@ -216,6 +222,63 @@ pub async fn validate_with(
     }
 }
 
+/// Where to take frames: every `seconds`, or wider apart so that at most `max_frames`
+/// spread over the whole length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sampling {
+    pub seconds: u32,
+    pub max_frames: u32,
+}
+
+impl Sampling {
+    fn valid(self) -> bool {
+        self.seconds > 0 && (1..=MAX_FRAMES as u32).contains(&self.max_frames)
+    }
+
+    fn step_ms(self, duration_ms: u64) -> u64 {
+        (u64::from(self.seconds) * 1000).max(duration_ms.div_ceil(u64::from(self.max_frames)))
+    }
+}
+
+/// A frame and when it is on screen.
+pub struct Sampled {
+    pub at_ms: u64,
+    pub frame: Frame,
+}
+
+/// Decode the frames to score, under the same isolation as validation and within
+/// `config.frames_timeout`. All the frames that `sampling` asks for, or an error.
+pub async fn frames(
+    input: &mut Scratch,
+    facts: &FileFacts,
+    sampling: Sampling,
+    config: &SandboxConfig,
+) -> Result<Vec<Sampled>, MediaError> {
+    let ByteClass::Format(token) = &facts.class else {
+        return Err(MediaError::Unsupported);
+    };
+    if !sampling.valid() {
+        return Err(MediaError::Unsupported);
+    }
+    match token.as_str() {
+        "jpeg" | "png" | "gif" | "webp" => {
+            let _permit = raster_permit()?;
+            Box::pin(sandbox::run_raster_frames(input, token, sampling, config)).await
+        }
+        _ => {
+            let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
+            // Boxed: the copy buffers make these futures too big for a caller's stack.
+            Box::pin(sandbox::video_frames(input, format, sampling, config)).await
+        }
+    }
+}
+
+fn raster_permit() -> Result<OwnedSemaphorePermit, MediaError> {
+    Arc::clone(raster_slots())
+        .try_acquire_owned()
+        .map_err(|_| MediaError::Busy)
+}
+
 fn raster_slots() -> &'static Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RASTER_DECODERS)))
@@ -226,9 +289,7 @@ async fn validate_raster(
     format_token: &str,
     config: &SandboxConfig,
 ) -> Result<MediaFacts, MediaError> {
-    let _permit = Arc::clone(raster_slots())
-        .try_acquire_owned()
-        .map_err(|_| MediaError::Busy)?;
+    let _permit = raster_permit()?;
     let (width, height) = sandbox::run_raster_worker(input, format_token, config).await?;
     Ok(MediaFacts::Image { width, height })
 }
@@ -237,7 +298,8 @@ async fn validate_raster(
 /// Returns a distinct exit code so the parent maps exact `MediaError` variants:
 /// `0` = valid (prints `{width}x{height}\n` to stdout), `10` = Invalid,
 /// `11` = TooLarge, `12` = Unsupported, `13` = Unavailable.
-pub fn run_decode_raster(format_token: &str, input_path: &Path) -> u8 {
+/// With `sampling`, stdout holds frames instead: each a big-endian time in ms and the pixels.
+pub fn run_decode_raster(format_token: &str, input_path: &Path, sampling: Option<Sampling>) -> u8 {
     let format = match format_token {
         "jpeg" => ImageFormat::Jpeg,
         "png" => ImageFormat::Png,
@@ -245,11 +307,14 @@ pub fn run_decode_raster(format_token: &str, input_path: &Path) -> u8 {
         "webp" => ImageFormat::WebP,
         _ => return 12,
     };
-    match decode_raster_file(format, input_path) {
-        Ok((width, height)) => {
+    let done = match sampling {
+        Some(sampling) => write_frames(format, input_path, sampling),
+        None => decode_raster_file(format, input_path).map(|(width, height)| {
             println!("{width}x{height}");
-            0
-        }
+        }),
+    };
+    match done {
+        Ok(()) => 0,
         Err(MediaError::Invalid) => 10,
         Err(MediaError::TooLarge) => 11,
         Err(MediaError::Unsupported) => 12,
@@ -257,23 +322,25 @@ pub fn run_decode_raster(format_token: &str, input_path: &Path) -> u8 {
     }
 }
 
-fn decode_raster_file(format: ImageFormat, input_path: &Path) -> Result<(u32, u32), MediaError> {
+fn raster_limits() -> ImageLimits {
+    let mut limits = ImageLimits::default();
+    limits.max_image_width = Some(MAX_RASTER_AXIS);
+    limits.max_image_height = Some(MAX_RASTER_AXIS);
+    limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
+    limits
+}
+
+/// The picture's size, checked before any pixel buffer exists.
+fn raster_dimensions(format: ImageFormat, input_path: &Path) -> Result<(u32, u32), MediaError> {
     let mut file = File::open(input_path).map_err(|_| MediaError::Unavailable)?;
     let size = file.metadata().map_err(|_| MediaError::Unavailable)?.len();
     if size == 0 {
         return Err(MediaError::Invalid);
     }
 
-    let mut limits = ImageLimits::default();
-    limits.max_image_width = Some(MAX_RASTER_AXIS);
-    limits.max_image_height = Some(MAX_RASTER_AXIS);
-    limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
-
     // Step 1: Check dimensions BEFORE allocating any pixel buffer.
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|_| MediaError::Unavailable)?;
     let mut dim_reader = ImageReader::with_format(BufReader::new(&mut file), format);
-    dim_reader.limits(limits.clone());
+    dim_reader.limits(raster_limits());
     let (width, height) = dim_reader.into_dimensions().map_err(map_image_error)?;
     if width == 0 || height == 0 {
         return Err(MediaError::Invalid);
@@ -284,17 +351,117 @@ fn decode_raster_file(format: ImageFormat, input_path: &Path) -> Result<(u32, u3
     if pixels > MAX_RASTER_PIXELS {
         return Err(MediaError::TooLarge);
     }
+    Ok((width, height))
+}
+
+fn decode_raster_file(format: ImageFormat, input_path: &Path) -> Result<(u32, u32), MediaError> {
+    let (width, height) = raster_dimensions(format, input_path)?;
 
     // Step 2: Full decode to reject truncated or corrupt image bodies.
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|_| MediaError::Unavailable)?;
+    let mut file = File::open(input_path).map_err(|_| MediaError::Unavailable)?;
     let mut full_reader = ImageReader::with_format(BufReader::new(&mut file), format);
-    full_reader.limits(limits);
+    full_reader.limits(raster_limits());
     let img = full_reader.decode().map_err(map_image_error)?;
     if img.width() == 0 || img.height() == 0 || img.width() != width || img.height() != height {
         return Err(MediaError::Invalid);
     }
     Ok((width, height))
+}
+
+/// The frames of an animation, or `None` for a still picture.
+fn animation(format: ImageFormat, input_path: &Path) -> Result<Option<Frames<'_>>, MediaError> {
+    let reader = || {
+        File::open(input_path)
+            .map(BufReader::new)
+            .map_err(|_| MediaError::Unavailable)
+    };
+    Ok(match format {
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(reader()?).map_err(map_image_error)?;
+            decoder
+                .set_limits(raster_limits())
+                .map_err(map_image_error)?;
+            Some(decoder.into_frames())
+        }
+        ImageFormat::Png => {
+            let decoder = PngDecoder::with_limits(reader()?, raster_limits());
+            let decoder = decoder.map_err(map_image_error)?;
+            if decoder.is_apng().map_err(map_image_error)? {
+                Some(decoder.apng().map_err(map_image_error)?.into_frames())
+            } else {
+                None
+            }
+        }
+        ImageFormat::WebP => {
+            let decoder = WebPDecoder::new(reader()?).map_err(map_image_error)?;
+            decoder.has_animation().then(|| decoder.into_frames())
+        }
+        _ => None,
+    })
+}
+
+/// Browsers show a frame of 10 ms or less for 100 ms.
+fn delay_ms(frame: &image::Frame) -> u64 {
+    let (numerator, denominator) = frame.delay().numer_denom_ms();
+    let delay = u64::from(numerator / denominator.max(1));
+    if delay <= 10 { 100 } else { delay }
+}
+
+fn write_frames(
+    format: ImageFormat,
+    input_path: &Path,
+    sampling: Sampling,
+) -> Result<(), MediaError> {
+    raster_dimensions(format, input_path)?;
+    let mut out = io::stdout().lock();
+    if let Some(frames) = animation(format, input_path)? {
+        // The first pass finds the length, so that the samples reach its end.
+        let mut length = 0u64;
+        for frame in frames {
+            length = length.saturating_add(delay_ms(&frame.map_err(map_image_error)?));
+        }
+        if length == 0 {
+            return Err(MediaError::Invalid);
+        }
+        let step = sampling.step_ms(length);
+        let (mut start, mut next) = (0u64, 0u64);
+        for frame in animation(format, input_path)?.ok_or(MediaError::Invalid)? {
+            let frame = frame.map_err(map_image_error)?;
+            let end = start.saturating_add(delay_ms(&frame));
+            if next < end {
+                write_frame(&mut out, next, frame.into_buffer())?;
+                next = end.div_ceil(step).saturating_mul(step);
+            }
+            start = end;
+        }
+    } else {
+        let mut reader = ImageReader::open(input_path).map_err(|_| MediaError::Unavailable)?;
+        reader.set_format(format);
+        reader.limits(raster_limits());
+        let mut decoder = reader.into_decoder().map_err(map_image_error)?;
+        let orientation = decoder.orientation().map_err(map_image_error)?;
+        let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
+        image.apply_orientation(orientation);
+        write_frame(&mut out, 0, image.into_rgba8())?;
+    }
+    out.flush().map_err(|_| MediaError::Unavailable)
+}
+
+/// The model's input: blended on white, then stretched to the square, bilinear.
+fn write_frame(out: &mut impl Write, at_ms: u64, mut image: RgbaImage) -> Result<(), MediaError> {
+    for pixel in image.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    let side = FRAME_SIDE as u32;
+    let square = imageops::resize(&image, side, side, FilterType::Triangle);
+    let rgb = DynamicImage::ImageRgba8(square).into_rgb8();
+    out.write_all(&at_ms.to_be_bytes())
+        .and_then(|()| out.write_all(rgb.as_raw()))
+        .map_err(|_| MediaError::Unavailable)
 }
 
 fn map_image_error(err: image::ImageError) -> MediaError {

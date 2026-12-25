@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::{Delay, DynamicImage, Frame, ImageFormat, Rgba, RgbaImage, codecs::gif::GifEncoder};
 use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -20,7 +20,7 @@ use tokio::{
 use zero_host::{
     catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     media::{
-        self, MediaError, PosterCache,
+        self, MediaError, PosterCache, Sampled, Sampling,
         sandbox::{self, SandboxConfig, VideoFormat},
     },
     retention::Retention,
@@ -309,7 +309,7 @@ async fn scratch_from(bytes: &[u8], root: &Path) -> Scratch {
     Scratch::materialize(
         root,
         stream::iter([Ok(Bytes::copy_from_slice(bytes))]).boxed(),
-        64 * 1024 * 1024,
+        sandbox::SIDECAR_DEFAULT_MAX_INPUT,
     )
     .await
     .unwrap()
@@ -1733,5 +1733,502 @@ async fn deduplicated_upload_restores_the_media_preview(pool: PgPool) {
         .await;
         assert_eq!(raw.status, 200, "{names:?}");
         assert_eq!(raw.body, png);
+    }
+}
+
+// --- Frames for the NSFW scorer ---
+
+fn frames_config(root: &Path) -> SandboxConfig {
+    SandboxConfig {
+        scratch_dir: root.to_path_buf(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    }
+}
+
+/// Each frame's time and centre pixel.
+async fn frames_of(
+    token: &str,
+    bytes: &[u8],
+    (seconds, max_frames): (u32, u32),
+    config: &SandboxConfig,
+) -> Result<Vec<(u64, [u8; 3])>, MediaError> {
+    let mut scratch = scratch_from(bytes, &config.scratch_dir).await;
+    let sampling = Sampling {
+        seconds,
+        max_frames,
+    };
+    let frames = media::frames(&mut scratch, &format_facts(token), sampling, config).await?;
+    Ok(frames
+        .iter()
+        .map(|sampled| (sampled.at_ms, pixel(sampled, 192, 192)))
+        .collect())
+}
+
+fn pixel(sampled: &Sampled, x: usize, y: usize) -> [u8; 3] {
+    let at = (y * 384 + x) * 3;
+    sampled.frame.rgb()[at..at + 3].try_into().unwrap()
+}
+
+#[track_caller]
+fn assert_colour(found: [u8; 3], wanted: [u8; 3]) {
+    assert!(
+        (0..3).all(|c| found[c].abs_diff(wanted[c]) <= 12),
+        "{found:?} is not {wanted:?}"
+    );
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+/// Blue for ten seconds at `rate`, red from `red_from`.
+fn lavfi_media(name: &str, rate: &str, red_from: u32, codec: &[&str]) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(name);
+    let source = format!(
+        "color=c=blue:s=64x48:r={rate}:d=10,drawbox=enable='gte(t,{red_from})':color=red:t=fill"
+    );
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+        .args(codec)
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed generating {name}");
+    fs::read(&out).unwrap()
+}
+
+const MP4: &[&str] = &[
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+];
+const WEBM: &[&str] = &["-c:v", "libvpx"];
+
+/// `delays` in milliseconds; the frames from `red_from` on are red.
+fn gif_animation(side: u32, delays: &[u32], red_from: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = GifEncoder::new_with_speed(&mut out, 30);
+    for (index, &delay) in delays.iter().enumerate() {
+        let [r, g, b] = if index < red_from { BLUE } else { RED };
+        let image = RgbaImage::from_pixel(side, side, Rgba([r, g, b, 255]));
+        let delay = Delay::from_numer_denom_ms(delay, 1);
+        encoder
+            .encode_frame(Frame::from_parts(image, 0, 0, delay))
+            .unwrap();
+    }
+    drop(encoder);
+    out
+}
+
+fn still(format: ImageFormat, image: RgbaImage) -> Vec<u8> {
+    let image = DynamicImage::ImageRgba8(image);
+    let image = if format == ImageFormat::Jpeg {
+        DynamicImage::ImageRgb8(image.into_rgb8())
+    } else {
+        image
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, format).unwrap();
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn still_pictures_give_one_frame() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let red = RgbaImage::from_pixel(100, 50, Rgba([255, 0, 0, 255]));
+    for (token, format) in [
+        ("jpeg", ImageFormat::Jpeg),
+        ("png", ImageFormat::Png),
+        ("gif", ImageFormat::Gif),
+        ("webp", ImageFormat::WebP),
+    ] {
+        let found = frames_of(token, &still(format, red.clone()), (5, 120), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+        assert_eq!(found.len(), 1, "{token}");
+        assert_eq!(found[0].0, 0);
+        assert_colour(found[0].1, RED);
+    }
+
+    // Stretched to the square, not cropped, and blended on white.
+    let halves = RgbaImage::from_fn(1000, 100, |x, _| {
+        Rgba([255, 0, 0, if x < 500 { 0 } else { 128 }])
+    });
+    let mut scratch = scratch_from(&still(ImageFormat::Png, halves), dir.path()).await;
+    let sampling = Sampling {
+        seconds: 5,
+        max_frames: 1,
+    };
+    let frames = media::frames(&mut scratch, &format_facts("png"), sampling, &config)
+        .await
+        .unwrap();
+    assert_colour(pixel(&frames[0], 2, 2), [255, 255, 255]);
+    assert_colour(pixel(&frames[0], 381, 381), [255, 127, 127]);
+}
+
+#[tokio::test]
+async fn jpeg_orientation_is_applied() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let image = RgbaImage::from_fn(64, 64, |_, y| {
+        let [r, g, b] = if y < 32 { RED } else { BLUE };
+        Rgba([r, g, b, 255])
+    });
+    let jpeg = still(ImageFormat::Jpeg, image);
+    // An Exif block holding only orientation 3: upside down.
+    let mut turned = jpeg[..2].to_vec();
+    turned.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+    turned.extend_from_slice(b"\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0");
+    turned.extend_from_slice(&jpeg[2..]);
+    let mut scratch = scratch_from(&turned, dir.path()).await;
+    let sampling = Sampling {
+        seconds: 5,
+        max_frames: 1,
+    };
+    let config = frames_config(dir.path());
+    let frames = media::frames(&mut scratch, &format_facts("jpeg"), sampling, &config)
+        .await
+        .unwrap();
+    assert_colour(pixel(&frames[0], 192, 10), BLUE);
+    assert_colour(pixel(&frames[0], 192, 373), RED);
+}
+
+#[tokio::test]
+async fn animations_are_sampled_over_their_whole_length() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let animations = [
+        ("gif", gif_animation(32, &[1000; 10], 8)),
+        ("png", lavfi_media("a.apng", "1", 8, &["-f", "apng"])),
+        (
+            "webp",
+            lavfi_media(
+                "a.webp",
+                "1",
+                8,
+                &["-c:v", "libwebp_anim", "-lossless", "1"],
+            ),
+        ),
+    ];
+    for (token, bytes) in &animations {
+        let found = frames_of(token, bytes, (2, 5), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+        assert!((2..=5).contains(&found.len()), "{token}: {found:?}");
+        assert_eq!(found[0].0, 0, "{token}");
+        assert_colour(found[0].1, BLUE);
+        assert_eq!(found[found.len() - 1].0, 8000, "{token}: {found:?}");
+        assert_colour(found[found.len() - 1].1, RED);
+    }
+
+    // The spacing widens until the frames fit, and the end stays covered.
+    let found = frames_of("gif", &animations[0].1, (1, 3), &config)
+        .await
+        .unwrap();
+    let times: Vec<u64> = found.iter().map(|(at, _)| *at).collect();
+    assert_eq!(times, [0, 3334, 6668]);
+
+    // A frame held over several samples is given once.
+    let held = gif_animation(32, &[60_000, 1000], 1);
+    let found = frames_of("gif", &held, (5, 120), &config).await.unwrap();
+    assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 60_000]);
+
+    // No delay is shown for 100 ms, as browsers do, so the last frames count.
+    let hurried = gif_animation(8, &[0; 100], 90);
+    let found = frames_of("gif", &hurried, (1, 120), &config).await.unwrap();
+    assert_eq!(found.len(), 10);
+    assert_colour(found[9].1, RED);
+}
+
+#[tokio::test]
+async fn videos_are_sampled_by_seeking() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    for (token, codec) in [("mp4", MP4), ("webm", WEBM)] {
+        let video = lavfi_media(&format!("a.{token}"), "10", 6, codec);
+        let found = frames_of(token, &video, (2, 10), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+        let times: Vec<u64> = found.iter().map(|(at, _)| *at).collect();
+        assert_eq!(times, [0, 2000, 4000, 6000, 8000], "{token}");
+        for (at, colour) in found {
+            assert_colour(colour, if at < 6000 { BLUE } else { RED });
+        }
+        let found = frames_of(token, &video, (1, 3), &config).await.unwrap();
+        let times: Vec<u64> = found.iter().map(|(at, _)| *at).collect();
+        assert_eq!(times, [0, 3334, 6668], "{token}");
+        assert_colour(found[2].1, RED);
+    }
+
+    // The last sample, at 9 s, is after the last picture of this half-speed video.
+    let slow = lavfi_media("slow.mp4", "1/2", 8, MP4);
+    let found = frames_of("mp4", &slow, (3, 10), &config).await.unwrap();
+    assert_eq!(
+        found.iter().map(|f| f.0).collect::<Vec<_>>(),
+        [0, 3000, 6000]
+    );
+}
+
+/// Overwrites the Duration of a WebM that ffmpeg wrote, in milliseconds.
+fn declare_duration(mut webm: Vec<u8>, millis: f64) -> Vec<u8> {
+    let at = webm
+        .windows(3)
+        .position(|w| w == [0x44, 0x89, 0x88])
+        .unwrap();
+    webm[at + 3..at + 11].copy_from_slice(&millis.to_be_bytes());
+    webm
+}
+
+#[tokio::test]
+async fn videos_of_odd_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let times = |found: Vec<(u64, [u8; 3])>| found.iter().map(|f| f.0).collect::<Vec<_>>();
+
+    for (token, codec) in [("mp4", MP4), ("webm", WEBM)] {
+        let one = lavfi_media(
+            &format!("one.{token}"),
+            "10",
+            6,
+            &[codec, &["-frames:v", "1"]].concat(),
+        );
+        let found = frames_of(token, &one, (5, 120), &config).await.unwrap();
+        assert_eq!(times(found), [0], "{token}");
+    }
+
+    // WebM written to a pipe has no length, and a length of zero says as little.
+    let dir2 = tempfile::tempdir().unwrap();
+    let unknown = {
+        let out = Command::new("/usr/bin/ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=blue:s=64x48:r=10:d=10,drawbox=enable='gte(t,8)':color=red:t=fill")
+            .args(["-c:v", "libvpx", "-f", "webm", "pipe:1"])
+            .current_dir(dir2.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let zero = declare_duration(lavfi_media("z.webm", "10", 8, WEBM), 0.0);
+    for video in [&unknown, &zero] {
+        let found = frames_of("webm", video, (2, 5), &config).await.unwrap();
+        assert_colour(found[4].1, RED);
+        assert_eq!(times(found), [0, 2000, 4000, 6000, 8000]);
+        // More pictures than allowed is not a shorter success.
+        assert_eq!(
+            frames_of("webm", video, (2, 4), &config).await,
+            Err(MediaError::TooLarge)
+        );
+    }
+
+    // A length that is shorter than the pictures would leave the rest unseen.
+    let understated = declare_duration(lavfi_media("s.webm", "10", 8, WEBM), 1000.0);
+    assert_eq!(
+        frames_of("webm", &understated, (2, 5), &config).await,
+        Err(MediaError::Invalid)
+    );
+
+    // Sound that outlasts the picture is not missing picture.
+    let long_sound = {
+        let out = dir2.path().join("sound.mp4");
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x48:r=10:d=4",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=duration=12"])
+            .args(MP4)
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::read(out).unwrap()
+    };
+    let found = frames_of("mp4", &long_sound, (2, 120), &config)
+        .await
+        .unwrap();
+    assert_eq!(times(found), [0, 2000]);
+}
+
+#[tokio::test]
+async fn frames_of_broken_or_oversized_media_are_refused() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let every = (2, 10);
+
+    let animation = gif_animation(32, &[1000; 10], 8);
+    let picture = make_raster_bytes(ImageFormat::Png, 64, 64);
+    let mp4 = lavfi_media("t.mp4", "10", 6, MP4);
+    let webm = lavfi_media("t.webm", "10", 6, WEBM);
+    for (token, bytes) in [
+        ("gif", &animation),
+        ("png", &picture),
+        ("mp4", &mp4),
+        ("webm", &webm),
+    ] {
+        assert_eq!(
+            frames_of(token, &bytes[..bytes.len() / 2], every, &config).await,
+            Err(MediaError::Invalid),
+            "truncated {token}"
+        );
+        assert_eq!(
+            frames_of(token, b"not media at all", every, &config).await,
+            Err(MediaError::Invalid),
+            "{token}"
+        );
+        let small = SandboxConfig {
+            max_input_bytes: 16,
+            ..config.clone()
+        };
+        assert_eq!(
+            frames_of(token, bytes, every, &small).await,
+            Err(MediaError::TooLarge),
+            "{token}"
+        );
+        let hurried = SandboxConfig {
+            frames_timeout: Duration::from_millis(1),
+            ..config.clone()
+        };
+        assert_eq!(
+            frames_of(token, bytes, every, &hurried).await,
+            Err(MediaError::Timeout),
+            "{token}"
+        );
+    }
+
+    assert_eq!(
+        frames_of(
+            "png",
+            &make_oversized_png_header(8000, 6000),
+            every,
+            &config
+        )
+        .await,
+        Err(MediaError::TooLarge)
+    );
+    // The time limit covers the whole animation, however many frames it has.
+    let endless = lavfi_media("big.gif", "20", 8, &["-vf", "scale=1500:1500", "-f", "gif"]);
+    let limited = SandboxConfig {
+        frames_timeout: Duration::from_millis(500),
+        ..config.clone()
+    };
+    assert_eq!(
+        frames_of("gif", &endless, every, &limited).await,
+        Err(MediaError::Timeout)
+    );
+
+    for sampling in [(0, 10), (5, 0), (5, 601)] {
+        assert_eq!(
+            frames_of("png", &picture, sampling, &config).await,
+            Err(MediaError::Unsupported)
+        );
+    }
+    assert_eq!(
+        frames_of("pdf", &picture, every, &config).await,
+        Err(MediaError::Unsupported)
+    );
+}
+
+/// `tests/media-sandbox.sh` runs this against the real container.
+#[tokio::test]
+#[ignore = "needs MEDIA_FRAMES_SOCKET"]
+async fn frames_from_a_running_sidecar() {
+    let socket = std::env::var_os("MEDIA_FRAMES_SOCKET").expect("MEDIA_FRAMES_SOCKET");
+    let dir = tempfile::tempdir().unwrap();
+    let config = SandboxConfig {
+        socket: Some(socket.into()),
+        ..frames_config(dir.path())
+    };
+    for (token, codec) in [("mp4", MP4), ("webm", WEBM)] {
+        let video = lavfi_media(&format!("a.{token}"), "10", 6, codec);
+        let found = frames_of(token, &video, (2, 10), &config).await.unwrap();
+        assert_eq!(found.len(), 5, "{token}");
+        assert_colour(found[4].1, RED);
+        assert_eq!(
+            frames_of(token, &video[..video.len() / 2], (2, 10), &config).await,
+            Err(MediaError::Invalid)
+        );
+    }
+    let slow = lavfi_media("slow.mp4", "1/2", 8, MP4);
+    assert_eq!(
+        frames_of("mp4", &slow, (3, 10), &config)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let understated = declare_duration(lavfi_media("s.webm", "10", 8, WEBM), 1000.0);
+    assert_eq!(
+        frames_of("webm", &understated, (2, 5), &config).await,
+        Err(MediaError::Invalid)
+    );
+    let unknown = declare_duration(lavfi_media("z.webm", "10", 8, WEBM), 0.0);
+    assert_eq!(
+        frames_of("webm", &unknown, (2, 5), &config)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        frames_of("webm", &unknown, (2, 4), &config).await,
+        Err(MediaError::TooLarge)
+    );
+
+    // The largest answers: 120 and 600 frames of a 720p video.
+    let dir = tempfile::tempdir().unwrap();
+    let long = dir.path().join("long.mp4");
+    let status = Command::new("/usr/bin/ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:d=600",
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "250",
+            "-b:v",
+            "1200k",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .arg(&long)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let long = fs::read(long).unwrap();
+    let patient = SandboxConfig {
+        frames_timeout: Duration::from_secs(600),
+        ..config
+    };
+    for max_frames in [120, 600] {
+        let started = Instant::now();
+        let found = frames_of("mp4", &long, (1, max_frames), &patient)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), max_frames as usize);
+        println!(
+            "{max_frames} frames of {} bytes of 720p: {:?}",
+            long.len(),
+            started.elapsed()
+        );
     }
 }

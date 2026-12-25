@@ -38,8 +38,20 @@ fn main() -> ExitCode {
     // Run single-threaded internal workers BEFORE constructing Tokio or loading DB/storage config.
     // This keeps virtual address space minimal under RLIMIT_AS = 768 MiB.
     match cli.command {
-        Command::DecodeRaster { format, input } => {
-            return ExitCode::from(media::run_decode_raster(&format, &input));
+        Command::DecodeRaster {
+            format,
+            input,
+            frame_seconds,
+            max_frames,
+        } => {
+            let sampling =
+                frame_seconds
+                    .zip(max_frames)
+                    .map(|(seconds, max_frames)| media::Sampling {
+                        seconds,
+                        max_frames,
+                    });
+            return ExitCode::from(media::run_decode_raster(&format, &input, sampling));
         }
         Command::MediaLandlockProbe { input, out, deny } => {
             return match media::sandbox::run_landlock_probe(&input, &out, &deny) {

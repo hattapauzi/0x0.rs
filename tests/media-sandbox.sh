@@ -8,6 +8,7 @@ tmp=$(mktemp -d)
 project="zero-media-$$"
 SECRETS_DIR=""
 cleanup() {
+    docker rm -f "$project-frames" >/dev/null 2>&1 || true
     docker compose -p "$project" down --volumes --remove-orphans >/dev/null 2>&1 || true
     rm -rf "$tmp"
     if [[ -n "${SECRETS_DIR:-}" && -d "$SECRETS_DIR" ]]; then
@@ -240,6 +241,36 @@ if dc exec -T app sh -ec 'command -v ffmpeg' >/dev/null 2>&1; then
     echo "ERROR: app container unexpectedly contains ffmpeg" >&2
     exit 1
 fi
+
+# Frames for NSFW scoring, from a second sidecar made of the same image.
+media_image=$(docker inspect -f '{{.Image}}' "$media_cid")
+
+# A /tmp that cannot hold the largest input stops the sidecar at startup.
+if refused=$(docker run --rm --read-only --network none \
+    --tmpfs /tmp:size=64m,uid=10001,gid=10001,mode=0700 \
+    "$media_image" media-sandbox --socket /tmp/frames.sock 2>&1); then
+    echo "ERROR: sidecar started with a /tmp smaller than its input limit" >&2
+    exit 1
+fi
+grep -q 'holds 67108864 bytes, but must hold more than 117440512' <<<"$refused"
+
+# As the invoking user, so that the host test can connect to the socket.
+mkdir -m 0700 "$tmp/frames"
+docker run -d --name "$project-frames" --read-only --network none --cap-drop ALL \
+    --security-opt no-new-privileges:true --memory 512m --memory-swap 512m \
+    --pids-limit 64 --cpus 1.0 --user "$(id -u):$(id -g)" \
+    --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=128m,uid=$(id -u),gid=$(id -g),mode=0700" \
+    -v "$tmp/frames:/run/0x0-media" \
+    "$media_image" media-sandbox --socket /run/0x0-media/frames.sock >/dev/null
+for _ in $(seq 50); do
+    [[ -S "$tmp/frames/frames.sock" ]] && break
+    sleep 0.2
+done
+MEDIA_FRAMES_SOCKET="$tmp/frames/frames.sock" \
+    cargo test --locked --test media frames_from_a_running_sidecar -- --ignored --nocapture
+echo "frames sidecar memory peak: $(docker exec "$project-frames" cat /sys/fs/cgroup/memory.peak) bytes"
+[[ $(docker inspect -f '{{.State.OOMKilled}}' "$project-frames") == false ]]
+docker rm -f "$project-frames" >/dev/null
 
 # Stop media sidecar -> new upload MUST fail closed (attachment-only, /raw/ 404, no fallback).
 dc stop media

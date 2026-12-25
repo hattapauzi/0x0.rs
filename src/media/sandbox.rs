@@ -22,21 +22,33 @@ use bytes::Bytes;
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     net::{UnixListener, UnixStream},
-    process::Command,
-    sync::Mutex,
+    process::{ChildStdout, Command},
+    sync::{Mutex, mpsc},
     time::timeout,
 };
 
-use super::{MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError, RASTER_DEADLINE};
-use crate::storage::Scratch;
+use super::{
+    MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError, RASTER_DEADLINE, Sampled,
+    Sampling,
+};
+use crate::{
+    nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
+    storage::Scratch,
+};
 
 const REQ_MAGIC: &[u8; 4] = b"0X0M";
 const RESP_MAGIC: &[u8; 4] = b"0X0R";
 const PROTO_VERSION: u8 = 1;
 const OP_PROBE: u8 = 1;
 const OP_POSTER: u8 = 2;
+const OP_FRAMES: u8 = 3;
+/// A frame on the wire: its time in ms, big-endian, and its pixels.
+const FRAME_RECORD: usize = 8 + FRAME_BYTES;
+/// The longest a frames job may ask the sidecar for, and its scratch space beyond the input.
+const MAX_FRAMES_TIMEOUT: Duration = Duration::from_secs(600);
+const SCRATCH_HEADROOM: u64 = 16 * 1024 * 1024;
 
 const STATUS_OK: u8 = 0;
 const STATUS_INVALID: u8 = 1;
@@ -491,10 +503,14 @@ pub struct SandboxConfig {
     pub decode_bin: Option<PathBuf>,
     /// Wall-clock deadline for each isolated raster decode worker.
     pub raster_timeout: Duration,
+    /// Wall-clock deadline for taking all the frames of one file.
+    pub frames_timeout: Duration,
 }
 
 /// Default wall-clock deadline for one isolated probe or poster job.
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default wall-clock deadline for the frames of one file.
+pub const FRAMES_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Default for SandboxConfig {
     fn default() -> Self {
@@ -508,6 +524,7 @@ impl Default for SandboxConfig {
             scratch_dir: env::temp_dir(),
             decode_bin: None,
             raster_timeout: RASTER_DEADLINE,
+            frames_timeout: FRAMES_TIMEOUT,
         }
     }
 }
@@ -536,11 +553,13 @@ pub struct ProbeInfo {
     pub width: u32,
     pub height: u32,
     pub duration_ms: Option<u64>,
+    /// The video stream's own length, which not every container records.
+    pub picture_ms: Option<u64>,
 }
 
 #[derive(Debug)]
-pub struct CommandOutput {
-    pub stdout: Vec<u8>,
+pub struct CommandOutput<T = Vec<u8>> {
+    pub stdout: T,
     pub stderr: Vec<u8>,
 }
 
@@ -619,6 +638,8 @@ struct FfprobeStream {
     width: Option<u64>,
     #[serde(default)]
     height: Option<u64>,
+    #[serde(default)]
+    duration: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -741,23 +762,16 @@ pub async fn run_raster_worker(
         .arg("--input")
         .arg(&input_path);
 
-    let output = match spawn_and_collect_inner(
+    let output = spawn_and_collect_inner(
         cmd,
-        MAX_RASTER_WORKER_STDOUT,
+        |out| read_bounded(out, MAX_RASTER_WORKER_STDOUT),
         config.raster_timeout,
         SpawnLimits::raster(),
         false,
         Some(ruleset),
     )
     .await
-    {
-        Ok(out) => out,
-        Err(SpawnError::ExitStatus(10)) => return Err(MediaError::Invalid),
-        Err(SpawnError::ExitStatus(11)) => return Err(MediaError::TooLarge),
-        Err(SpawnError::ExitStatus(12)) => return Err(MediaError::Unsupported),
-        Err(SpawnError::ExitStatus(_)) => return Err(MediaError::Unavailable),
-        Err(SpawnError::Media(e)) => return Err(e),
-    };
+    .map_err(raster_error)?;
 
     let text = std::str::from_utf8(&output.stdout).map_err(|_| MediaError::Invalid)?;
     let (w_str, h_str) = text.trim().split_once('x').ok_or(MediaError::Invalid)?;
@@ -774,6 +788,335 @@ pub async fn run_raster_worker(
     Ok((width, height))
 }
 
+fn raster_error(err: SpawnError) -> MediaError {
+    match err {
+        SpawnError::ExitStatus(10) => MediaError::Invalid,
+        SpawnError::ExitStatus(11) => MediaError::TooLarge,
+        SpawnError::ExitStatus(12) => MediaError::Unsupported,
+        SpawnError::ExitStatus(_) => MediaError::Unavailable,
+        SpawnError::Media(e) => e,
+    }
+}
+
+/// The raster worker's frames mode: the same isolation, with the frames' longer time limit.
+pub(super) async fn run_raster_frames(
+    input: &mut Scratch,
+    format_token: &str,
+    sampling: Sampling,
+    config: &SandboxConfig,
+) -> Result<Vec<Sampled>, MediaError> {
+    let decode_bin = match &config.decode_bin {
+        Some(path) => path.clone(),
+        None => env::current_exe().map_err(|_| MediaError::Unavailable)?,
+    };
+    let (_dir, input_path) =
+        copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes).await?;
+    let ruleset = build_job_ruleset(&input_path, None, Some(&decode_bin))
+        .map_err(|_| MediaError::SandboxUnavailable)?;
+
+    let mut cmd = Command::new(&decode_bin);
+    cmd.arg("decode-raster")
+        .arg("--format")
+        .arg(format_token)
+        .arg("--input")
+        .arg(&input_path)
+        .arg("--frame-seconds")
+        .arg(sampling.seconds.to_string())
+        .arg("--max-frames")
+        .arg(sampling.max_frames.to_string());
+
+    let limits = SpawnLimits {
+        cpu_secs: SpawnLimits::media(config.frames_timeout).cpu_secs,
+        ..SpawnLimits::raster()
+    };
+    let output = spawn_and_collect_inner(
+        cmd,
+        |out| read_records(out, sampling.max_frames as usize),
+        config.frames_timeout,
+        limits,
+        false,
+        Some(ruleset),
+    )
+    .await
+    .map_err(raster_error)?;
+    if output.stdout.is_empty() {
+        return Err(MediaError::Invalid);
+    }
+    Ok(output.stdout)
+}
+
+/// One frame record.
+async fn read_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Sampled> {
+    let mut at_ms = [0u8; 8];
+    reader.read_exact(&mut at_ms).await?;
+    let mut rgb = vec![0; FRAME_BYTES];
+    reader.read_exact(&mut rgb).await?;
+    Ok(Sampled {
+        at_ms: u64::from_be_bytes(at_ms),
+        frame: Frame::new(rgb).ok_or(ErrorKind::InvalidData)?,
+    })
+}
+
+/// At most `max` frame records up to the end of the stream.
+async fn read_records<R: AsyncRead + Unpin>(
+    reader: R,
+    max: usize,
+) -> Result<Vec<Sampled>, MediaError> {
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut frames = Vec::new();
+    while !reader
+        .fill_buf()
+        .await
+        .map_err(|_| MediaError::Unavailable)?
+        .is_empty()
+    {
+        if frames.len() == max {
+            return Err(MediaError::TooLarge);
+        }
+        // A cut record means that the worker died on this file.
+        let frame = read_record(&mut reader)
+            .await
+            .map_err(|_| MediaError::Invalid)?;
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
+/// One frames job on a video, in whichever sandbox this process uses.
+struct FrameJob<'a> {
+    config: &'a SandboxConfig,
+    input: &'a Path,
+    out_dir: &'a Path,
+    bwrap: bool,
+    format: VideoFormat,
+    deadline: Instant,
+}
+
+impl FrameJob<'_> {
+    async fn run<T, F: Future<Output = Result<T, MediaError>>>(
+        &self,
+        program: &Path,
+        args: &[&str],
+        read_stdout: impl FnOnce(ChildStdout) -> F,
+    ) -> Result<T, MediaError> {
+        let wall = remaining_timeout(self.deadline)?;
+        let (mut cmd, ruleset) = if self.bwrap {
+            let cmd = bwrap_command(self.config, self.input, self.out_dir, program);
+            (cmd, None)
+        } else {
+            let ruleset = build_job_ruleset(self.input, Some(self.out_dir), None)
+                .map_err(|_| MediaError::SandboxUnavailable)?;
+            (Command::new(program), Some(ruleset))
+        };
+        cmd.args(args);
+        spawn_and_collect_inner(
+            cmd,
+            read_stdout,
+            wall,
+            SpawnLimits::media(wall),
+            self.bwrap,
+            ruleset,
+        )
+        .await
+        .map(|output| output.stdout)
+        .map_err(SpawnError::into_media_error)
+    }
+
+    fn input_arg(&self) -> Result<&str, MediaError> {
+        if self.bwrap {
+            Ok("/in/input")
+        } else {
+            self.input.to_str().ok_or(MediaError::Unavailable)
+        }
+    }
+
+    /// The first picture at or after `at_ms`, or `None` if there is none.
+    async fn frame_at(&self, at_ms: u64) -> Result<Option<Vec<u8>>, MediaError> {
+        let at = format!("{}.{:03}", at_ms / 1000, at_ms % 1000);
+        let scale = scale_filter();
+        let args = ffmpeg_frames_args(self.format, self.input_arg()?, Some(&at), &scale, "1");
+        let rgb = self
+            .run(&self.config.ffmpeg_bin, &args, |out| {
+                read_bounded(out, FRAME_BYTES)
+            })
+            .await?;
+        match rgb.len() {
+            0 => Ok(None),
+            FRAME_BYTES => Ok(Some(rgb)),
+            _ => Err(MediaError::Invalid),
+        }
+    }
+
+    /// Sends every frame that `sampling` asks for, or fails.
+    async fn frames(
+        &self,
+        sampling: Sampling,
+        to: mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<(), MediaError> {
+        let args = ffprobe_args(self.format, self.input_arg()?);
+        let probe = self
+            .run(&self.config.ffprobe_bin, &args, |out| {
+                read_bounded(out, MAX_PROBE_BYTES)
+            })
+            .await?;
+        let info = parse_probe_json(&probe)?;
+        let length = info.picture_ms.or(info.duration_ms).filter(|&ms| ms > 0);
+        let Some(length) = length else {
+            return self.frames_to_the_end(sampling, &to).await;
+        };
+        let step = sampling.step_ms(length);
+        let mut at = 0;
+        while at < length {
+            match self.frame_at(at).await? {
+                Some(rgb) => send_frame(&to, at, rgb).await?,
+                // The one gap allowed: the last sample, within a second of an end that the
+                // container states a little late.
+                None if at > 0 && at + step >= length && length - at <= 1000 => break,
+                None => return Err(MediaError::Invalid),
+            }
+            at += step;
+        }
+        // Pictures after the stated end mean the length is false and the samples cover too little.
+        match self.frame_at(length.saturating_add(1000)).await {
+            Ok(None) | Err(MediaError::Invalid) => Ok(()),
+            Ok(Some(_)) => Err(MediaError::Invalid),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Without a length: one pass that takes the picture on screen every `seconds`.
+    async fn frames_to_the_end(
+        &self,
+        sampling: Sampling,
+        to: &mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<(), MediaError> {
+        let filter = format!("fps=1/{}:round=up,{}", sampling.seconds, scale_filter());
+        // One more than allowed shows that the video goes on past what may be sampled.
+        let limit = (sampling.max_frames + 1).to_string();
+        let args = ffmpeg_frames_args(self.format, self.input_arg()?, None, &filter, &limit);
+        let step = u64::from(sampling.seconds) * 1000;
+        let count = self
+            .run(&self.config.ffmpeg_bin, &args, |mut out| async move {
+                let mut count = 0u32;
+                loop {
+                    let mut rgb = Vec::with_capacity(FRAME_BYTES);
+                    (&mut out)
+                        .take(FRAME_BYTES as u64)
+                        .read_to_end(&mut rgb)
+                        .await
+                        .map_err(|_| MediaError::Unavailable)?;
+                    match rgb.len() {
+                        0 => return Ok(count),
+                        FRAME_BYTES if count < sampling.max_frames => {
+                            send_frame(to, u64::from(count) * step, rgb).await?;
+                        }
+                        FRAME_BYTES => return Err(MediaError::TooLarge),
+                        _ => return Err(MediaError::Invalid),
+                    }
+                    count += 1;
+                }
+            })
+            .await?;
+        if count == 0 {
+            return Err(MediaError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+/// The receiver is gone only when nobody wants the answer.
+async fn send_frame(
+    to: &mpsc::Sender<(u64, Vec<u8>)>,
+    at_ms: u64,
+    rgb: Vec<u8>,
+) -> Result<(), MediaError> {
+    to.send((at_ms, rgb))
+        .await
+        .map_err(|_| MediaError::Unavailable)
+}
+
+/// Bilinear over the whole source area, as the model's own preprocessing shrinks.
+fn scale_filter() -> String {
+    format!("scale={FRAME_SIDE}:{FRAME_SIDE}:flags=bilinear+accurate_rnd+full_chroma_int")
+}
+
+fn ffmpeg_frames_args<'a>(
+    format: VideoFormat,
+    input_path: &'a str,
+    seek: Option<&'a str>,
+    filter: &'a str,
+    count: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "-v",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        format.demuxer(),
+    ];
+    if format == VideoFormat::Mp4 {
+        args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    args.extend(["-threads", "1"]);
+    if let Some(seek) = seek {
+        args.extend(["-ss", seek]);
+    }
+    args.extend([
+        "-i",
+        input_path,
+        "-map",
+        "0:v:0",
+        "-sn",
+        "-dn",
+        "-an",
+        "-frames:v",
+        count,
+        "-vf",
+        filter,
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]);
+    args
+}
+
+pub(super) async fn video_frames(
+    input: &mut Scratch,
+    format: VideoFormat,
+    sampling: Sampling,
+    config: &SandboxConfig,
+) -> Result<Vec<Sampled>, MediaError> {
+    if let Some(socket) = &config.socket {
+        return sidecar_frames(socket, format, sampling, input, config).await;
+    }
+    let (_dir, input_path, out_dir) =
+        copy_to_job_paths(input, &config.scratch_dir, config.max_input_bytes).await?;
+    let job = FrameJob {
+        config,
+        input: &input_path,
+        out_dir: &out_dir,
+        bwrap: true,
+        format,
+        deadline: Instant::now() + config.frames_timeout,
+    };
+    let (to, mut from) = mpsc::channel(1);
+    let collect = async {
+        let mut frames = Vec::new();
+        while let Some((at_ms, rgb)) = from.recv().await {
+            let frame = Frame::new(rgb).ok_or(MediaError::Unavailable)?;
+            frames.push(Sampled { at_ms, frame });
+        }
+        Ok::<_, MediaError>(frames)
+    };
+    let (done, frames) = tokio::join!(job.frames(sampling, to), collect);
+    done?;
+    frames
+}
+
 fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
     let mut args = vec![
         "-v",
@@ -788,7 +1131,7 @@ fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
     }
     args.extend([
         "-show_entries",
-        "format=duration:stream=codec_type,width,height,codec_name",
+        "format=duration:stream=codec_type,width,height,codec_name,duration",
         "-of",
         "json",
         "-i",
@@ -907,30 +1250,33 @@ pub fn parse_probe_json(bytes: &[u8]) -> Result<ProbeInfo, MediaError> {
     if width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION {
         return Err(MediaError::TooLarge);
     }
-    let duration_ms = match parsed.format.and_then(|f| f.duration) {
-        None => None,
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
-                None
-            } else {
-                let secs: f64 = trimmed.parse().map_err(|_| MediaError::Invalid)?;
-                if !secs.is_finite() || secs < 0.0 {
-                    return Err(MediaError::Invalid);
-                }
-                let ms = secs * 1000.0;
-                if !ms.is_finite() || ms < 0.0 || ms > (i64::MAX as f64) {
-                    return Err(MediaError::Invalid);
-                }
-                Some(ms.round() as u64)
-            }
-        }
-    };
+    // Only the container's length decides whether a file is valid.
+    let picture_ms = parse_duration(video.duration.as_deref()).unwrap_or(None);
+    let duration_ms = parse_duration(parsed.format.and_then(|f| f.duration).as_deref())?;
     Ok(ProbeInfo {
         width,
         height,
         duration_ms,
+        picture_ms,
     })
+}
+
+fn parse_duration(raw: Option<&str>) -> Result<Option<u64>, MediaError> {
+    let Some(trimmed) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") {
+        return Ok(None);
+    }
+    let secs: f64 = trimmed.parse().map_err(|_| MediaError::Invalid)?;
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(MediaError::Invalid);
+    }
+    let ms = secs * 1000.0;
+    if !ms.is_finite() || ms < 0.0 || ms > (i64::MAX as f64) {
+        return Err(MediaError::Invalid);
+    }
+    Ok(Some(ms.round() as u64))
 }
 
 async fn copy_to_job_input(
@@ -1013,6 +1359,27 @@ pub async fn run_bwrap_command(
     max_stdout: usize,
     wall_timeout: Duration,
 ) -> Result<CommandOutput, MediaError> {
+    let mut cmd = bwrap_command(config, input_file, out_dir, program);
+    cmd.args(args);
+    spawn_and_collect_inner(
+        cmd,
+        |out| read_bounded(out, max_stdout),
+        wall_timeout,
+        SpawnLimits::media(wall_timeout),
+        true,
+        None,
+    )
+    .await
+    .map_err(SpawnError::into_media_error)
+}
+
+/// `bwrap` ready for the program's arguments.
+fn bwrap_command(
+    config: &SandboxConfig,
+    input_file: &Path,
+    out_dir: &Path,
+    program: &Path,
+) -> Command {
     let mut cmd = Command::new(&config.bwrap_bin);
     cmd.arg("--unshare-all")
         .arg("--die-with-parent")
@@ -1052,28 +1419,18 @@ pub async fn run_bwrap_command(
         .arg(out_dir)
         .arg("/out")
         .arg("--")
-        .arg(program)
-        .args(args);
-    spawn_and_collect_inner(
-        cmd,
-        max_stdout,
-        wall_timeout,
-        SpawnLimits::media(wall_timeout),
-        true,
-        None,
-    )
-    .await
-    .map_err(SpawnError::into_media_error)
+        .arg(program);
+    cmd
 }
 
-async fn spawn_and_collect_inner(
+async fn spawn_and_collect_inner<T, F: Future<Output = Result<T, MediaError>>>(
     mut cmd: Command,
-    max_stdout: usize,
+    read_stdout: impl FnOnce(ChildStdout) -> F,
     wall_timeout: Duration,
     limits: SpawnLimits,
     is_bwrap: bool,
     landlock_ruleset: Option<OwnedFd>,
-) -> Result<CommandOutput, SpawnError> {
+) -> Result<CommandOutput<T>, SpawnError> {
     let landlock_fd = landlock_ruleset.as_ref().map(|fd| fd.as_raw_fd());
     cmd.env_clear()
         .stdin(Stdio::null())
@@ -1118,15 +1475,15 @@ async fn spawn_and_collect_inner(
     let stderr = child.stderr.take().ok_or(MediaError::Unavailable)?;
 
     let job = async {
-        let out_fut = read_bounded(stdout, max_stdout);
+        let out_fut = read_stdout(stdout);
         let err_fut = read_bounded_truncate(stderr, MAX_STDERR_BYTES);
         tokio::pin!(out_fut);
         tokio::pin!(err_fut);
 
-        let mut out_done: Option<Vec<u8>> = None;
+        let mut out_done: Option<T> = None;
         let mut err_done: Option<Vec<u8>> = None;
 
-        // Abort immediately if stdout exceeds `max_stdout` rather than waiting for wall_timeout.
+        // Abort as soon as stdout is refused (too long) rather than waiting for wall_timeout.
         while out_done.is_none() || err_done.is_none() {
             tokio::select! {
                 res = &mut out_fut, if out_done.is_none() => {
@@ -1139,11 +1496,8 @@ async fn spawn_and_collect_inner(
         }
 
         let status = child.wait().await.map_err(|_| MediaError::Unavailable)?;
-        Ok::<_, MediaError>((
-            status,
-            out_done.unwrap_or_default(),
-            err_done.unwrap_or_default(),
-        ))
+        let out = out_done.ok_or(MediaError::Unavailable)?;
+        Ok::<_, MediaError>((status, out, err_done.unwrap_or_default()))
     };
 
     match timeout(wall_timeout, job).await {
@@ -1282,76 +1636,17 @@ async fn call_sidecar(
 ) -> Result<Bytes, MediaError> {
     let deadline = config.timeout.saturating_add(Duration::from_secs(2));
     let work = async {
-        let src = input.file_mut();
-        src.seek(SeekFrom::Start(0))
-            .await
-            .map_err(|_| MediaError::Unavailable)?;
-        let size = src
-            .metadata()
-            .await
-            .map_err(|_| MediaError::Unavailable)?
-            .len();
-        if size == 0 {
-            return Err(MediaError::Invalid);
-        }
-        if size > config.max_input_bytes {
-            return Err(MediaError::TooLarge);
-        }
-
+        let size = input_size(input, config.max_input_bytes).await?;
         let mut stream = UnixStream::connect(socket)
             .await
             .map_err(|_| MediaError::SandboxUnavailable)?;
-
-        let mut header = [0u8; 16];
-        header[0..4].copy_from_slice(REQ_MAGIC);
-        header[4] = PROTO_VERSION;
-        header[5] = op;
-        header[6] = format.as_u8();
-        header[7] = 0;
-        header[8..16].copy_from_slice(&size.to_be_bytes());
         stream
-            .write_all(&header)
+            .write_all(&request_header(op, format, size))
             .await
             .map_err(|_| MediaError::SandboxUnavailable)?;
+        send_input(&mut stream, input, size).await?;
 
-        let mut sent = 0u64;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = src
-                .read(&mut buf)
-                .await
-                .map_err(|_| MediaError::Unavailable)?;
-            if n == 0 {
-                break;
-            }
-            sent = sent
-                .checked_add(n as u64)
-                .filter(|&v| v <= size)
-                .ok_or(MediaError::Integrity)?;
-            stream
-                .write_all(&buf[..n])
-                .await
-                .map_err(|_| MediaError::SandboxUnavailable)?;
-        }
-        if sent != size {
-            return Err(MediaError::Integrity);
-        }
-        stream
-            .shutdown()
-            .await
-            .map_err(|_| MediaError::SandboxUnavailable)?;
-
-        let mut resp_hdr = [0u8; 9];
-        stream
-            .read_exact(&mut resp_hdr)
-            .await
-            .map_err(|_| MediaError::SandboxUnavailable)?;
-        if &resp_hdr[0..4] != RESP_MAGIC {
-            return Err(MediaError::SandboxUnavailable);
-        }
-        let status = resp_hdr[4];
-        let payload_len =
-            u32::from_be_bytes([resp_hdr[5], resp_hdr[6], resp_hdr[7], resp_hdr[8]]) as usize;
+        let (status, payload_len) = read_reply_header(&mut stream).await?;
         if payload_len > max_resp {
             return Err(MediaError::TooLarge);
         }
@@ -1365,18 +1660,192 @@ async fn call_sidecar(
 
         match status {
             STATUS_OK => Ok(Bytes::from(payload)),
-            STATUS_INVALID => Err(MediaError::Invalid),
-            STATUS_TIMEOUT => Err(MediaError::Timeout),
-            STATUS_BUSY => Err(MediaError::Busy),
-            STATUS_TOO_LARGE => Err(MediaError::TooLarge),
-            STATUS_UNAVAILABLE => Err(MediaError::SandboxUnavailable),
-            _ => Err(MediaError::SandboxUnavailable),
+            status => Err(status_error(status)),
         }
     };
 
     timeout(deadline, work)
         .await
         .unwrap_or(Err(MediaError::Timeout))
+}
+
+/// The frames request is the usual header, then the sampling and the time limit in ms. The
+/// sidecar accepts it before the video is sent, then answers one record per frame and an
+/// empty one at the end. A failure is an empty record with its status.
+async fn sidecar_frames(
+    socket: &Path,
+    format: VideoFormat,
+    sampling: Sampling,
+    input: &mut Scratch,
+    config: &SandboxConfig,
+) -> Result<Vec<Sampled>, MediaError> {
+    // The job itself, after up to one job timeout to send the video.
+    let deadline = config.frames_timeout.saturating_add(config.timeout);
+    let work = async {
+        let size = input_size(input, config.max_input_bytes).await?;
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| MediaError::SandboxUnavailable)?;
+        let millis = u32::try_from(config.frames_timeout.as_millis()).unwrap_or(u32::MAX);
+        let mut request = request_header(OP_FRAMES, format, size).to_vec();
+        for field in [sampling.seconds, sampling.max_frames, millis] {
+            request.extend_from_slice(&field.to_be_bytes());
+        }
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|_| MediaError::SandboxUnavailable)?;
+        match read_reply_header(&mut stream).await? {
+            (STATUS_OK, 0) => {}
+            // A sidecar from before this operation calls it invalid.
+            (STATUS_INVALID, _) => return Err(MediaError::SandboxUnavailable),
+            (status, _) => return Err(status_error(status)),
+        }
+        send_input(&mut stream, input, size).await?;
+
+        let mut frames = Vec::new();
+        loop {
+            match read_reply_header(&mut stream).await? {
+                (STATUS_OK, 0) if !frames.is_empty() => return Ok(frames),
+                (STATUS_OK, FRAME_RECORD) if frames.len() < sampling.max_frames as usize => {
+                    let frame = read_record(&mut stream)
+                        .await
+                        .map_err(|_| MediaError::SandboxUnavailable)?;
+                    frames.push(frame);
+                }
+                (STATUS_OK, _) => return Err(MediaError::SandboxUnavailable),
+                (status, _) => return Err(status_error(status)),
+            }
+        }
+    };
+
+    timeout(deadline, work)
+        .await
+        .unwrap_or(Err(MediaError::Timeout))
+}
+
+async fn input_size(input: &mut Scratch, max_bytes: u64) -> Result<u64, MediaError> {
+    let src = input.file_mut();
+    src.seek(SeekFrom::Start(0))
+        .await
+        .map_err(|_| MediaError::Unavailable)?;
+    let size = src
+        .metadata()
+        .await
+        .map_err(|_| MediaError::Unavailable)?
+        .len();
+    if size == 0 {
+        return Err(MediaError::Invalid);
+    }
+    if size > max_bytes {
+        return Err(MediaError::TooLarge);
+    }
+    Ok(size)
+}
+
+fn request_header(op: u8, format: VideoFormat, size: u64) -> [u8; 16] {
+    let mut header = [0u8; 16];
+    header[0..4].copy_from_slice(REQ_MAGIC);
+    header[4] = PROTO_VERSION;
+    header[5] = op;
+    header[6] = format.as_u8();
+    header[8..16].copy_from_slice(&size.to_be_bytes());
+    header
+}
+
+async fn send_input(
+    stream: &mut UnixStream,
+    input: &mut Scratch,
+    size: u64,
+) -> Result<(), MediaError> {
+    let src = input.file_mut();
+    let mut sent = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src
+            .read(&mut buf)
+            .await
+            .map_err(|_| MediaError::Unavailable)?;
+        if n == 0 {
+            break;
+        }
+        sent = sent
+            .checked_add(n as u64)
+            .filter(|&v| v <= size)
+            .ok_or(MediaError::Integrity)?;
+        stream
+            .write_all(&buf[..n])
+            .await
+            .map_err(|_| MediaError::SandboxUnavailable)?;
+    }
+    if sent != size {
+        return Err(MediaError::Integrity);
+    }
+    stream
+        .shutdown()
+        .await
+        .map_err(|_| MediaError::SandboxUnavailable)
+}
+
+/// The status and payload length that start every answer and every frame record.
+async fn read_reply_header(stream: &mut UnixStream) -> Result<(u8, usize), MediaError> {
+    let mut header = [0u8; 9];
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| MediaError::SandboxUnavailable)?;
+    if &header[0..4] != RESP_MAGIC {
+        return Err(MediaError::SandboxUnavailable);
+    }
+    let length = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    Ok((header[4], length as usize))
+}
+
+fn status_error(status: u8) -> MediaError {
+    match status {
+        STATUS_INVALID => MediaError::Invalid,
+        STATUS_TIMEOUT => MediaError::Timeout,
+        STATUS_BUSY => MediaError::Busy,
+        STATUS_TOO_LARGE => MediaError::TooLarge,
+        _ => MediaError::SandboxUnavailable,
+    }
+}
+
+fn error_status(error: MediaError) -> u8 {
+    match error {
+        MediaError::Invalid => STATUS_INVALID,
+        MediaError::Timeout => STATUS_TIMEOUT,
+        MediaError::TooLarge => STATUS_TOO_LARGE,
+        _ => STATUS_UNAVAILABLE,
+    }
+}
+
+/// The sidecar's side of a frames job, with the video already in `input`.
+async fn answer_frames(
+    stream: &mut UnixStream,
+    job: FrameJob<'_>,
+    sampling: Sampling,
+) -> io::Result<()> {
+    // Writing has no limit of its own, so a client that stops reading is cut off here.
+    let cutoff = job.deadline + job.config.timeout;
+    let (to, mut from) = mpsc::channel::<(u64, Vec<u8>)>(1);
+    let out = &mut *stream;
+    // A failed write drops the receiver, which ends the job at its next frame.
+    let write = async move {
+        while let Some((at_ms, rgb)) = from.recv().await {
+            write_reply_header(out, STATUS_OK, FRAME_RECORD).await?;
+            out.write_all(&at_ms.to_be_bytes()).await?;
+            out.write_all(&rgb).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    let work = async { tokio::join!(job.frames(sampling, to), write) };
+    let Ok((done, written)) = tokio::time::timeout_at(cutoff.into(), work).await else {
+        return Ok(());
+    };
+    written?;
+    let status = done.map_or_else(error_status, |()| STATUS_OK);
+    write_sidecar_response(stream, status, &[]).await
 }
 
 /// Mandatory runtime containment self-check executed by `0x0 media-sandbox`
@@ -1463,9 +1932,31 @@ pub fn verify_sidecar_containment() -> Result<(), String> {
     Ok(())
 }
 
+/// A scratch file system too small for the largest input would fail every large video.
+fn check_scratch_size(dir: &Path, max_input_bytes: u64) -> Result<(), String> {
+    let path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| "media-sandbox: invalid scratch directory".to_owned())?;
+    // SAFETY: statvfs(3) only writes into the zeroed struct that it is given.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err("media-sandbox: cannot measure the scratch directory".to_owned());
+    }
+    let size = stat.f_blocks.saturating_mul(stat.f_frsize);
+    let needed = max_input_bytes.saturating_add(SCRATCH_HEADROOM);
+    if size <= needed {
+        return Err(format!(
+            "media-sandbox: {} holds {size} bytes, but must hold more than {needed} \
+             (--max-input-bytes plus 16 MiB)",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Run the dedicated read-only, networkless, secretless media sidecar daemon.
 pub async fn run_sidecar(socket_path: &Path, config: &SandboxConfig) -> Result<(), String> {
     verify_sidecar_containment()?;
+    check_scratch_size(Path::new("/tmp"), config.max_input_bytes)?;
 
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1528,16 +2019,20 @@ fn sidecar_shutdown_signal() -> Result<impl std::future::Future<Output = ()>, St
     })
 }
 
+async fn write_reply_header(stream: &mut UnixStream, status: u8, length: usize) -> io::Result<()> {
+    let mut hdr = [0u8; 9];
+    hdr[0..4].copy_from_slice(RESP_MAGIC);
+    hdr[4] = status;
+    hdr[5..9].copy_from_slice(&(length as u32).to_be_bytes());
+    stream.write_all(&hdr).await
+}
+
 async fn write_sidecar_response(
     stream: &mut UnixStream,
     status: u8,
     payload: &[u8],
 ) -> io::Result<()> {
-    let mut hdr = [0u8; 9];
-    hdr[0..4].copy_from_slice(RESP_MAGIC);
-    hdr[4] = status;
-    hdr[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    stream.write_all(&hdr).await?;
+    write_reply_header(stream, status, payload.len()).await?;
     if !payload.is_empty() {
         stream.write_all(payload).await?;
     }
@@ -1560,7 +2055,7 @@ async fn handle_sidecar_conn(
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let op = hdr[5];
-    if !matches!(op, OP_PROBE | OP_POSTER) {
+    if !matches!(op, OP_PROBE | OP_POSTER | OP_FRAMES) {
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let Some(format) = VideoFormat::from_u8(hdr[6]) else {
@@ -1576,7 +2071,30 @@ async fn handle_sidecar_conn(
         return write_sidecar_response(&mut stream, STATUS_TOO_LARGE, &[]).await;
     }
 
-    let _permit = if op == OP_POSTER {
+    // Frames: what to take and for how long, within this sidecar's own limits.
+    let frames = if op == OP_FRAMES {
+        let mut fields = [0u8; 12];
+        let read = timeout(Duration::from_secs(5), stream.read_exact(&mut fields)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+        }
+        let [seconds, max_frames, millis] = [0, 4, 8].map(|at| {
+            u32::from_be_bytes([fields[at], fields[at + 1], fields[at + 2], fields[at + 3]])
+        });
+        let sampling = Sampling {
+            seconds,
+            max_frames,
+        };
+        let limit = Duration::from_millis(millis.into());
+        if !sampling.valid() || limit > MAX_FRAMES_TIMEOUT {
+            return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+        }
+        Some((sampling, limit))
+    } else {
+        None
+    };
+
+    let _permit = if op != OP_PROBE {
         match job_lock.try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
@@ -1614,6 +2132,11 @@ async fn handle_sidecar_conn(
         Err(_) => return write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await,
     };
 
+    // The client sends the video only once the request is accepted.
+    if frames.is_some() {
+        write_sidecar_response(&mut stream, STATUS_OK, &[]).await?;
+    }
+
     let receive = async {
         let mut remaining = input_len;
         let mut buf = [0u8; 64 * 1024];
@@ -1641,6 +2164,18 @@ async fn handle_sidecar_conn(
         }
     }
 
+    if let Some((sampling, limit)) = frames {
+        let job = FrameJob {
+            config: &config,
+            input: &input_path,
+            out_dir: &out_dir,
+            bwrap: false,
+            format,
+            deadline: Instant::now() + limit,
+        };
+        return answer_frames(&mut stream, job, sampling).await;
+    }
+
     let input_str = match input_path.to_str() {
         Some(s) => s,
         None => return write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await,
@@ -1657,7 +2192,7 @@ async fn handle_sidecar_conn(
                 cmd.args(ffprobe_args(format, input_str));
                 spawn_and_collect_inner(
                     cmd,
-                    MAX_PROBE_BYTES,
+                    |out| read_bounded(out, MAX_PROBE_BYTES),
                     rem,
                     SpawnLimits::media(rem),
                     false,
@@ -1683,7 +2218,7 @@ async fn handle_sidecar_conn(
                             cmd.args(ffmpeg_single_frame_args(format, input_str));
                             match spawn_and_collect_inner(
                                 cmd,
-                                MAX_FRAME_BYTES,
+                                |out| read_bounded(out, MAX_FRAME_BYTES),
                                 rem,
                                 SpawnLimits::media(rem),
                                 false,
@@ -1711,7 +2246,7 @@ async fn handle_sidecar_conn(
                 cmd.args(ffmpeg_poster_args(format, input_str));
                 spawn_and_collect_inner(
                     cmd,
-                    MAX_POSTER_BYTES,
+                    |out| read_bounded(out, MAX_POSTER_BYTES),
                     config.timeout,
                     SpawnLimits::media(config.timeout),
                     false,
@@ -1737,5 +2272,179 @@ async fn handle_sidecar_conn(
             write_sidecar_response(&mut stream, STATUS_TOO_LARGE, &[]).await
         }
         Err(_) => write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{StreamExt, stream};
+
+    use super::*;
+    use crate::{
+        catalog::{ByteClass, ByteKind, FileFacts},
+        media::{Sampling, frames},
+    };
+
+    /// The sidecar's connection handler behind a socket, without the container checks.
+    fn sidecar(dir: &Path) -> (PathBuf, Arc<Mutex<()>>) {
+        let socket = dir.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let lock = Arc::new(Mutex::new(()));
+        let jobs = Arc::clone(&lock);
+        let config = Arc::new(SandboxConfig::default());
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(handle_sidecar_conn(
+                    stream,
+                    Arc::clone(&jobs),
+                    Arc::clone(&config),
+                ));
+            }
+        });
+        (socket, lock)
+    }
+
+    fn video(dir: &Path) -> Vec<u8> {
+        let out = dir.join("v.mp4");
+        let status = std::process::Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=s=64x48:r=10:d=10",
+            ])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::read(out).unwrap()
+    }
+
+    async fn ask(
+        bytes: &[u8],
+        max_frames: u32,
+        config: &SandboxConfig,
+    ) -> Result<Vec<(u64, Vec<u8>)>, MediaError> {
+        let mut scratch = Scratch::materialize(
+            &config.scratch_dir,
+            stream::iter([Ok(Bytes::copy_from_slice(bytes))]).boxed(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let facts = FileFacts {
+            kind: ByteKind::Binary,
+            class: ByteClass::Format("mp4".to_owned()),
+            revision: Some(1),
+            media: None,
+        };
+        let sampling = Sampling {
+            seconds: 1,
+            max_frames,
+        };
+        let found = frames(&mut scratch, &facts, sampling, config).await?;
+        Ok(found
+            .into_iter()
+            .map(|sampled| (sampled.at_ms, sampled.frame.rgb().to_vec()))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn the_sidecar_answers_frames_like_the_local_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, jobs) = sidecar(dir.path());
+        let local = SandboxConfig {
+            scratch_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        let remote = SandboxConfig {
+            socket: Some(socket.clone()),
+            ..local.clone()
+        };
+        let video = video(dir.path());
+
+        let found = ask(&video, 120, &remote).await.unwrap();
+        assert_eq!(found.len(), 10);
+        assert!(found == ask(&video, 120, &local).await.unwrap());
+
+        assert_eq!(
+            ask(b"not a video", 120, &remote).await.err(),
+            Some(MediaError::Invalid)
+        );
+        let hurried = SandboxConfig {
+            frames_timeout: Duration::from_millis(1),
+            ..remote.clone()
+        };
+        assert_eq!(
+            ask(&video, 120, &hurried).await.err(),
+            Some(MediaError::Timeout)
+        );
+
+        let held = jobs.lock().await;
+        assert_eq!(
+            ask(&video, 120, &remote).await.err(),
+            Some(MediaError::Busy)
+        );
+        drop(held);
+
+        // The sidecar holds its own limits, whatever a client asks for.
+        for (seconds, max_frames, millis) in [
+            (0u32, 1u32, 1000u32),
+            (1, 0, 1000),
+            (1, 601, 1000),
+            (1, 1, 600_001),
+        ] {
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
+            let mut request = request_header(OP_FRAMES, VideoFormat::Mp4, 1).to_vec();
+            for field in [seconds, max_frames, millis] {
+                request.extend_from_slice(&field.to_be_bytes());
+            }
+            stream.write_all(&request).await.unwrap();
+            let mut reply = [0u8; 9];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[4], STATUS_INVALID, "{seconds} {max_frames} {millis}");
+        }
+    }
+
+    /// A sidecar from before frames answers "invalid" to the operation it does not know.
+    #[tokio::test]
+    async fn an_old_or_absent_sidecar_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let config = SandboxConfig {
+            socket: Some(socket.clone()),
+            scratch_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        assert_eq!(
+            ask(b"video", 1, &config).await.err(),
+            Some(MediaError::SandboxUnavailable)
+        );
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 16];
+            stream.read_exact(&mut header).await.unwrap();
+            write_sidecar_response(&mut stream, STATUS_INVALID, &[])
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            ask(b"video", 1, &config).await.err(),
+            Some(MediaError::SandboxUnavailable)
+        );
+    }
+
+    #[test]
+    fn scratch_must_hold_the_largest_input() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(check_scratch_size(dir.path(), 0), Ok(()));
+        let message = check_scratch_size(dir.path(), 1 << 60).unwrap_err();
+        assert!(message.contains(&((1u64 << 60) + (16 << 20)).to_string()));
+        assert!(message.contains("holds"), "{message}");
     }
 }

@@ -39,6 +39,10 @@ impl Frame {
     pub fn new(rgb: Vec<u8>) -> Option<Self> {
         (rgb.len() == FRAME_BYTES).then_some(Self(rgb))
     }
+
+    pub fn rgb(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// The lowercase hex SHA-256 of the model file.
