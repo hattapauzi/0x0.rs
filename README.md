@@ -423,7 +423,7 @@ Maintenance deletes what has run out and rescans stored files. A scheduler queue
 | `bans` | hour | Removes network bans that have ended. |
 | `purges` | 15 minutes | Moves pending purges forward. |
 | `scans` | hour | [Scans](#malware-scanning) stored files that have no current result. |
-| `nsfw` | hour, and after an upload of a picture or video | [Scores](#nsfw-check) pictures and videos that have no current score. In `reject` it blocks stored files over the threshold. It runs beside the other jobs and does not hold them up. |
+| `nsfw` | hour, and after an upload of a picture or video, a restore, or a `scans` run with results | [Scores](#nsfw-check) pictures and videos that have no current score. In `reject` it blocks stored files over the threshold. It runs beside the other jobs and does not hold them up. |
 | `housekeeping` | day | Deletes expired staff sessions and confirmations, and job records older than 30 days. |
 
 Pick **one** of the two ways to run it: Compose or a systemd timer. Running both is safe but pointless: they share one queue.
