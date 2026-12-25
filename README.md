@@ -262,7 +262,7 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 - In very long files (longer than `SCAN_NSFW_FRAME_SECONDS` × `SCAN_NSFW_MAX_FRAMES`, 10 minutes by default) samples are spread out after the start, so **short scenes later on can be missed.**
 - **It is not a check for child abuse material** and must not be used as one.
 - Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM.
-- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, and files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
+- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
 - **Failing** (tried again): damaged files, such as a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
 - **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
 - Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
@@ -376,7 +376,7 @@ The threads (`--threads`, with `TasksMax` well above it), the size limit and the
 
 ## Reverse-Proxy Example (Nginx)
 
-Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: this includes the wait for the score; a file that takes longer answers `503`, and the check goes on, so sending it again later can succeed):
+Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) this includes the wait for the score; a file that takes longer answers `503`, and the check goes on, so sending it again later can succeed):
 
 ```nginx
 location / {
