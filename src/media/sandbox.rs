@@ -654,6 +654,15 @@ struct FfprobeStream {
     disposition: FfprobeDisposition,
 }
 
+impl FfprobeStream {
+    /// A still picture kept beside the media, not a chapter's thumbnails.
+    fn is_cover(&self) -> bool {
+        self.codec_type.as_deref() == Some("video")
+            && self.disposition.attached_pic == 1
+            && self.disposition.timed_thumbnails == 0
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct FfprobeDisposition {
     #[serde(default)]
@@ -1208,12 +1217,21 @@ fn frames_input_args(format: VideoFormat, edits: bool) -> Vec<&'static str> {
 /// A chapter thumbnail counts, because any track can be declared to be one.
 fn check_video_stream(probe: &[u8]) -> Result<(), MediaError> {
     let parsed: FfprobeJson = serde_json::from_slice(probe).map_err(|_| MediaError::Invalid)?;
-    let mut videos = parsed.streams.iter().filter(|stream| {
-        let cover =
-            stream.disposition.attached_pic == 1 && stream.disposition.timed_thumbnails == 0;
-        stream.codec_type.as_deref() == Some("video") && !cover
-    });
-    let video = videos.next().ok_or(MediaError::Invalid)?;
+    let mut videos = parsed
+        .streams
+        .iter()
+        .filter(|stream| stream.codec_type.as_deref() == Some("video") && !stream.is_cover());
+    let Some(video) = videos.next() else {
+        // Sound alone, as in an `.m4a`, is no damaged video: there is nothing to look at.
+        let sound = |stream: &FfprobeStream| stream.codec_type.as_deref() == Some("audio");
+        let alone = parsed.streams.iter().any(sound)
+            && parsed.streams.iter().all(|s| sound(s) || s.is_cover());
+        return Err(if alone {
+            MediaError::Unsupported
+        } else {
+            MediaError::Invalid
+        });
+    };
     if videos.next().is_some() {
         return Err(MediaError::Unsupported);
     }

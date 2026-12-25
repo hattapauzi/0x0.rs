@@ -6,7 +6,11 @@ use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures_util::{FutureExt, TryStreamExt};
 use sha2::{Digest, Sha256};
-use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{
+    PgExecutor, PgPool, Postgres, Row, Transaction,
+    postgres::PgRow,
+    types::chrono::{DateTime, Utc},
+};
 use tokio::{
     io::AsyncReadExt,
     sync::OwnedSemaphorePermit,
@@ -18,7 +22,7 @@ use super::{
     ByteClass, Catalog, Error, FileFacts, Pace, Staged,
     inspect::{HEAD_LIMIT, classify_head},
     publish::lock_digest,
-    scan::{self, FIRST_RETRY_SECONDS, POLL, RENEW, Rescan, STORED, hold, persist},
+    scan::{self, FIRST_RETRY_SECONDS, POLL, RENEW, Rescan, hold, persist},
 };
 use crate::{
     jobs::{self, Failure, JobError, JobKind, Lease},
@@ -181,16 +185,15 @@ pub(super) async fn apply_tx(
     Ok(Some(policy))
 }
 
-/// Makes every failed score of a stored file due again; how many.
+/// Makes every failed score due again, a refused upload's too; how many.
 pub(super) async fn retry_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64, Error> {
     // Rows in digest order, as for scans.
-    let failed: Vec<Vec<u8>> = sqlx::query_scalar(&format!(
+    let failed: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT s.digest FROM fhost.media_scores s
-         JOIN fhost.payloads p ON p.digest = s.digest {STORED}
-         WHERE g.generation IS NOT NULL AND NOT p.blocked AND NOT p.purge_pending
-             AND s.failure IS NOT NULL
-         ORDER BY s.digest FOR UPDATE OF s"
-    ))
+         JOIN fhost.payloads p ON p.digest = s.digest
+         WHERE NOT p.blocked AND NOT p.purge_pending AND s.failure IS NOT NULL
+         ORDER BY s.digest FOR UPDATE OF s",
+    )
     .fetch_all(&mut **tx)
     .await?;
     let due = sqlx::query(
@@ -201,6 +204,41 @@ pub(super) async fn retry_tx(tx: &mut Transaction<'_, Postgres>) -> Result<u64, 
     .execute(&mut **tx)
     .await?;
     Ok(due.rows_affected())
+}
+
+/// A score row that decides nothing any more: nothing of its digest is stored or on its way,
+/// and 30 days have passed since it was scored, was due, or its bytes last came.
+const FORGOTTEN: &str = "s.allowed_at IS NULL
+    AND (s.lease_until > $1) IS NOT TRUE
+    AND (s.scored_at > $1 - interval '30 days') IS NOT TRUE
+    AND (s.next_at > $1 - interval '30 days') IS NOT TRUE
+    AND NOT EXISTS (SELECT 1 FROM fhost.generations g WHERE g.digest = s.digest
+        AND (g.state <> 'absent' OR g.lease_until > $1 - interval '30 days'))";
+
+/// Deletes up to `limit` such rows, which refused uploads leave behind; how many.
+pub(crate) async fn forget_scores_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, sqlx::Error> {
+    // Digest and row, as `policy retry` locks rows alone; then judged again under both.
+    let digests: Vec<Vec<u8>> = sqlx::query_scalar(&format!(
+        "SELECT p.digest FROM fhost.media_scores s
+         JOIN fhost.payloads p ON p.digest = s.digest
+         WHERE {FORGOTTEN} LIMIT $2 FOR UPDATE OF p, s SKIP LOCKED"
+    ))
+    .bind(now)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    let deleted = sqlx::query(&format!(
+        "DELETE FROM fhost.media_scores s WHERE s.digest = ANY($2) AND {FORGOTTEN}"
+    ))
+    .bind(now)
+    .bind(digests)
+    .execute(&mut **tx)
+    .await?;
+    Ok(deleted.rows_affected())
 }
 
 /// Every stored media file, linked or not, each counted once.
@@ -447,11 +485,12 @@ pub enum ScoreGate {
     Refused,
     /// Larger than what is scored.
     TooLarge,
-    Unavailable,
+    /// With the seconds a recorded failure still waits, if that is why.
+    Unavailable(Option<u32>),
 }
 
 fn unavailable<E>(_: E) -> ScoreGate {
-    ScoreGate::Unavailable
+    ScoreGate::Unavailable(None)
 }
 
 /// What a waiting upload needs to know of its content.
@@ -466,6 +505,8 @@ struct Gate {
     model: Option<String>,
     /// Still in its back-off.
     failure: Option<String>,
+    /// Seconds until the recorded failure may be tried again.
+    wait: Option<i32>,
     leased: bool,
 }
 
@@ -477,6 +518,8 @@ const GATE: &str = "SELECT fhost.is_media_content(k.digest, $2) AS media,
         CASE WHEN CASE WHEN s.failure IN ('unsupported', 'limit') THEN s.failed_revision = $5
                        WHEN s.failure <> 'storage' THEN s.next_at > clock_timestamp() END
              THEN s.failure END AS failure,
+        CASE WHEN s.next_at > clock_timestamp()
+             THEN ceil(extract(epoch FROM s.next_at - clock_timestamp()))::integer END AS wait,
         coalesce(s.lease_until > clock_timestamp(), false) AS leased
     FROM (SELECT $1::bytea AS digest) k
     LEFT JOIN fhost.payloads p ON p.digest = k.digest
@@ -908,7 +951,7 @@ impl Catalog {
         wait: Duration,
     ) -> Result<(), ScoreGate> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
-            return Err(ScoreGate::Unavailable);
+            return Err(ScoreGate::Unavailable(None));
         }
         // A scan may have used the whole wait: what needs no waiting still gets its answer.
         timeout(
@@ -916,7 +959,7 @@ impl Catalog {
             self.score_or_follow(staged, extension),
         )
         .await
-        .unwrap_or(Err(ScoreGate::Unavailable))
+        .unwrap_or(Err(ScoreGate::Unavailable(None)))
     }
 
     async fn score_or_follow(&self, staged: &Staged, extension: &str) -> Result<(), ScoreGate> {
@@ -954,7 +997,7 @@ impl Catalog {
             }
             let Some((scorer, _)) = self.scoring() else {
                 tracing::warn!("NSFW scoring is required but no scorer socket is configured");
-                return Err(ScoreGate::Unavailable);
+                return Err(ScoreGate::Unavailable(None));
             };
             if let (Some(score), Some(model)) = (found.score, found.model)
                 && scorer.model().await.map_err(unavailable)?.as_str() == model
@@ -970,9 +1013,12 @@ impl Catalog {
             }
             match found.failure.as_deref() {
                 Some("limit") => return Err(ScoreGate::TooLarge),
-                Some(_) => return Err(ScoreGate::Unavailable),
+                Some(_) => {
+                    let wait = found.wait.and_then(|wait| u32::try_from(wait).ok());
+                    return Err(ScoreGate::Unavailable(wait));
+                }
                 // No lease is given on content that is being purged.
-                None if found.purging => return Err(ScoreGate::Unavailable),
+                None if found.purging => return Err(ScoreGate::Unavailable(None)),
                 None => {}
             }
             // The slot comes before the lease: a queued upload holds no digest.
@@ -1002,7 +1048,7 @@ impl Catalog {
         let scoring = self.scoring()?;
         let Ok(model) = scoring.0.model().await else {
             tracing::warn!("NSFW scorer unavailable");
-            return Some(ScoreGate::Unavailable);
+            return Some(ScoreGate::Unavailable(None));
         };
         let model = model.as_str();
         let lease = self.take_score_lease(staged.digest, model, SCORE_LEASE);
@@ -1014,7 +1060,7 @@ impl Catalog {
                 sleep(POLL).await;
                 return None;
             }
-            Err(_) => return Some(ScoreGate::Unavailable),
+            Err(_) => return Some(ScoreGate::Unavailable(None)),
         };
         let file = (staged.generation, staged.size, staged.digest);
         let judged = self.judge_leased(scoring, &policy, file, [false; 2], token);
@@ -1032,11 +1078,9 @@ impl Catalog {
                 tracing::warn!("upload could not be scored: nobody's failure");
                 // A lease that cannot be given back lapses.
                 let _ = self.release_score_lease(staged.digest, token, None).await;
-                return Some(ScoreGate::Unavailable);
+                return Some(ScoreGate::Unavailable(None));
             }
         };
-        let refused = policy.mode == Mode::Reject
-            && matches!(&outcome, Ok(scored) if scored.score > policy.threshold);
         let recorded = persist(false, Instant::now(), || {
             self.record_score(staged.digest, token, &policy, model, &outcome)
         })
@@ -1045,15 +1089,22 @@ impl Catalog {
         if !recorded {
             tracing::warn!("score was not recorded");
         }
+        // The policy may have moved while the file was scored: the one in force now
+        // decides, and a score taken with another sampling says nothing to it.
+        let now = self.nsfw_policy().await.ok().flatten().unwrap_or(policy);
+        let rejecting = now.mode == Mode::Reject;
+        let refused = rejecting
+            && now.sampling == policy.sampling
+            && matches!(&outcome, Ok(scored) if scored.score > now.threshold);
         // Here, so that a client that went away leaves no refused copy behind. Refused even
         // if it could not be recorded.
         if refused {
-            // These bytes may have a link from before they were scored: the job blocks it.
+            // The record blocks a stored copy; the job does if that failed.
             self.queue_scoring();
             self.discard_staged(&staged).await;
             return Some(ScoreGate::Refused);
         }
-        (!recorded).then_some(ScoreGate::Unavailable)
+        (!recorded && rejecting).then_some(ScoreGate::Unavailable(None))
     }
 
     async fn record_score(
@@ -1065,8 +1116,11 @@ impl Catalog {
         outcome: &Result<Scored, ScoreFailure>,
     ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await?;
+        // As the job does: a stored copy of these bytes may have a link already.
+        scan::lock_policy_tx(&mut tx).await?;
         let ours = record_score_tx(&mut tx, digest, token, policy, model, outcome).await?;
         if ours {
+            block_flagged_tx(&mut tx, digest).await?;
             tx.commit().await?;
         }
         Ok(ours)

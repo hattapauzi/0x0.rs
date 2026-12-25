@@ -2202,6 +2202,60 @@ async fn a_second_video_stream_cannot_hide_the_first() {
     assert_spread(&found, 9900, 5);
 }
 
+#[tokio::test]
+async fn sound_alone_is_unsupported_not_damaged() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+    let sine = ["-f", "lavfi", "-i", "sine=duration=1"];
+    let cover = dir.path().join("cover.png");
+    fs::write(&cover, make_raster_bytes(ImageFormat::Png, 16, 16)).unwrap();
+    let cover = [
+        "-i",
+        cover.to_str().unwrap(),
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-c:v",
+        "copy",
+        "-disposition:v:0",
+        "attached_pic",
+    ];
+    for (token, name, options) in [
+        ("mp4", "plain.mp4", &["-c:a", "aac"][..]),
+        (
+            "mp4",
+            "covered.mp4",
+            &[&cover[..], &["-c:a", "aac"]].concat(),
+        ),
+        ("webm", "opus.webm", &["-c:a", "libopus"]),
+    ] {
+        let sound = encode(name, &[&sine[..], options].concat());
+        assert_eq!(
+            frames_of(token, &sound, (5, 120), &config).await,
+            Err(MediaError::Unsupported),
+            "{name}"
+        );
+    }
+
+    // Anything besides sound and cover art could be something to look at.
+    let words = dir.path().join("words.srt");
+    fs::write(&words, "1\n00:00:00,000 --> 00:00:01,000\nwords\n").unwrap();
+    let subtitled = encode(
+        "subtitled.webm",
+        &[
+            &sine[..],
+            &["-i", words.to_str().unwrap(), "-c:a", "libopus"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        frames_of("webm", &subtitled, (5, 120), &config).await,
+        Err(MediaError::Invalid)
+    );
+}
+
 /// Every index and length in a file is the uploader's word.
 #[tokio::test]
 async fn forged_lengths_and_indexes_hide_nothing() {

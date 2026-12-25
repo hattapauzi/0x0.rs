@@ -1058,10 +1058,10 @@ async fn retry_covers_scans_and_scores(pool: PgPool) {
     )
     .await;
     row(&pool, "large", "failure, failed_revision", "'limit', 1").await;
-    // No stored bytes, so nothing to try again.
+    // A refused upload left no stored copy, and is tried again too.
     row(&pool, "absent", "failure, failed_revision", "'storage', 1").await;
     let (code, stdout, _) = zero(&pool, &["policy", "retry"], &[]).await;
-    assert_eq!((code, stdout.as_str()), (Some(0), "retry=3\n"));
+    assert_eq!((code, stdout.as_str()), (Some(0), "retry=4\n"));
     let waiting: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM fhost.media_scores
          WHERE next_at IS NOT NULL OR failed_revision IS NOT NULL",
@@ -1069,5 +1069,5 @@ async fn retry_covers_scans_and_scores(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(waiting, 1);
+    assert_eq!(waiting, 0);
 }

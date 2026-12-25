@@ -12,6 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool};
 use support::{WAIT, catalog, replica::database_url, session, wait_for_blocker};
 use tokio::{
@@ -455,6 +456,146 @@ async fn housekeeping(pool: PgPool) {
         .authenticate(Credential::Session(cookie))
         .await
         .unwrap();
+}
+
+/// Refused uploads leave score rows for content that is not stored.
+#[sqlx::test]
+async fn housekeeping_forgets_old_scores_of_nothing_stored(pool: PgPool) {
+    let (_root, m) = maintenance(&pool, 7).await;
+    const SCORE: &str = "model, frame_seconds, max_frames, score, frames, flagged_ms, scored_at";
+    let scored =
+        |ago: &str| format!("repeat('1', 64), 5, 120, 0.9, 1, '{{}}', now() - interval '{ago}'");
+    let old = scored("31 days");
+    // Name, the state of its only copy, when that copy was last touched, and the row.
+    let rows: [(&str, &str, i32, &str, String); 15] = [
+        ("scored", "absent", 31, SCORE, old.clone()),
+        (
+            "unsupported",
+            "absent",
+            31,
+            "failure",
+            "'unsupported'".into(),
+        ),
+        (
+            "failed",
+            "absent",
+            31,
+            "failure, next_at",
+            "'decoder', now() - interval '31 days'".into(),
+        ),
+        (
+            "lapsed",
+            "absent",
+            31,
+            "lease_token, lease_until",
+            "gen_random_uuid(), now() - interval '1 second'".into(),
+        ),
+        ("young-score", "absent", 31, SCORE, scored("29 days")),
+        (
+            "young-failure",
+            "absent",
+            31,
+            "failure, next_at",
+            "'decoder', now() - interval '29 days'".into(),
+        ),
+        (
+            "waiting",
+            "absent",
+            31,
+            "failure, next_at",
+            "'scorer', now() + interval '1 day'".into(),
+        ),
+        ("young-upload", "absent", 29, "failure", "'limit'".into()),
+        ("stored", "present", 31, SCORE, old.clone()),
+        ("staged", "verified", 31, SCORE, old.clone()),
+        ("leaving", "deleting", 31, SCORE, old.clone()),
+        (
+            "allowed",
+            "absent",
+            31,
+            "allowed_at",
+            "now() - interval '31 days'".into(),
+        ),
+        (
+            "leased",
+            "absent",
+            31,
+            "lease_token, lease_until",
+            "gen_random_uuid(), now() + interval '1 minute'".into(),
+        ),
+        ("in-use", "absent", 31, SCORE, old.clone()),
+        ("retrying", "absent", 31, "failure", "'scorer'".into()),
+    ];
+    for (name, state, days, columns, values) in rows {
+        let digest = Sha256::digest(name).to_vec();
+        sqlx::query("INSERT INTO fhost.payloads (digest) VALUES ($1)")
+            .bind(&digest)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO fhost.generations
+                 (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+             SELECT g, 'private/' || g::text, 'ordinary', $1, g,
+                    now() - make_interval(days => $2), $3, 1
+             FROM (SELECT gen_random_uuid() AS g) id",
+        )
+        .bind(state)
+        .bind(days)
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO fhost.media_scores (digest, {columns}) VALUES ($1, {values})"
+        ))
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let digest = |name: &str| Sha256::digest(name).to_vec();
+    let mut other = session(&pool).await;
+    let mut lock = other.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.payloads WHERE digest = $1 FOR UPDATE")
+        .bind(digest("in-use"))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // As `policy retry` holds them: the score row and not its digest.
+    sqlx::query("SELECT 1 FROM fhost.media_scores WHERE digest = $1 FOR UPDATE")
+        .bind(digest("retrying"))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        run(&m, JobKind::Housekeeping).await,
+        Ran::Done(JobKind::Housekeeping)
+    );
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT digest FROM fhost.media_scores")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for (name, kept) in [
+        ("scored", false),
+        ("unsupported", false),
+        ("failed", false),
+        ("lapsed", false),
+        ("young-score", true),
+        ("young-failure", true),
+        ("waiting", true),
+        ("young-upload", true),
+        ("stored", true),
+        ("staged", true),
+        ("leaving", true),
+        ("allowed", true),
+        ("leased", true),
+        ("in-use", true),
+        ("retrying", true),
+    ] {
+        assert_eq!(left.contains(&digest(name)), kept, "{name}");
+    }
 }
 
 /// An apply holds its session and confirmation locks: the job passes over both.

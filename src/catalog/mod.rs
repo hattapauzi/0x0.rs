@@ -115,6 +115,12 @@ impl Catalog {
         self
     }
 
+    /// How many uploads this server scores at once; four unless set.
+    pub fn with_score_slots(mut self, slots: usize) -> Self {
+        self.score_slots = Arc::new(Semaphore::new(slots));
+        self
+    }
+
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }

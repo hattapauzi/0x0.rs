@@ -81,6 +81,9 @@ pub struct Cli {
     /// Files that one process takes frames from at once, 1 to 4, default 1.
     #[arg(long, global = true)]
     scan_nsfw_decoders: Option<u32>,
+    /// Uploads that one server scores at once under `reject`, 1 to 16, default 4.
+    #[arg(long, global = true)]
+    scan_nsfw_uploads: Option<u32>,
     #[arg(long, global = true)]
     access_trusted_proxies: Option<String>,
     #[arg(long, global = true)]
@@ -493,6 +496,7 @@ pub struct Settings {
     pub scan_nsfw_per_frame: Duration,
     pub scan_nsfw_decode: Duration,
     pub scan_nsfw_decoders: usize,
+    pub scan_nsfw_uploads: usize,
     pub expired_link_days: u32,
 }
 
@@ -577,6 +581,7 @@ struct ScanFileConfig {
     nsfw_max_frames: Option<u32>,
     nsfw_max_bytes: Option<u64>,
     nsfw_decoders: Option<u32>,
+    nsfw_uploads: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -783,6 +788,7 @@ impl Settings {
         let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
         let scan_nsfw_decode = load_scan_nsfw_decode(cli, &file.scan, &lookup)?;
         let scan_nsfw_decoders = load_scan_nsfw_decoders(cli, &file.scan, &lookup)?;
+        let scan_nsfw_uploads = load_scan_nsfw_uploads(cli, &file.scan, &lookup)?;
         let scan_nsfw_scorer_socket = load_socket(
             cli.scan_nsfw_scorer_socket.clone(),
             lookup("SCAN_NSFW_SCORER_SOCKET"),
@@ -822,6 +828,7 @@ impl Settings {
             scan_nsfw_per_frame,
             scan_nsfw_decode,
             scan_nsfw_decoders,
+            scan_nsfw_uploads,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
@@ -918,6 +925,25 @@ fn load_scan_nsfw_decoders(
         return Err(ConfigError(GUIDANCE));
     }
     Ok(decoders as usize)
+}
+
+fn load_scan_nsfw_uploads(
+    cli: &Cli,
+    file: &ScanFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<usize, ConfigError> {
+    const GUIDANCE: &str = "scan: SCAN_NSFW_UPLOADS must be between 1 and 16";
+    let uploads = access::number(
+        cli.scan_nsfw_uploads,
+        lookup("SCAN_NSFW_UPLOADS"),
+        file.nsfw_uploads,
+        4,
+        GUIDANCE,
+    )?;
+    if !(1..=16).contains(&uploads) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(uploads as usize)
 }
 
 fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, ConfigError> {
@@ -1478,6 +1504,33 @@ mod tests {
         }
         fs::write(&path, "[scan]\nnsfw_decoders = 2\n").unwrap();
         assert_eq!(decoders(None), Ok(2));
+    }
+
+    #[test]
+    fn scan_nsfw_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let uploads = |value: Option<&str>| {
+            load(&path, &["check"], |key| match key {
+                "SCAN_NSFW_UPLOADS" => value.map(str::to_owned),
+                _ => fixture_database(key),
+            })
+            .map(|settings| settings.scan_nsfw_uploads)
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(uploads(None), Ok(4));
+        assert_eq!(uploads(Some("1")), Ok(1));
+        assert_eq!(uploads(Some("16")), Ok(16));
+        for bad in ["0", "17", "", "two"] {
+            assert_eq!(
+                uploads(Some(bad)),
+                Err("scan: SCAN_NSFW_UPLOADS must be between 1 and 16".to_owned()),
+                "{bad}"
+            );
+        }
+        fs::write(&path, "[scan]\nnsfw_uploads = 2\n").unwrap();
+        assert_eq!(uploads(None), Ok(2));
     }
 
     #[test]

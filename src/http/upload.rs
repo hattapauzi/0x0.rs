@@ -176,7 +176,7 @@ async fn check(
     renewing(permit, gate).await.map_err(|gate| match gate {
         ScoreGate::Refused => UploadError::Restricted,
         ScoreGate::TooLarge => UploadError::Unscorable,
-        ScoreGate::Unavailable => UploadError::Saturated(SCAN_RETRY_SECONDS),
+        ScoreGate::Unavailable(wait) => UploadError::Saturated(wait.unwrap_or(SCAN_RETRY_SECONDS)),
     })
 }
 
@@ -308,6 +308,7 @@ async fn run_upload(
     let media = nsfw::is_media(&facts.class, name.extension());
     let mut rechecks = 0;
     let published = loop {
+        let before = state.catalog.nsfw_policy().await.ok().flatten();
         let published = state.catalog.publish_upload(
             &staged,
             name.clone(),
@@ -316,12 +317,13 @@ async fn run_upload(
             context,
         );
         match published.await {
-            // The policy moved under the upload: check it again. Only under `reject`; a
-            // scan policy that moved keeps its 503.
+            // The policy moved under the upload: check it again. Only under `reject`, or
+            // when the NSFW policy has just changed; a scan policy that moved keeps its 503.
             Err(CatalogError::Unscanned)
                 if rechecks < RECHECKS
                     && matches!(state.catalog.nsfw_policy().await,
-                        Ok(Some(policy)) if policy.mode == nsfw::Mode::Reject) =>
+                        Ok(now) if now != before
+                            || now.is_some_and(|policy| policy.mode == nsfw::Mode::Reject)) =>
             {
                 rechecks += 1;
                 check(state, scanner, &staged, name.extension(), received, permit).await?;

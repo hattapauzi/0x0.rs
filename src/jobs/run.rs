@@ -788,6 +788,7 @@ async fn housekeeping(tx: &mut Transaction<'_, Postgres>) -> Result<bool, sqlx::
     .execute(&mut **tx)
     .await?
     .rows_affected();
+    left -= nsfw::forget_scores_tx(tx, now, left as i64).await?;
     Ok(left == 0)
 }
 
