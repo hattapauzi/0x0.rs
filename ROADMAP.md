@@ -71,7 +71,7 @@ Identical uploads share one link today. The first three items therefore need lin
 
 - **Safer restores:** restoring an old backup keeps the blocks and deletions that staff made after it.
 - **A second factor for staff**, such as one-time codes or passkeys.
-- **Fair use of the malware scanner:** no single client can occupy every scan slot of a server.
+- **Fair use of the checks:** no single client can occupy every malware scan or NSFW check slot of a server.
 - **Keep expired link records for good**, as an option next to `MAINTENANCE_EXPIRED_LINK_DAYS`.
 
 **Reach**
@@ -81,7 +81,7 @@ Identical uploads share one link today. The first three items therefore need lin
 
 ## Known limitations
 
-- All uploads on a server share four malware scan slots. Files that are slow to scan can delay others.
+- All uploads on a server share four malware scan slots, and in `reject` a limited number of NSFW check slots. Files that are slow to check can delay others.
 - ARM64 is prepared but not tested yet. CI tests it from v0.7, and it is supported from v1.0.
 - The NSFW check looks at samples of a video or animation, so it can miss a short scene. Transparent pictures are scored on a white background.
 - The upload page does not yet link its hints to its fields for screen readers.
