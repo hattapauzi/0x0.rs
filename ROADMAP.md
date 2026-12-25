@@ -107,6 +107,6 @@ These do not fit the project, before or after v1.0:
 - **To propose something**, open an issue. Describe the problem, who has it, and what happens today, before the solution.
 - **To work on an item**, say so in its issue first, so that we can agree on the scope. Items under consideration need that agreement before any code.
 - **For anything that opens uploaded files, blocks or deletes content, or changes the database**, include the risks and how you will test them.
-- **Report security problems, and ways around the malware or NSFW checks, privately to the maintainers**, not in a public issue.
+- **Report security problems, and ways around the malware or NSFW checks, privately**, as [SECURITY.md](SECURITY.md) describes.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the rules on authorship, licences and tests.
