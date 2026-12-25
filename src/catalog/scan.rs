@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// How often a waiting upload looks at the row again.
-const POLL: Duration = Duration::from_millis(500);
+pub(super) const POLL: Duration = Duration::from_millis(500);
 /// Outlives [`SCAN_BUDGET`] with room to record the result.
 const LEASE_SECONDS: f64 = 330.0;
 /// Opening the staged copy and the client's own 280 s limit.
@@ -601,7 +601,7 @@ async fn record_scan_tx(
 
 /// Records until it works: a detection while its lease could still record it, anything
 /// else a few times.
-async fn persist<T, E, F: Future<Output = Result<T, E>>>(
+pub(super) async fn persist<T, E, F: Future<Output = Result<T, E>>>(
     detection: bool,
     lease_over: Instant,
     mut record: impl FnMut() -> F,
