@@ -36,6 +36,8 @@ struct Walk<'a> {
     counted: Vec<u64>,
     /// The samples of the `moov` tables.
     tabled: u64,
+    /// Bodies that ffmpeg does not look for boxes in: media data and text.
+    data: Vec<(u64, u64)>,
 }
 
 impl Walk<'_> {
@@ -149,6 +151,52 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Notes the text in `moov`, where any word may be a header's name. Only what the walk
+    /// comes to counts: a header elsewhere in the same boxes is one that ffmpeg may read.
+    fn text(&mut self, parent: &Head, depth: u8) -> Result<(), MediaError> {
+        let mut at = parent.body;
+        // A `meta` may have a version ahead of its boxes, the first of which is a `hdlr`.
+        if &parent.kind == b"meta" {
+            if parent.end - at < 12 {
+                return Ok(());
+            }
+            if &self.bytes::<4>(at + 4)? != b"hdlr" {
+                at += 4;
+                if &self.bytes::<4>(at + 4)? != b"hdlr" {
+                    return Ok(());
+                }
+            }
+        }
+        while parent.end - at >= 8 {
+            let Some(child) = self.head(at, parent.end)? else {
+                break;
+            };
+            at = child.end;
+            match &child.kind {
+                b"trak" | b"mdia" | b"udta" | b"meta" | b"ilst" if depth > 0 => {
+                    self.text(&child, depth - 1)?
+                }
+                // Those in `ilst` start with a copyright sign or are numbers.
+                [0 | 0xa9, ..]
+                | b"----"
+                | b"desc"
+                | b"ldes"
+                | b"aART"
+                | b"cprt"
+                | b"keys"
+                | b"hdlr"
+                | b"chpl"
+                | b"name"
+                | b"titl"
+                | b"dscp"
+                | b"uuid"
+                | b"XMP_" => self.data.push((child.body, child.end)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// One part of the media, late or not, is all that players agree on: a list that repeats,
     /// reorders, pauses or changes speed is shown differently from one to the next.
     fn edits(&mut self, edts: &Head) -> Result<(), MediaError> {
@@ -254,7 +302,7 @@ fn looks_like_a_box(bytes: &[u8], room: u64) -> bool {
 struct Walked {
     /// Starts of the headers that were counted or checked, ascending.
     counted: Vec<u64>,
-    /// Bodies of the top-level `mdat`s, ascending. ffmpeg does not look for boxes in them.
+    /// Bodies that ffmpeg does not look for boxes in, ascending.
     data: Vec<(u64, u64)>,
     /// There are `moof`s, so their counts are relied on.
     fragmented: bool,
@@ -315,8 +363,9 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
         boxes: 0,
         counted: Vec::new(),
         tabled: 0,
+        data: Vec::new(),
     };
-    let (mut starts, mut data, mut references) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut starts, mut references) = (Vec::new(), Vec::new());
     let mut fragments = Vec::new();
     let mut at = 0;
     while at < length {
@@ -334,8 +383,12 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
                 walk.counted.push(at);
                 walk.references(&head, &mut references)?;
             }
-            b"moov" => walk.movie(&head, &[b"trak", b"mdia", b"minf", b"stbl"])?,
-            b"mdat" => data.push((head.body, head.end)),
+            b"moov" => {
+                walk.movie(&head, &[b"trak", b"mdia", b"minf", b"stbl"])?;
+                // As deep as `trak`, `udta`, `meta`, `ilst`.
+                walk.text(&head, 4)?;
+            }
+            b"mdat" | b"uuid" => walk.data.push((head.body, head.end)),
             _ => {}
         }
         at = head.end;
@@ -348,7 +401,7 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
         .any(|to| *to != length && starts.binary_search(to).is_err());
     let mut walked = Walked {
         counted: walk.counted,
-        data,
+        data: walk.data,
         fragmented,
     };
     walked.counted.sort_unstable();
@@ -570,6 +623,49 @@ mod tests {
         ] {
             assert_eq!(read(&file).err(), Some(MediaError::Invalid), "{file:?}");
         }
+    }
+
+    /// A title may spell a header: Mittelstand, Edelstahl.
+    #[test]
+    fn words_in_text_boxes_are_not_headers() {
+        let word = b"\0\0\0\x01\0\0\0\0Mittelstand";
+        let hdlr = boxed(b"hdlr", word);
+        let title = boxed(b"\xa9nam", &boxed(b"data", word));
+        let list = boxed(b"ilst", &title);
+        let meta = |boxes: &[u8]| boxed(b"meta", boxes);
+        let udta = |boxes: &[u8]| boxed(b"moov", &boxed(b"udta", boxes));
+        let inside = [&hdlr[..], &list].concat();
+        for file in [
+            udta(&meta(&[&[0; 4][..], &inside].concat())),
+            udta(&meta(&inside)),
+            boxed(b"moov", &meta(&inside)),
+            track(&boxed(b"mdia", &hdlr)),
+            boxed(b"uuid", word),
+            boxed(b"moov", &boxed(b"uuid", word)),
+        ] {
+            assert_eq!(read(&file), Ok(vec![]), "{file:?}");
+        }
+        // Only where the walk comes to: ffmpeg looks for a `hdlr` further on in a `meta`
+        // that does not start with one, and reads a list that stands on its own.
+        let off = [&[0; 4][..], &boxed(b"free", b""), &inside].concat();
+        let list = elst(0, &[(5, ONCE)]);
+        for file in [
+            udta(&meta(&off)),
+            udta(&list),
+            udta(&meta(&[&hdlr[..], &boxed(b"ilst", &list)].concat())),
+        ] {
+            assert_eq!(read(&file).err(), Some(MediaError::Invalid), "{file:?}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_boxes_are_not_followed_down() {
+        let levels = 1_500_000u32;
+        let nested: Vec<u8> = (1..=levels)
+            .rev()
+            .flat_map(|level| [&(8 * level).to_be_bytes()[..], b"udta"].concat())
+            .collect();
+        assert_eq!(read(&boxed(b"moov", &nested)), Ok(vec![]));
     }
 
     #[test]
