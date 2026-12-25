@@ -1,4 +1,4 @@
-//! What an MP4's box headers say about its fragments.
+//! What an MP4's box headers say about its fragments and its edit lists.
 //!
 //! ffmpeg stops at a fragment header that it cannot read, exits 0 and may say nothing, while a
 //! browser plays on. So the headers are read here as well, and the caller holds the packets
@@ -34,9 +34,8 @@ struct Walk<'a> {
     boxes: usize,
     /// Where the headers that were counted or checked start.
     counted: Vec<u64>,
-    /// The samples of the `moov` tables, and whether `moov` announces fragments.
+    /// The samples of the `moov` tables.
     tabled: u64,
-    extends: bool,
 }
 
 impl Walk<'_> {
@@ -116,17 +115,26 @@ impl Walk<'_> {
     }
 
     /// Reads `moov`, going down `path` to the sample tables. What does not fit is left there:
-    /// a count that falls short only refuses, and plain files are not judged by it.
+    /// a count that falls short only refuses, and plain files are not judged by it. An edit
+    /// list left there is found off the walk.
     fn movie(&mut self, parent: &Head, path: &[&[u8; 4]]) -> Result<(), MediaError> {
         let mut at = parent.body;
+        let mut edited = false;
         while parent.end - at >= 8 {
             let Some(child) = self.head(at, parent.end)? else {
                 break;
             };
             at = child.end;
+            // Three steps are left inside a `trak`, the one place for its `edts`.
+            if path.len() == 3 && &child.kind == b"edts" {
+                if edited {
+                    return Err(MediaError::Invalid);
+                }
+                edited = true;
+                self.edits(&child)?;
+            }
             match path.split_first() {
                 Some((&next, rest)) if &child.kind == next => self.movie(&child, rest)?,
-                Some(_) => self.extends |= &child.kind == b"mvex",
                 None if matches!(&child.kind, b"stsz" | b"stz2") => {
                     if child.end - child.body < 12 {
                         return Err(MediaError::Invalid);
@@ -135,7 +143,55 @@ impl Walk<'_> {
                     let samples = self.word(child.body + 8)?.into();
                     self.tabled = self.tabled.saturating_add(samples);
                 }
-                None => {}
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One part of the media, late or not, is all that players agree on: a list that repeats,
+    /// reorders, pauses or changes speed is shown differently from one to the next.
+    fn edits(&mut self, edts: &Head) -> Result<(), MediaError> {
+        let mut at = edts.body;
+        let mut listed = false;
+        while let Some(list) = self.child(&mut at, edts.end)? {
+            if &list.kind != b"elst" {
+                continue;
+            }
+            let room = list.end - list.body;
+            if listed || room < 8 {
+                return Err(MediaError::Invalid);
+            }
+            listed = true;
+            self.counted.push(list.start);
+            let [version] = self.bytes(list.body)?;
+            let entry = match version {
+                0 => 12,
+                1 => 20,
+                _ => return Err(MediaError::Invalid),
+            };
+            let count = u64::from(self.word(list.body + 4)?);
+            // Where the count and the box's size differ, ffmpeg goes by the size.
+            if count > 2 || room != 8 + entry * count {
+                return Err(MediaError::Invalid);
+            }
+            for index in 0..count {
+                let edit = list.body + 8 + entry * index;
+                let (start, rate) = if version == 0 {
+                    let start = self.word(edit + 4)? as i32;
+                    (start.into(), self.word(edit + 8)?)
+                } else {
+                    (self.long(edit + 8)? as i64, self.word(edit + 16)?)
+                };
+                // An empty edit may come before the one that shows the media.
+                let fits = if index + 1 == count {
+                    start >= 0 && rate == 0x0001_0000
+                } else {
+                    start == -1
+                };
+                if !fits {
+                    return Err(MediaError::Invalid);
+                }
             }
         }
         Ok(())
@@ -202,8 +258,6 @@ struct Walked {
     data: Vec<(u64, u64)>,
     /// There are `moof`s, so their counts are relied on.
     fragmented: bool,
-    /// Something could lead a player to a fragment inside an `mdat`.
-    indexed: bool,
 }
 
 /// Looks through the whole file for headers that the walk did not count: behind a box with a
@@ -219,7 +273,7 @@ fn hidden_headers(file: &File, length: u64, walked: &Walked) -> Result<bool, Med
             .map_err(|_| MediaError::Unavailable)?;
         for index in 0..filled.min(CHUNK) {
             let found = &buffer[index..filled];
-            let Some(kind @ (b"moof" | b"cmov" | b"sidx" | b"trun" | b"stsz" | b"stz2")) =
+            let Some(kind @ (b"moof" | b"cmov" | b"sidx" | b"elst" | b"trun" | b"stsz" | b"stz2")) =
                 found.first_chunk::<4>()
             else {
                 continue;
@@ -236,11 +290,10 @@ fn hidden_headers(file: &File, length: u64, walked: &Walked) -> Result<bool, Med
                 .is_some_and(|payload| payload.iter().any(|&byte| byte < 0x20));
             let box_follows = || looks_like_a_box(&found[4..], length - at - 4);
             let refused = match kind {
-                // A finished "hybrid" recording keeps its old `moof`s in its `mdat`, and
-                // with nothing to lead there no player reads them.
-                b"moof" => (!in_data || walked.indexed) && box_follows(),
-                // A compressed `moov`: what is in it cannot be searched.
-                b"cmov" => !in_data && box_follows(),
+                // `cmov` is a compressed `moov`: what is in it cannot be searched.
+                b"moof" | b"cmov" => !in_data && box_follows(),
+                // ffmpeg reads an edit list even where its header looks like text.
+                b"elst" => !in_data,
                 b"sidx" => !in_data && numbers,
                 _ => !in_data && walked.fragmented && numbers,
             };
@@ -262,10 +315,9 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
         boxes: 0,
         counted: Vec::new(),
         tabled: 0,
-        extends: false,
     };
     let (mut starts, mut data, mut references) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut fragments, mut indexed) = (Vec::new(), false);
+    let mut fragments = Vec::new();
     let mut at = 0;
     while at < length {
         let Some(head) = walk.head(at, length)? else {
@@ -281,11 +333,9 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
             b"sidx" => {
                 walk.counted.push(at);
                 walk.references(&head, &mut references)?;
-                indexed = true;
             }
             b"moov" => walk.movie(&head, &[b"trak", b"mdia", b"minf", b"stbl"])?,
             b"mdat" => data.push((head.body, head.end)),
-            b"mfra" => indexed = true,
             _ => {}
         }
         at = head.end;
@@ -300,7 +350,6 @@ pub(super) fn fragments(file: &File) -> Result<Vec<Fragment>, MediaError> {
         counted: walk.counted,
         data,
         fragmented,
-        indexed: indexed || fragmented || walk.extends || cut,
     };
     walked.counted.sort_unstable();
     if (cut && fragmented) || astray || hidden_headers(file, length, &walked)? {
@@ -390,7 +439,6 @@ mod tests {
         assert!(read(&[&boxed(b"mdat", b"data")[..], b"junk"].concat()).is_ok());
         // Beyond the walk, inside another box, or swallowed by one.
         for hidden in [
-            boxed(b"mdat", &moof(&[1])),
             boxed(b"udta", &moof(&[1])),
             boxed(b"udta", &sidx(0)),
             boxed(b"udta", &trun(1)),
@@ -415,15 +463,112 @@ mod tests {
         }
     }
 
-    /// A finished hybrid recording: plain, its old fragments left in the data.
+    /// Players do not look for boxes in an `mdat`: only an index could lead one there.
     #[test]
-    fn a_plain_file_may_keep_old_fragments_in_its_data() {
+    fn a_fragment_in_the_data_is_read_only_through_an_index() {
         let hybrid = [boxed(b"mdat", &moof(&[1])), moov(1)].concat();
         assert_eq!(read(&hybrid), Ok(vec![]));
-        // Not once something could lead a player back to them.
-        let extends = boxed(b"moov", &boxed(b"mvex", b""));
-        for lead in [extends, boxed(b"mfra", b""), sidx(0)] {
-            assert!(read(&[&hybrid[..], &lead].concat()).is_err());
+        let swallowed = [moof(&[1]), boxed(b"mdat", &moof(&[1]))].concat();
+        assert!(read(&swallowed).is_ok());
+        let first = moof(&[1]).len() as u32 + 8;
+        let led = [sidx(first), swallowed].concat();
+        assert_eq!(read(&led).err(), Some(MediaError::Invalid));
+    }
+
+    /// An `elst` of `version` with `edits` of (start, rate).
+    fn elst(version: u8, edits: &[(i64, u32)]) -> Vec<u8> {
+        let mut body = vec![version, 0, 0, 0];
+        body.extend((edits.len() as u32).to_be_bytes());
+        for &(start, rate) in edits {
+            if version == 0 {
+                body.extend(9u32.to_be_bytes());
+                body.extend((start as i32).to_be_bytes());
+            } else {
+                body.extend(9u64.to_be_bytes());
+                body.extend(start.to_be_bytes());
+            }
+            body.extend(rate.to_be_bytes());
+        }
+        boxed(b"elst", &body)
+    }
+
+    /// A `moov` of one track that holds `inside`.
+    fn track(inside: &[u8]) -> Vec<u8> {
+        boxed(b"moov", &boxed(b"trak", inside))
+    }
+
+    fn edts(lists: &[u8]) -> Vec<u8> {
+        boxed(b"edts", lists)
+    }
+
+    const ONCE: u32 = 0x0001_0000;
+
+    #[test]
+    fn an_edit_list_is_an_offset_and_one_part() {
+        for version in [0, 1] {
+            for edits in [&[][..], &[(5, ONCE)], &[(-1, ONCE), (0, ONCE)]] {
+                let file = track(&edts(&elst(version, edits)));
+                assert_eq!(read(&file), Ok(vec![]), "{version}: {edits:?}");
+            }
+            for edits in [
+                &[(0, ONCE), (5, ONCE)][..],
+                &[(0, ONCE), (-1, ONCE)],
+                &[(-1, ONCE)],
+                &[(-1, ONCE), (-1, ONCE), (0, ONCE)],
+                &[(-2, ONCE)],
+                &[(0, 0)],
+                &[(0, 2 * ONCE)],
+                &[(0, ONCE + 1)],
+            ] {
+                let file = track(&edts(&elst(version, edits)));
+                let found = read(&file).err();
+                assert_eq!(found, Some(MediaError::Invalid), "{version}: {edits:?}");
+            }
+        }
+        // A 64-bit box size.
+        let list = elst(0, &[(5, ONCE)]);
+        let large = [
+            &1u32.to_be_bytes()[..],
+            b"elst",
+            &(list.len() as u64 + 8).to_be_bytes(),
+            &list[8..],
+        ]
+        .concat();
+        assert_eq!(read(&track(&edts(&large))), Ok(vec![]));
+        // Each track has its own, and picture data is not searched.
+        let one = boxed(b"trak", &edts(&elst(0, &[(5, ONCE)])));
+        let two = boxed(b"moov", &one.repeat(2));
+        assert_eq!(read(&two), Ok(vec![]));
+        assert_eq!(read(&boxed(b"mdat", &elst(0, &[]))), Ok(vec![]));
+    }
+
+    /// ffmpeg counts the edits by the box's size, and reads a list wherever it comes on one.
+    #[test]
+    fn every_edit_list_that_ffmpeg_reads_is_checked() {
+        let good = elst(0, &[(5, ONCE)]);
+        let mut understated = elst(0, &[(5, ONCE), (5, ONCE)]);
+        understated[15] = 1;
+        let mut overstated = good.clone();
+        overstated[15] = 2;
+        let mut unknown = good.clone();
+        unknown[8] = 2;
+        // Nothing but printable bytes ahead of the edits.
+        let mut printable = good.clone();
+        printable[8..16].fill(b' ');
+        for file in [
+            track(&edts(&understated)),
+            track(&edts(&overstated)),
+            track(&edts(&unknown)),
+            track(&edts(&boxed(b"elst", b""))),
+            track(&edts(&[&good[..], &good].concat())),
+            track(&[edts(&good), edts(&good)].concat()),
+            track(&good),
+            track(&boxed(b"udta", &good)),
+            track(&[edts(&good), boxed(b"udta", &printable)].concat()),
+            boxed(b"moov", &edts(&good)),
+            good.clone(),
+        ] {
+            assert_eq!(read(&file).err(), Some(MediaError::Invalid), "{file:?}");
         }
     }
 

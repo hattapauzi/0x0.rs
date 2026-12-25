@@ -240,7 +240,9 @@ impl Sampling {
 /// sampling distance in the same unit. Each picture is on screen until the next, but counts for
 /// at most twice the gap. That time is cut into equal windows no longer than the gap, unless
 /// `max` makes them so, and the picture shown at a random moment of each is taken: a fixed
-/// schedule can be dodged. The first and last pictures are always taken, given `max` of 3.
+/// schedule can be dodged. Where they would be longer, half of them keep the gap's length and
+/// cover the start, which everybody sees. The first and last pictures are always taken, given
+/// `max` of 3.
 fn choose(
     times: &[u64],
     gap: u64,
@@ -263,11 +265,22 @@ fn choose(
     };
     let total: u64 = (ends..count - ends).map(span).sum();
     let windows = total.div_ceil(gap).min((max - 2 * ends) as u64);
+    // A single window has no others to leave the rest to.
+    let head = if windows > 1 && total > windows * gap {
+        windows.div_ceil(2)
+    } else {
+        0
+    };
+    // Where the first `n` windows end.
+    let edge = |n: u64| match n.checked_sub(head) {
+        None | Some(0) => n * gap,
+        Some(past) => head * gap + past * (total - head * gap) / (windows - head),
+    };
     let mut chosen: Vec<usize> = (0..ends).collect();
     let (mut index, mut before) = (ends, 0);
     for window in 0..windows {
-        let from = window * total / windows;
-        let moment = from + random()? % ((window + 1) * total / windows - from);
+        let from = edge(window);
+        let moment = from + random()? % (edge(window + 1) - from);
         while before + span(index) <= moment {
             before += span(index);
             index += 1;
@@ -986,7 +999,21 @@ mod tests {
         // Below three nothing is certain, and every picture is within reach, the ends too.
         assert_eq!(chosen(&many, 2, 1, &[0]), [0]);
         assert_eq!(chosen(&many, 2, 1, &[2001]), [1999]);
-        assert_eq!(chosen(&many, 2, 2, &[0, 0]), [0, 1001]);
+        assert_eq!(chosen(&many, 2, 2, &[0, 0]), [0, 2]);
+    }
+
+    #[test]
+    fn a_long_file_keeps_its_start() {
+        let long: Vec<u64> = (0..2000).collect();
+        // Ten windows: five as wide as the gap from the start, five over the rest.
+        assert_eq!(
+            chosen(&long, 5, 12, &[0; 10]),
+            [0, 1, 6, 11, 16, 21, 26, 420, 815, 1209, 1604, 1999]
+        );
+        // Three: two of them are half, rounded up.
+        assert_eq!(chosen(&long, 5, 5, &[4, 4, 0]), [0, 5, 10, 11, 1999]);
+        // A single window has no others to leave the rest to.
+        assert_eq!(chosen(&long, 5, 3, &[1000]), [0, 1001, 1999]);
     }
 
     #[test]
