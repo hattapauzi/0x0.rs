@@ -1209,7 +1209,8 @@ async fn render_reauthorizes_restricted_link(pool: PgPool) {
 async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
     use tokio::sync::Notify;
 
-    for (ext, payload, mutation, expected_status) in [
+    let mut slow = 0;
+    let mut cases = std::collections::VecDeque::from([
         (
             ".txt",
             b"secret-plain".as_slice(),
@@ -1264,7 +1265,9 @@ async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
             "replace",
             StatusCode::NOT_FOUND,
         ),
-    ] {
+    ]);
+    while let Some(case) = cases.pop_front() {
+        let (ext, payload, mutation, expected_status) = case;
         let mid_stream = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
         let mid_srv = Arc::clone(&mid_stream);
@@ -1397,6 +1400,7 @@ async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
         .unwrap();
 
         let uri = format!("/{id}{ext}");
+        let started = std::time::Instant::now();
         let req_task = tokio::spawn(async move {
             app.oneshot(
                 Request::builder()
@@ -1456,6 +1460,16 @@ async fn render_rechecks_auth_and_generation_after_streaming(pool: PgPool) {
                     .unwrap();
             }
             _ => unreachable!(),
+        }
+
+        // Past its budget the render gives up before the mutation, so the case proves nothing.
+        if started.elapsed() >= text::RENDER_BUDGET {
+            slow += 1;
+            assert!(slow < 10, "the machine is too slow for this test");
+            req_task.abort();
+            s3_server.abort();
+            cases.push_back(case);
+            continue;
         }
 
         resume.notify_one();
