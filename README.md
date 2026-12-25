@@ -358,7 +358,7 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 
 A native install also needs [scheduled maintenance](#scheduled-maintenance).
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--scan-clamd-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `SCAN_*`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--scan-clamd-socket`, `--scan-nsfw-scorer-socket`, `--scan-nsfw-frames-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `SCAN_*`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
 
@@ -471,10 +471,10 @@ Exit code `0` means every job is `ok` or `working`. Exit code `1` means somethin
 | `health` | Meaning |
 | --- | --- |
 | `ok` | It succeeded within the last two intervals. |
-| `working` | `scans` only: a pass is running and getting results, however long it takes. |
+| `working` | `scans` and `nsfw` only: a pass is running and getting results, however long it takes. |
 | `never-succeeded` | No run has succeeded yet. Normal for a moment after installing. If it stays, check that a scheduler and a worker are running. |
 | `overdue` | The last success is older than two intervals. Check that a scheduler and a worker are running. A job with a very large backlog can also show this while it is still working, and during a long systemd pass other jobs can show it too. |
-| `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database`, `internal` or `scanner`. A new run is queued at the next interval. |
+| `failed` | The last finished run gave up after 5 attempts. `failure=` says `storage`, `database`, `internal`, `scanner` or `scorer`. A new run is queued at the next interval. |
 | `stalled` | The worker running it stopped reporting. Another worker takes it over. If it stays, no worker is running. |
 | `clock-jumped` | The database clock went backwards. Nothing new is queued for this job until the clock catches up. |
 

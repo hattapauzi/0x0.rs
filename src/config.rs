@@ -13,7 +13,8 @@ use uuid::Uuid;
 use zero_host::{
     catalog::nsfw,
     jobs::{EXPIRED_LINK_DAYS, JobKind},
-    media::Sampling,
+    media::{Sampling, sandbox::SandboxConfig},
+    nsfw::Scorer,
 };
 
 mod access;
@@ -65,6 +66,10 @@ pub struct Cli {
     media_sandbox_socket: Option<String>,
     #[arg(long, global = true)]
     scan_clamd_socket: Option<String>,
+    #[arg(long, global = true)]
+    scan_nsfw_scorer_socket: Option<String>,
+    #[arg(long, global = true)]
+    scan_nsfw_frames_socket: Option<String>,
     /// Seconds each picture may add to the wait for the NSFW scorer, 1 to 300, default 10.
     /// The scorer takes one picture at a time, so this must exceed the time per picture
     /// times the number of files scored at once.
@@ -482,22 +487,30 @@ pub struct Settings {
     pub media_sandbox_socket: Option<PathBuf>,
     pub scan_clamd_socket: Option<PathBuf>,
     pub scan_max_bytes: u64,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scorer's caller passes it on")
-    )]
+    pub scan_nsfw_scorer_socket: Option<PathBuf>,
+    /// The frame sidecar, apart from the poster sidecar; without it videos need `bwrap`.
+    pub scan_nsfw_frames_socket: Option<PathBuf>,
     pub scan_nsfw_per_frame: Duration,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the frame decoder's caller passes it on")
-    )]
     pub scan_nsfw_decode: Duration,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the frame decoder's caller passes it on")
-    )]
     pub scan_nsfw_decoders: usize,
     pub expired_link_days: u32,
+}
+
+impl Settings {
+    /// The NSFW scorer's client and how to take the frames for it, if it has a socket.
+    pub fn scoring(&self) -> Option<(Scorer, SandboxConfig)> {
+        let socket = self.scan_nsfw_scorer_socket.clone()?;
+        let frames = SandboxConfig {
+            frames_timeout: self.scan_nsfw_decode,
+            frame_decoders: self.scan_nsfw_decoders,
+            ..SandboxConfig::with_socket_and_scratch(
+                self.scan_nsfw_frames_socket.clone(),
+                self.public.max_bytes,
+                self.public.scratch_dir().to_path_buf(),
+            )
+        };
+        Some((Scorer::new(socket, self.scan_nsfw_per_frame), frames))
+    }
 }
 
 impl fmt::Debug for Settings {
@@ -551,6 +564,8 @@ struct MediaFileConfig {
 #[serde(deny_unknown_fields)]
 struct ScanFileConfig {
     clamd_socket: Option<String>,
+    nsfw_scorer_socket: Option<String>,
+    nsfw_frames_socket: Option<String>,
     max_bytes: Option<u64>,
     virus: Option<String>,
     rescan_days: Option<u32>,
@@ -768,20 +783,24 @@ impl Settings {
         let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
         let scan_nsfw_decode = load_scan_nsfw_decode(cli, &file.scan, &lookup)?;
         let scan_nsfw_decoders = load_scan_nsfw_decoders(cli, &file.scan, &lookup)?;
-        let scan_clamd_socket = cli
-            .scan_clamd_socket
-            .clone()
-            .or_else(|| lookup("SCAN_CLAMD_SOCKET"))
-            .or(file.scan.clamd_socket)
-            .map(|raw| {
-                if raw.is_empty() || raw.chars().any(char::is_control) {
-                    return Err(ConfigError(
-                        "scan: clamd_socket must be a non-empty valid path",
-                    ));
-                }
-                Ok(PathBuf::from(raw))
-            })
-            .transpose()?;
+        let scan_nsfw_scorer_socket = load_socket(
+            cli.scan_nsfw_scorer_socket.clone(),
+            lookup("SCAN_NSFW_SCORER_SOCKET"),
+            file.scan.nsfw_scorer_socket,
+            "scan: nsfw_scorer_socket must be a non-empty valid path",
+        )?;
+        let scan_nsfw_frames_socket = load_socket(
+            cli.scan_nsfw_frames_socket.clone(),
+            lookup("SCAN_NSFW_FRAMES_SOCKET"),
+            file.scan.nsfw_frames_socket,
+            "scan: nsfw_frames_socket must be a non-empty valid path",
+        )?;
+        let scan_clamd_socket = load_socket(
+            cli.scan_clamd_socket.clone(),
+            lookup("SCAN_CLAMD_SOCKET"),
+            file.scan.clamd_socket,
+            "scan: clamd_socket must be a non-empty valid path",
+        )?;
         let scan_max_bytes = load_scan_max_bytes(lookup("SCAN_MAX_BYTES"), file.scan.max_bytes)?;
         if scan_clamd_socket.is_some() && public.max_bytes > scan_max_bytes {
             return Err(ConfigError(
@@ -798,12 +817,31 @@ impl Settings {
             media_sandbox_socket,
             scan_clamd_socket,
             scan_max_bytes,
+            scan_nsfw_scorer_socket,
+            scan_nsfw_frames_socket,
             scan_nsfw_per_frame,
             scan_nsfw_decode,
             scan_nsfw_decoders,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
+}
+
+fn load_socket(
+    cli: Option<String>,
+    env: Option<String>,
+    file: Option<String>,
+    guidance: &'static str,
+) -> Result<Option<PathBuf>, ConfigError> {
+    cli.or(env)
+        .or(file)
+        .map(|raw| {
+            if raw.is_empty() || raw.chars().any(char::is_control) {
+                return Err(ConfigError(guidance));
+            }
+            Ok(PathBuf::from(raw))
+        })
+        .transpose()
 }
 
 fn load_expired_link_days(

@@ -7,7 +7,9 @@ use axum::{
 };
 use tokio::time::Instant;
 use zero_host::{
-    catalog::{ByteClass, Error as CatalogError, InspectError, ScanGate, Staged, UploadContext},
+    catalog::{
+        ByteClass, Error as CatalogError, InspectError, ScanGate, Staged, UploadContext, nsfw,
+    },
     limits::{Class, LimitError, Permit, RateKey},
     media,
     names::{NameError, canonicalize},
@@ -267,6 +269,7 @@ async fn run_upload(
     }
 
     let context = UploadContext::new(ip, state.access.attribution_days);
+    let media = nsfw::is_media(&facts.class, name.extension());
     let link = state
         .catalog
         .publish_upload(staged, name, facts, state.settings.retention, context)
@@ -287,6 +290,10 @@ async fn run_upload(
             | CatalogError::InvalidPolicy
             | CatalogError::Conflict => UploadError::Unavailable,
         })?;
+
+    if media {
+        state.catalog.queue_scoring();
+    }
 
     let body = format!("{}/{}{}\n", state.settings.origin, link.id, link.extension);
     let mut response = (

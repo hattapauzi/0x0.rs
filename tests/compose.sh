@@ -167,8 +167,9 @@ healthy=""
 for _ in $(seq 1 60); do
     dc exec -T worker 0x0 maintenance status >"$TMP_CHECK" 2>&1 || true
     if [[ $(grep -cE '^[a-z]+ .* health=(ok|working)$' "$TMP_CHECK") -ge 5 ]] &&
-        ! grep -v '^scans ' "$TMP_CHECK" | grep -qvE 'health=(ok|working)$' &&
-        grep -qE '^scans .*(health=(ok|working)$|failure=scanner )' "$TMP_CHECK"; then
+        ! grep -vE '^(scans|nsfw) ' "$TMP_CHECK" | grep -qvE 'health=(ok|working)$' &&
+        grep -qE '^scans .*(health=(ok|working)$|failure=scanner )' "$TMP_CHECK" &&
+        grep -qE '^nsfw .*(health=(ok|working)$|failure=scorer )' "$TMP_CHECK"; then
         healthy=yes
         break
     fi

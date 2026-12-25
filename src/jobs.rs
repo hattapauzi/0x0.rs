@@ -25,22 +25,24 @@ pub enum JobKind {
     Purges,
     Housekeeping,
     Scans,
+    Nsfw,
 }
 
 impl JobKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Reclaim,
         Self::Attribution,
         Self::Bans,
         Self::Purges,
         Self::Housekeeping,
         Self::Scans,
+        Self::Nsfw,
     ];
 
     /// How often the scheduler queues this kind.
     pub fn cadence(self) -> Duration {
         Duration::from_secs(match self {
-            Self::Reclaim | Self::Attribution | Self::Bans | Self::Scans => 60 * 60,
+            Self::Reclaim | Self::Attribution | Self::Bans | Self::Scans | Self::Nsfw => 60 * 60,
             Self::Purges => 15 * 60,
             Self::Housekeeping => 24 * 60 * 60,
         })
@@ -54,6 +56,7 @@ impl JobKind {
             Self::Purges => "purges",
             Self::Housekeeping => "housekeeping",
             Self::Scans => "scans",
+            Self::Nsfw => "nsfw",
         }
     }
 
@@ -102,6 +105,8 @@ pub enum Failure {
     Internal,
     /// The daemon could not be reached, or its signatures are too old.
     Scanner,
+    /// The NSFW scorer or the frame decoder could not be used.
+    Scorer,
 }
 
 impl Failure {
@@ -111,6 +116,7 @@ impl Failure {
             Self::Storage => "storage",
             Self::Internal => "internal",
             Self::Scanner => "scanner",
+            Self::Scorer => "scorer",
         }
     }
 }
@@ -247,8 +253,8 @@ pub struct Status {
     pub health: String,
 }
 
-/// Every kind, judged by the database clock in one statement. A scans job is `working` while
-/// its pass gets verdicts, however long that pass lasts.
+/// Every kind, judged by the database clock in one statement. A scans or nsfw job is
+/// `working` while its pass gets results, however long that pass lasts.
 pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
     type Row = (
         String,
@@ -268,7 +274,7 @@ pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
              coalesce(a.failure, f.failure),
              CASE WHEN a.state = 'running' AND a.lease_until <= now.at THEN 'stalled'
                   WHEN j.last_interval > now.at THEN 'clock-jumped'
-                  WHEN k.kind = 'scans' AND a.failure IS NULL
+                  WHEN k.kind IN ('scans', 'nsfw') AND a.failure IS NULL
                       AND a.progress_at >= now.at - make_interval(secs => 2 * k.cadence)
                       THEN 'working'
                   WHEN f.state = 'failed' THEN 'failed'
@@ -313,11 +319,15 @@ pub async fn status(pool: &PgPool) -> Result<Vec<Status>, JobError> {
 
 /// Takes the longest-due job, including one whose owner's lease has elapsed.
 pub async fn claim(pool: &PgPool) -> Result<Option<Lease>, JobError> {
-    Ok(sweep_and_claim(pool).await?.1)
+    Ok(sweep_and_claim(pool, None).await?.1)
 }
 
-/// [`claim`] that also says how many abandoned jobs it ended as `failed`.
-async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError> {
+/// [`claim`] that also says how many abandoned jobs it ended as `failed`. With `scoring`,
+/// only the `nsfw` job (`true`) or only the other kinds (`false`).
+async fn sweep_and_claim(
+    pool: &PgPool,
+    scoring: Option<bool>,
+) -> Result<(u64, Option<Lease>), JobError> {
     // A job abandoned on its last attempt fails instead of running again.
     let abandoned = sqlx::query(
         "UPDATE fhost.jobs SET state = 'failed', failure = 'internal',
@@ -338,8 +348,9 @@ async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError
              lease_token = $1, lease_until = clock_timestamp() + make_interval(secs => $2)
          WHERE id = (
              SELECT id FROM fhost.jobs
-             WHERE (state = 'pending' AND coalesce(due_after, run_after) <= clock_timestamp())
-                OR (state = 'running' AND lease_until <= clock_timestamp() AND attempts < $3)
+             WHERE ((state = 'pending' AND coalesce(due_after, run_after) <= clock_timestamp())
+                    OR (state = 'running' AND lease_until <= clock_timestamp() AND attempts < $3))
+                 AND ($4::boolean IS NULL OR (kind = 'nsfw') = $4)
              ORDER BY coalesce(due_after, run_after)
              FOR UPDATE SKIP LOCKED
              LIMIT 1)
@@ -348,6 +359,7 @@ async fn sweep_and_claim(pool: &PgPool) -> Result<(u64, Option<Lease>), JobError
     .bind(token)
     .bind(f64::from(LEASE_SECONDS))
     .bind(MAX_ATTEMPTS)
+    .bind(scoring)
     .fetch_optional(pool)
     .await?;
     let Some((id, kind)) = row else {

@@ -3212,6 +3212,8 @@ fn passing(pool: &PgPool, maintenance: Maintenance) -> JoinHandle<Result<Ran, Jo
 
 /// A scans job that is due now: a new one, or the one that waits to be tried again.
 async fn due_scans_job(pool: &PgPool) {
+    // `policy retry` queues the nsfw job too, which `run_one` could take first.
+    sql(pool, "DELETE FROM fhost.jobs WHERE kind = 'nsfw'").await;
     enqueue(pool, JobKind::Scans).await.unwrap();
     sql(
         pool,

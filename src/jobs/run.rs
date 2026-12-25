@@ -1,6 +1,6 @@
 //! What each job kind does, one short fenced batch at a time.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use sqlx::{
     PgPool, Postgres, Transaction,
@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use super::{Failure, JobError, JobKind, Lease, claim, postpone, schedule_due, sweep_and_claim};
 use crate::{
-    catalog::{Catalog, Deletion, DuePhase, Error, Pace, Reclaimed, Rescan, Stop, attribution},
+    catalog::{
+        Catalog, Deletion, DuePhase, Error, Pace, Reclaimed, Rescan, ScorePhase, Stop, attribution,
+        nsfw::Mode,
+    },
     staff::sessions,
 };
 
@@ -30,12 +33,12 @@ const REFUSALS: u32 = 20;
 pub const EXPIRED_LINK_DAYS: std::ops::RangeInclusive<u32> = 1..=3650;
 /// How often an idle worker looks for a job.
 const WORKER_POLL: Duration = Duration::from_secs(5);
-/// A drain stops taking the scans job up after this long, so that the pass of a systemd
-/// timer ends and the next one can queue the other kinds.
+/// A drain stops taking the scans and nsfw jobs up after this long, so that the pass of a
+/// systemd timer ends and the next one can queue the other kinds.
 const DRAIN_SCAN_BUDGET: Duration = Duration::from_secs(10 * 60);
 /// Long enough for the drain to end, short enough for the next timer to find the job due.
 const DRAIN_SCAN_PAUSE: Duration = Duration::from_secs(60);
-/// This many files in a row that could not be scanned end a run.
+/// This many files in a row that could not be scanned or scored end a run.
 const SCAN_FAILURES: u32 = 20;
 const SCHEDULER_POLL: Duration = Duration::from_secs(30);
 /// Doubles with each further database failure, up to the maximum.
@@ -90,12 +93,27 @@ impl Maintenance {
     /// [`Maintenance::work`] with the time a run may take, and the time after which a
     /// drain puts the scans job off.
     pub async fn work_within(&self, drain: bool, run: Duration, scans: Duration) -> bool {
+        let began = Instant::now();
+        // Scoring can take hours, so it has a lane of its own and holds up no other kind.
+        let (others, scoring) = tokio::join!(
+            self.lane(false, drain, run, (began, scans)),
+            self.lane(true, drain, run, (began, scans)),
+        );
+        others && scoring
+    }
+
+    async fn lane(
+        &self,
+        scoring: bool,
+        drain: bool,
+        run: Duration,
+        (began, scans): (Instant, Duration),
+    ) -> bool {
         let mut clean = true;
         let mut drained = false;
-        let began = Instant::now();
         repeat(&self.stop, async || {
             // A claim that errs may still have committed.
-            let (abandoned, lease) = sweep_and_claim(&self.pool)
+            let (abandoned, lease) = sweep_and_claim(&self.pool, Some(scoring))
                 .await
                 .inspect_err(|_| clean = false)?;
             if abandoned > 0 {
@@ -115,7 +133,10 @@ impl Maintenance {
                 Ok(Ran::Done(_)) => tracing::info!(kind, "job succeeded"),
                 Ok(Ran::Again(done)) => {
                     tracing::info!(kind, "job has work left");
-                    if drain && done == JobKind::Scans && began.elapsed() >= scans {
+                    if drain
+                        && matches!(done, JobKind::Scans | JobKind::Nsfw)
+                        && began.elapsed() >= scans
+                    {
                         postpone(&self.pool, done, DRAIN_SCAN_PAUSE).await?;
                     }
                 }
@@ -162,6 +183,7 @@ impl Maintenance {
             JobKind::Reclaim => self.reclaim(&lease, started + budget).await,
             JobKind::Purges => self.purges(&lease, started + budget).await,
             JobKind::Scans => self.scans(&lease, started + budget).await,
+            JobKind::Nsfw => self.scores(&lease, started + budget).await,
         };
         let failure = match end {
             Ok(End::Done) => {
@@ -424,6 +446,130 @@ impl Maintenance {
         Ok(End::Done)
     }
 
+    /// Blocks what stored scores show under `reject`, then scores what is due: files with no
+    /// current score newest first, then retries.
+    async fn scores(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        let policy = self.catalog.nsfw_policy().await.map_err(unavailable)?;
+        let Some(policy) = policy.filter(|policy| policy.mode != Mode::Off) else {
+            return Ok(End::Done);
+        };
+        let pace = Pace {
+            lease,
+            until,
+            stop: &self.stop,
+        };
+        let phases: &[ScorePhase] = match policy.mode {
+            // First, as it needs no scorer.
+            Mode::Reject => &[ScorePhase::Flagged, ScorePhase::New, ScorePhase::Retry],
+            _ => &[ScorePhase::New, ScorePhase::Retry],
+        };
+        let mut model = String::new();
+        let mut attempted = false;
+        let mut results = false;
+        let mut streak = 0;
+        // Frames that could not be taken, of pictures and of videos.
+        let mut undecoded = [0; 2];
+        let mut unfit = false;
+        // What the pass has come to, so that the look back below cannot go round forever.
+        let mut seen = HashSet::new();
+        for &phase in phases {
+            if phase == ScorePhase::New {
+                let Some((scorer, _)) = self.catalog.scoring() else {
+                    tracing::warn!("NSFW scoring is on, and this worker has no scorer socket");
+                    return Ok(End::Failed(Failure::Scorer));
+                };
+                // Once before any file is touched: an outage is held against none.
+                let Ok(found) = scorer.model().await else {
+                    tracing::warn!("NSFW scorer unavailable");
+                    return Ok(End::Failed(Failure::Scorer));
+                };
+                model = found.as_str().to_owned();
+                if !self.right_storage().await? {
+                    return Ok(End::Failed(Failure::Storage));
+                }
+            }
+            let mut after = None;
+            loop {
+                let (due, next) = self
+                    .catalog
+                    .due_scores(policy, &model, phase, after.as_ref(), PAGE)
+                    .await
+                    .map_err(unavailable)?;
+                // Pages with nothing due add up too.
+                if self.stopping() {
+                    return Ok(End::Stopped);
+                }
+                lease.renew().await?;
+                for digest in due {
+                    if self.stopping() {
+                        return Ok(End::Stopped);
+                    }
+                    if attempted && Instant::now() >= until {
+                        if results {
+                            lease.progressed().await?;
+                        }
+                        return Ok(End::Again);
+                    }
+                    if phase == ScorePhase::Flagged {
+                        self.catalog.block_flagged(lease, digest).await?;
+                        attempted = true;
+                        results = true;
+                        continue;
+                    }
+                    seen.insert(digest);
+                    match self
+                        .catalog
+                        .rescore(digest, &mut undecoded, &mut unfit, pace)
+                        .await?
+                    {
+                        Rescan::Skipped => lease.renew().await?,
+                        Rescan::Recorded => {
+                            attempted = true;
+                            results = true;
+                            streak = 0;
+                        }
+                        Rescan::Failed(failure) => {
+                            attempted = true;
+                            // Broken files that are tried again say nothing about the rest.
+                            if phase != ScorePhase::Retry {
+                                streak += 1;
+                                if streak == SCAN_FAILURES {
+                                    return Ok(End::Failed(failure));
+                                }
+                            }
+                        }
+                        Rescan::Unfit => return Ok(End::Failed(Failure::Scorer)),
+                        Rescan::Stopped => return Ok(End::Stopped),
+                    }
+                }
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        if unfit {
+            return Ok(End::Failed(Failure::Scorer));
+        }
+        // A `policy apply` or an upload during the pass found this job running and queued
+        // nothing.
+        let now = self.catalog.nsfw_policy().await.map_err(unavailable)?;
+        if now.map(|now| now.revision) != Some(policy.revision) {
+            return Ok(End::Again);
+        }
+        let (newest, _) = self
+            .catalog
+            .due_scores(policy, &model, ScorePhase::New, None, PAGE)
+            .await
+            .map_err(unavailable)?;
+        Ok(if newest.iter().any(|digest| !seen.contains(digest)) {
+            End::Again
+        } else {
+            End::Done
+        })
+    }
+
     /// The server's marker, then a sample of the known files: the sample also covers a server
     /// and a worker that share the same wrong settings.
     async fn right_storage(&self) -> Result<bool, JobError> {
@@ -456,7 +602,7 @@ impl Maintenance {
             }
             JobKind::Bans => ended_bans(&mut tx).await? == u64::from(BATCH),
             JobKind::Housekeeping => housekeeping(&mut tx).await?,
-            JobKind::Reclaim | JobKind::Purges | JobKind::Scans => {
+            JobKind::Reclaim | JobKind::Purges | JobKind::Scans | JobKind::Nsfw => {
                 return Err(JobError::Unavailable);
             }
         };

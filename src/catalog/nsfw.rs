@@ -2,17 +2,33 @@
 //! PostgreSQL. The policy has a table of its own: changing it must not make malware
 //! results due again.
 
-use std::time::Duration;
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
+use futures_util::{FutureExt, TryStreamExt};
+use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use tokio::{
+    io::AsyncReadExt,
+    time::{Instant, sleep, timeout},
+};
 use uuid::Uuid;
 
 use super::{
-    ByteClass, Catalog, Error,
+    ByteClass, Catalog, Error, FileFacts, Pace,
+    inspect::{HEAD_LIMIT, classify_head},
     publish::lock_digest,
-    scan::{FIRST_RETRY_SECONDS, STORED},
+    scan::{self, FIRST_RETRY_SECONDS, RENEW, Rescan, STORED, hold},
 };
-use crate::media::{Sampling, is_media_format_token};
+use crate::{
+    jobs::{self, Failure, JobError, JobKind, Lease},
+    media::{
+        self, MediaError, POSTER_SOURCE_DEADLINE, Sampling, is_media_format_token,
+        sandbox::SandboxConfig,
+    },
+    nsfw::{Frame, ScoreError, Scorer},
+    staff::audit::{AuditAction, AuditReason},
+    storage::{Scratch, Store},
+};
 
 /// What counts as media by a link's name: `fhost.media_extensions()` (migration 0019).
 pub const MEDIA_EXTENSIONS: [&str; 35] = [
@@ -254,10 +270,6 @@ struct Scored {
 /// Why a file has no score. A busy sidecar or a scorer that is down is nobody's failure
 /// and is not recorded.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the scoring job and the upload gate record it")
-)]
 enum ScoreFailure {
     Scorer,
     Decoder,
@@ -274,10 +286,6 @@ impl Catalog {
     /// A lease on the score row, and the policy the result will belong to. `None` if
     /// there is nothing to do: scoring is off, the content is blocked or allowed, it has
     /// a score by `model` under this sampling, or somebody else holds the lease.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scoring job and the upload gate take it")
-    )]
     async fn take_score_lease(
         &self,
         digest: [u8; 32],
@@ -330,13 +338,6 @@ impl Catalog {
 /// Stores the outcome under the lease [`Catalog::take_score_lease`] gave, with the policy
 /// it came with, and ends the lease; `false` if the lease was no longer ours. Takes the
 /// digest.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the scoring job and the upload gate record with it"
-    )
-)]
 async fn record_score_tx(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
@@ -400,6 +401,540 @@ async fn record_score_tx(
         }
     };
     Ok(recorded.rows_affected() == 1)
+}
+
+/// Renewed while the work goes on, so that a crash holds the digest up only this long.
+const SCORE_LEASE: Duration = Duration::from_secs(60);
+/// Between tries while the frame sidecar is busy with another file.
+const BUSY_PAUSE: Duration = Duration::from_secs(2);
+/// How long a file waits after its frames could not be taken. Nothing is held against it,
+/// but the newest file must not be the first of every run.
+const DEFER: Duration = Duration::from_secs(5 * 60);
+/// A run stops trying after this many files of one sort whose frames could not be taken.
+const UNDECODED: u32 = 3;
+
+/// Whether the job may score the stored file `p`, `g`, `m` now; `$1` to `$4` are the model,
+/// the sampling and the policy revision. A file is media by the rule publishing uses, and
+/// its malware state is the one publishing asks for. The lease is not looked at.
+const DUE: &str = "p.generation = g.generation AND g.state = 'present'
+    AND NOT p.blocked AND NOT p.purge_pending AND m.allowed_at IS NULL
+    AND (m.model = $1 AND m.frame_seconds = $2 AND m.max_frames = $3) IS NOT TRUE
+    AND (m.next_at IS NULL OR m.next_at <= statement_timestamp())
+    AND (m.failure IN ('unsupported', 'limit') AND m.failed_revision = $4) IS NOT TRUE
+    AND NOT EXISTS (
+        SELECT 1 FROM (SELECT revision, virus, rescan_days FROM fhost.scan_policies
+                       ORDER BY revision DESC LIMIT 1) r
+        WHERE r.virus AND NOT EXISTS (
+            SELECT 1 FROM fhost.scans c
+            WHERE c.digest = p.digest AND c.failure IS NULL AND c.clean_revision = r.revision
+                AND c.clean_at + make_interval(days => r.rescan_days) > statement_timestamp()
+                AND (c.infected_at IS NULL OR c.infected_at <= c.clean_at)))
+    AND (fhost.is_media_content(p.digest, NULL) OR EXISTS (
+        SELECT 1 FROM fhost.links l WHERE l.digest = p.digest AND l.state = 'active'
+            AND fhost.is_media(NULL, l.extension)))";
+
+/// Whether `reject` blocks the content of the score `s` and has not yet: judged by the
+/// newest policy and a score taken with its sampling. A block by staff is not this one.
+const FLAGGED: &str = "EXISTS (
+    SELECT 1 FROM (SELECT mode, threshold, frame_seconds, max_frames FROM fhost.nsfw_policies
+                   ORDER BY revision DESC LIMIT 1) r
+    JOIN fhost.payloads p ON p.digest = s.digest
+    JOIN fhost.generations g
+        ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
+    WHERE r.mode = 'reject' AND s.score > r.threshold AND s.allowed_at IS NULL
+        AND s.frame_seconds = r.frame_seconds AND s.max_frames = r.max_frames
+        AND NOT p.purge_pending
+        AND NOT EXISTS (SELECT 1 FROM fhost.restrictions x
+            WHERE x.digest = s.digest AND x.scope = 'digest' AND x.kind = 'nsfw'
+                AND x.lifted_at IS NULL))";
+
+/// The lists of stored files the job goes through, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScorePhase {
+    /// Stored scores over the threshold, under `reject`.
+    Flagged,
+    /// No score by this model and sampling, and never failed or put off; the newest first.
+    New,
+    /// Failed or put off, and the time to try again has come; the longest waiting first,
+    /// so that files which never succeed take turns.
+    Retry,
+}
+
+/// Where a list has been read up to: what it orders by, and the digest.
+pub(crate) struct ScoreCursor {
+    key: String,
+    digest: Vec<u8>,
+}
+
+/// One page of a list.
+type Due = (Vec<[u8; 32]>, Option<ScoreCursor>);
+
+/// The page size is written into the text, as for scans.
+fn page_query(phase: ScorePhase, limit: u32) -> String {
+    match phase {
+        ScorePhase::Flagged => format!(
+            "SELECT s.digest, s.score::text, {FLAGGED}
+             FROM (SELECT * FROM fhost.media_scores
+                   WHERE score IS NOT NULL AND allowed_at IS NULL
+                       AND (score, digest) > ($1::real, $2)
+                   ORDER BY score, digest LIMIT {limit}) s
+             ORDER BY s.score, s.digest"
+        ),
+        // Every stored file is read, as none needs a row: a page at a time, along its index.
+        ScorePhase::New => format!(
+            "SELECT g.digest, g.lease_until::text, coalesce(
+                     m.failure IS NULL AND m.next_at IS NULL
+                     AND (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}, false)
+             FROM (SELECT digest, generation, state, lease_until FROM fhost.generations
+                   WHERE state = 'present' AND (lease_until, digest) < ($5::timestamptz, $6)
+                   ORDER BY lease_until DESC, digest DESC LIMIT {limit}) g
+             LEFT JOIN fhost.payloads p ON p.digest = g.digest
+             LEFT JOIN fhost.media_scores m ON m.digest = g.digest
+             ORDER BY g.lease_until DESC, g.digest DESC"
+        ),
+        ScorePhase::Retry => format!(
+            "SELECT m.digest, f.at::text, coalesce(
+                     (m.lease_until <= statement_timestamp()) IS NOT FALSE AND {DUE}, false)
+             FROM (SELECT digest, coalesce(next_at, '-infinity'::timestamptz) AS at
+                   FROM fhost.media_scores
+                   WHERE (failure IS NOT NULL OR next_at IS NOT NULL)
+                       AND (coalesce(next_at, '-infinity'::timestamptz), digest)
+                           > ($5::timestamptz, $6)
+                       AND coalesce(next_at, '-infinity'::timestamptz) <= statement_timestamp()
+                   ORDER BY coalesce(next_at, '-infinity'::timestamptz), digest LIMIT {limit}) f
+             JOIN fhost.media_scores m ON m.digest = f.digest
+             LEFT JOIN fhost.payloads p ON p.digest = f.digest
+             LEFT JOIN fhost.generations g ON g.generation = p.generation AND g.digest = p.digest
+             ORDER BY f.at, f.digest"
+        ),
+    }
+}
+
+/// Why [`judge`] came back without a score.
+enum Unjudged {
+    /// The file's own failure, to be recorded.
+    File(ScoreFailure),
+    /// The frames could not be taken: nobody's failure.
+    Undecoded { video: bool, down: bool },
+    /// The scorer never saw the frames.
+    Unreachable,
+}
+
+/// Scores the stored bytes of one generation under `policy`: no lock, no record. `skip` says
+/// for pictures and for videos whether to take no frames of them.
+async fn judge(
+    store: &Store,
+    (scorer, sandbox): &(Scorer, SandboxConfig),
+    policy: &Policy,
+    (generation, size, digest): (Uuid, u64, [u8; 32]),
+    skip: [bool; 2],
+) -> Result<Scored, Unjudged> {
+    let storage = || Unjudged::File(ScoreFailure::Storage);
+    if size > policy.max_bytes {
+        return Err(Unjudged::File(ScoreFailure::Limit));
+    }
+    // What the bytes are, read from them: a copy may have no facts.
+    let head = async {
+        let stream = store.range(generation, 0..size.min(HEAD_LIMIT as u64));
+        stream.await?.try_collect::<Vec<_>>().await
+    };
+    let head = match timeout(POSTER_SOURCE_DEADLINE, head).await {
+        Ok(Ok(chunks)) => chunks.concat(),
+        _ => return Err(storage()),
+    };
+    let (kind, class) = classify_head(&head, size, false);
+    let video = match &class {
+        ByteClass::Format(token) if is_media_format_token(token) => {
+            matches!(token.as_str(), "mp4" | "webm")
+        }
+        _ => return Err(Unjudged::File(ScoreFailure::Unsupported)),
+    };
+    // shortcut: a file skipped here still costs a lease and a head read in every run; tell
+    // videos apart in the page query if a backlog behind a dead sidecar makes that show.
+    if skip[usize::from(video)] {
+        return Err(Unjudged::Undecoded { video, down: false });
+    }
+    let copied = timeout(POSTER_SOURCE_DEADLINE, async {
+        let stream = store.range(generation, 0..size).await?;
+        Scratch::materialize(&sandbox.scratch_dir, stream, size).await
+    });
+    let Ok(Ok(mut scratch)) = copied.await else {
+        return Err(storage());
+    };
+    if !holds(&mut scratch, size, digest).await {
+        return Err(storage());
+    }
+
+    let facts = FileFacts {
+        kind,
+        class,
+        revision: None,
+        media: None,
+    };
+    let config = SandboxConfig {
+        max_input_bytes: policy.max_bytes,
+        ..sandbox.clone()
+    };
+    // The sidecar is busy with another file for at most this long.
+    let give_up = Instant::now() + config.frames_timeout;
+    let sampled = loop {
+        match media::frames(&mut scratch, &facts, policy.sampling, &config).await {
+            Err(MediaError::Busy) if Instant::now() < give_up => sleep(BUSY_PAUSE).await,
+            done => break done,
+        }
+    };
+    drop(scratch);
+    let sampled = sampled.map_err(|error| match error {
+        MediaError::Busy => Unjudged::Undecoded { video, down: false },
+        MediaError::SandboxUnavailable => Unjudged::Undecoded { video, down: true },
+        MediaError::Invalid | MediaError::Timeout => Unjudged::File(ScoreFailure::Decoder),
+        MediaError::TooLarge => Unjudged::File(ScoreFailure::Limit),
+        MediaError::Unsupported => Unjudged::File(ScoreFailure::Unsupported),
+        _ => storage(),
+    })?;
+    let (times, frames): (Vec<u64>, Vec<Frame>) = sampled
+        .into_iter()
+        .map(|sampled| (sampled.at_ms, sampled.frame))
+        .unzip();
+    let scores = scorer.score(&frames).await.map_err(|error| match error {
+        ScoreError::Unreachable => Unjudged::Unreachable,
+        ScoreError::Unavailable => Unjudged::File(ScoreFailure::Scorer),
+    })?;
+    Ok(Scored {
+        score: scores.iter().copied().fold(0.0, f32::max),
+        frames: scores.len() as u32,
+        flagged_ms: times
+            .into_iter()
+            .zip(&scores)
+            .filter(|(_, score)| **score > policy.threshold)
+            .map(|(at, _)| i64::try_from(at).unwrap_or(i64::MAX))
+            .collect(),
+    })
+}
+
+/// Whether the copy is what the catalog says it is.
+async fn holds(scratch: &mut Scratch, size: u64, digest: [u8; 32]) -> bool {
+    let file = scratch.file_mut();
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0; 64 * 1024];
+    let mut length = 0;
+    loop {
+        match file.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&chunk[..read]);
+                length += read as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    length == size && <[u8; 32]>::from(hasher.finalize()) == digest
+}
+
+impl Catalog {
+    /// Gives this catalog the NSFW scorer and how to take the frames it is shown.
+    pub fn with_scorer(mut self, scorer: Scorer, frames: SandboxConfig) -> Self {
+        self.scoring = Some(Arc::new((scorer, frames)));
+        self
+    }
+
+    pub(crate) fn scoring(&self) -> Option<&(Scorer, SandboxConfig)> {
+        self.scoring.as_deref()
+    }
+
+    /// Queues the `nsfw` job for a file that has just been published, without making the
+    /// caller wait. The hourly schedule covers for one that could not be queued.
+    pub fn queue_scoring(&self) {
+        let pool = self.pool.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(policy)) = newest(&pool).await
+                && policy.mode != Mode::Off
+            {
+                let _ = jobs::enqueue(&pool, JobKind::Nsfw).await;
+            }
+        });
+    }
+
+    /// The files of one page of `phase` that are due, and where the next page starts.
+    pub(crate) async fn due_scores(
+        &self,
+        policy: Policy,
+        model: &str,
+        phase: ScorePhase,
+        after: Option<&ScoreCursor>,
+        limit: u32,
+    ) -> Result<Due, Error> {
+        // Where the first page starts. No digest is above the highest one, so the flagged
+        // list starts just above the threshold.
+        let (key, digest) = match phase {
+            ScorePhase::Flagged => (policy.threshold.to_string(), vec![0xff; 32]),
+            ScorePhase::New => ("infinity".into(), vec![0xff; 32]),
+            ScorePhase::Retry => ("-infinity".into(), Vec::new()),
+        };
+        let key = after.map_or(key, |after| after.key.clone());
+        let digest = after.map_or(digest, |after| after.digest.clone());
+        let sql = page_query(phase, limit);
+        let mut query = sqlx::query_as(&sql);
+        if phase != ScorePhase::Flagged {
+            query = query
+                .bind(model)
+                .bind(policy.sampling.seconds as i32)
+                .bind(policy.sampling.max_frames as i32)
+                .bind(policy.revision);
+        }
+        let rows: Vec<(Vec<u8>, String, bool)> =
+            query.bind(key).bind(digest).fetch_all(&self.pool).await?;
+        let full = rows.len() == limit as usize;
+        let mut due = Vec::new();
+        let mut last = None;
+        for (digest, key, is_due) in rows {
+            if is_due {
+                due.push(
+                    digest
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Unavailable)?,
+                );
+            }
+            last = Some(ScoreCursor { key, digest });
+        }
+        Ok((due, last.filter(|_| full)))
+    }
+
+    /// Blocks one stored file for what its score shows, for the job.
+    pub(crate) async fn block_flagged(
+        &self,
+        lease: &Lease,
+        digest: [u8; 32],
+    ) -> Result<(), JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        let mut tx = lease.begin().await?;
+        // Keeps the policy as it is until the block is in.
+        scan::lock_policy_tx(&mut tx).await.map_err(unavailable)?;
+        lock_digest(&mut tx, digest).await.map_err(unavailable)?;
+        block_flagged_tx(&mut tx, digest)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The generation and size of a file that is still due.
+    async fn due_file(
+        &self,
+        digest: [u8; 32],
+        model: &str,
+        policy: Policy,
+    ) -> Result<Option<(Uuid, i64)>, Error> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT g.generation, g.size FROM fhost.payloads p
+             JOIN fhost.generations g ON g.generation = p.generation AND g.digest = p.digest
+             LEFT JOIN fhost.media_scores m ON m.digest = p.digest
+             WHERE p.digest = $5 AND {DUE}"
+        ))
+        .bind(model)
+        .bind(policy.sampling.seconds as i32)
+        .bind(policy.sampling.max_frames as i32)
+        .bind(policy.revision)
+        .bind(digest.as_slice())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn renew_score_lease(&self, digest: [u8; 32], token: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE fhost.media_scores
+             SET lease_until = clock_timestamp() + make_interval(secs => $3)
+             WHERE digest = $1 AND lease_token = $2 AND lease_until > clock_timestamp()",
+        )
+        .bind(digest.as_slice())
+        .bind(token)
+        .bind(SCORE_LEASE.as_secs_f64())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Gives the lease back with nothing recorded; `defer` puts the file off.
+    async fn release_score_lease(
+        &self,
+        digest: [u8; 32],
+        token: Uuid,
+        defer: Option<Duration>,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE fhost.media_scores SET lease_token = NULL, lease_until = NULL,
+                 next_at = coalesce(clock_timestamp() + make_interval(secs => $3), next_at)
+             WHERE digest = $1 AND lease_token = $2",
+        )
+        .bind(digest.as_slice())
+        .bind(token)
+        .bind(defer.map(|defer| defer.as_secs_f64()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Scores one stored file for the job. The result is recorded, and a block made, only
+    /// while the job's lease and the file's are both still ours. `undecoded` counts the
+    /// pictures and the videos of this run whose frames could not be taken, and `unfit`
+    /// notes that a decoder was down.
+    pub(crate) async fn rescore(
+        &self,
+        digest: [u8; 32],
+        undecoded: &mut [u32; 2],
+        unfit: &mut bool,
+        pace: Pace<'_>,
+    ) -> Result<Rescan, JobError> {
+        let unavailable = |_| JobError::Unavailable;
+        let Some(scoring) = self.scoring() else {
+            return Ok(Rescan::Unfit);
+        };
+        // Asked before the lease: an outage is held against no file.
+        let Ok(model) = scoring.0.model().await else {
+            tracing::warn!("NSFW scorer unavailable");
+            return Ok(Rescan::Unfit);
+        };
+        let model = model.as_str();
+        let lease = self.take_score_lease(digest, model, SCORE_LEASE);
+        let Some((token, policy)) = lease.await.map_err(unavailable)? else {
+            return Ok(Rescan::Skipped);
+        };
+        // A page can be old by now, and the lease looks at less than it did.
+        let file = self.due_file(digest, model, policy);
+        let Some((generation, size)) = file.await.map_err(unavailable)? else {
+            self.release_score_lease(digest, token, None)
+                .await
+                .map_err(unavailable)?;
+            return Ok(Rescan::Skipped);
+        };
+        let size = u64::try_from(size).map_err(|_| JobError::Unavailable)?;
+        let judged = judge(
+            &self.store,
+            scoring,
+            &policy,
+            (generation, size, digest),
+            undecoded.map(|count| count >= UNDECODED),
+        );
+        // A panic is the file's failure, and so is recorded and frees the digest.
+        let judged = AssertUnwindSafe(judged).catch_unwind();
+        let renewing = async {
+            loop {
+                sleep(RENEW).await;
+                // A database away for a moment decides nothing: recording will tell.
+                let _ = self.renew_score_lease(digest, token).await;
+            }
+        };
+        let work = async {
+            tokio::select! {
+                judged = judged => judged,
+                () = renewing => unreachable!("renewing never ends"),
+            }
+        };
+        // Dropping the work closes its connections and kills its decoder.
+        let judged = match hold(pace.lease, pace.stop.clone(), work).await {
+            Ok(Some(judged)) => judged,
+            Ok(None) => {
+                self.release_score_lease(digest, token, None)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(Rescan::Stopped);
+            }
+            Err(lost) => {
+                let _ = self.release_score_lease(digest, token, None).await;
+                return Err(lost);
+            }
+        };
+        let outcome = match judged.unwrap_or(Err(Unjudged::File(ScoreFailure::Decoder))) {
+            Ok(scored) => Ok(scored),
+            Err(Unjudged::File(failure)) => Err(failure),
+            Err(Unjudged::Unreachable) => {
+                tracing::warn!("NSFW scorer unavailable");
+                self.release_score_lease(digest, token, None)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(Rescan::Unfit);
+            }
+            Err(Unjudged::Undecoded { video, down }) => {
+                let count = &mut undecoded[usize::from(video)];
+                // One that was not tried keeps its place.
+                let defer = (*count < UNDECODED).then_some(DEFER);
+                *count += 1;
+                if down {
+                    tracing::warn!("frames could not be taken: the decoder is unavailable");
+                    *unfit = true;
+                }
+                self.release_score_lease(digest, token, defer)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(Rescan::Skipped);
+            }
+        };
+        let recorded = async {
+            let mut tx = pace.lease.begin().await?;
+            // What decides about a block is the policy in force now, not the one the file
+            // was leased under.
+            scan::lock_policy_tx(&mut tx).await.map_err(unavailable)?;
+            let ours = record_score_tx(&mut tx, digest, token, &policy, model, &outcome)
+                .await
+                .map_err(unavailable)?;
+            if ours {
+                block_flagged_tx(&mut tx, digest)
+                    .await
+                    .map_err(unavailable)?;
+                tx.commit().await?;
+            }
+            Ok::<_, JobError>(ours)
+        };
+        match recorded.await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("score was not recorded");
+                return Ok(Rescan::Skipped);
+            }
+            Err(error) => {
+                let _ = self.release_score_lease(digest, token, None).await;
+                return Err(error);
+            }
+        }
+        let Err(failure) = outcome else {
+            return Ok(Rescan::Recorded);
+        };
+        tracing::warn!(?failure, "file could not be scored");
+        Ok(match failure {
+            ScoreFailure::Storage => Rescan::Failed(Failure::Storage),
+            // It has its failure, so one that brings the scorer down goes behind the others.
+            ScoreFailure::Scorer if scoring.0.model().await.is_err() => Rescan::Unfit,
+            ScoreFailure::Scorer => Rescan::Failed(Failure::Scorer),
+            // The file's own, and says nothing about the next one.
+            ScoreFailure::Decoder | ScoreFailure::Unsupported | ScoreFailure::Limit => {
+                Rescan::Recorded
+            }
+        })
+    }
+}
+
+/// Blocks the content if `reject` says so about its stored score: [`FLAGGED`] is the rule.
+/// The caller holds the policy and the digest.
+async fn block_flagged_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<(), Error> {
+    // As for a record: the allowance is read after every wait.
+    sqlx::query("SELECT 1 FROM fhost.media_scores WHERE digest = $1 FOR UPDATE")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    let flagged: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM fhost.media_scores s WHERE s.digest = $1 AND {FLAGGED})"
+    ))
+    .bind(digest.as_slice())
+    .fetch_one(&mut **tx)
+    .await?;
+    if flagged {
+        scan::block_tx(tx, digest, AuditReason::Nsfw, AuditAction::NsfwBlock).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

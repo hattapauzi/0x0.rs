@@ -22,7 +22,7 @@ use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::Subscriber
 use zeroize::Zeroize;
 
 use zero_host::{
-    catalog::{Policy, attribution, nsfw as scoring, scan},
+    catalog::{Catalog, Policy, attribution, nsfw as scoring, scan},
     csv::CsvCache,
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
@@ -450,6 +450,11 @@ async fn run_policy_apply(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) ->
     if matches!(applied, Ok((Some(_), _))) && jobs::enqueue(&pool, JobKind::Scans).await.is_err() {
         eprintln!("policy: the scans job was not queued");
     }
+    // A lower threshold or `reject` blocks what stored scores show, on that run.
+    let rescore = matches!(applied, Ok((_, Some(policy))) if policy.mode != scoring::Mode::Off);
+    if rescore && jobs::enqueue(&pool, JobKind::Nsfw).await.is_err() {
+        eprintln!("policy: the nsfw job was not queued");
+    }
     pool.close().await;
     let Ok((scan, nsfw)) = applied else {
         eprintln!("policy: apply failed");
@@ -576,7 +581,16 @@ async fn run_scheduler(cli: &Cli, once: bool, lookup: impl Fn(&str) -> Option<St
     code
 }
 
+/// The catalog with the NSFW scorer, if a socket for it is set.
+fn with_scorer(catalog: Catalog, scoring: Option<(nsfw::Scorer, SandboxConfig)>) -> Catalog {
+    match scoring {
+        Some((scorer, frames)) => catalog.with_scorer(scorer, frames),
+        None => catalog,
+    }
+}
+
 async fn run_worker(settings: Settings, drain: bool) -> ExitCode {
+    let scoring = settings.scoring();
     let stop = match stop_signal() {
         Ok(stop) => stop,
         Err(code) => return code,
@@ -594,7 +608,8 @@ async fn run_worker(settings: Settings, drain: bool) -> ExitCode {
         eprintln!("storage: failed to initialize catalog");
         return ExitCode::from(1);
     };
-    // For the scans job.
+    // For the nsfw and scans jobs.
+    let catalog = with_scorer(catalog, scoring);
     let catalog = match settings.scan_clamd_socket {
         Some(socket) => catalog.with_scanner(Scanner::new(socket, settings.scan_max_bytes)),
         None => catalog,
@@ -745,6 +760,7 @@ fn read_password_stdin() -> Result<Secret, &'static str> {
 }
 
 async fn run_serve(settings: Settings) -> Result<(), &'static str> {
+    let scoring = settings.scoring();
     let pool = db::connect_with_max(settings.database, settings.database_max_connections)
         .await
         .map_err(|_| "database: failed to connect to PostgreSQL")?;
@@ -752,6 +768,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         .public
         .catalog(pool.clone())
         .map_err(|_| "storage: failed to initialize catalog")?;
+    let catalog = with_scorer(catalog, scoring);
     let media_config = Arc::new(SandboxConfig::with_socket_and_scratch(
         settings.media_sandbox_socket,
         settings.public.max_bytes,

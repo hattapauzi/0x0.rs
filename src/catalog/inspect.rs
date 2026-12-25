@@ -10,7 +10,7 @@ use crate::storage::{Scratch, StoreError};
 const INSPECT_REVISION: u32 = 1;
 
 /// Maximum prefix bytes kept in memory for signature and markup sniffing.
-const HEAD_LIMIT: usize = 64 * 1024;
+pub(super) const HEAD_LIMIT: usize = 64 * 1024;
 
 /// Maximum bytes of trimmed prefix inspected for HTML/SVG/XML markup sniffing.
 const MARKUP_SNIFF_LIMIT: usize = 4096;
@@ -430,7 +430,7 @@ fn other_media(head: &[u8], size: u64) -> Option<&'static str> {
     })
 }
 
-fn classify_head(head: &[u8], size: u64, is_text: bool) -> (ByteKind, ByteClass) {
+pub(super) fn classify_head(head: &[u8], size: u64, is_text: bool) -> (ByteKind, ByteClass) {
     if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return (ByteKind::Binary, ByteClass::Format("jpeg".into()));
     }

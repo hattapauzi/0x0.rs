@@ -19,6 +19,7 @@ pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
 pub use inspect::InspectError;
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
+pub(crate) use nsfw::ScorePhase;
 pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub(crate) use purge::{Pace, Stop};
@@ -33,6 +34,8 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::{
+    media::sandbox::SandboxConfig,
+    nsfw::Scorer,
     scan::Scanner,
     storage::{Store, StoreError},
 };
@@ -65,6 +68,8 @@ pub struct Catalog {
     scratch_dir: Option<PathBuf>,
     /// For releasing blocked content; uploads are handed theirs.
     scanner: Option<Scanner>,
+    /// The NSFW scorer, and how to take the frames it is shown.
+    scoring: Option<Arc<(Scorer, SandboxConfig)>>,
     // Clones share the server's upload scan slots.
     scan_slots: Arc<Semaphore>,
 }
@@ -88,6 +93,7 @@ impl Catalog {
             stage_lease_ms,
             scratch_dir: None,
             scanner: None,
+            scoring: None,
             scan_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
         })
     }

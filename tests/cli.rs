@@ -756,14 +756,14 @@ async fn scheduler_needs_no_storage(pool: sqlx::PgPool) {
         (
             Some(0),
             "reclaim created\nattribution created\nbans already queued\n\
-             purges created\nhousekeeping created\nscans created\n"
+             purges created\nhousekeeping created\nscans created\nnsfw created\n"
                 .into()
         )
     );
     // Nothing has succeeded yet, but the command itself ran.
     let (code, stdout) = run(&["maintenance", "status"]);
     assert_eq!(code, Some(1));
-    assert_eq!(stdout.lines().count(), 6, "{stdout}");
+    assert_eq!(stdout.lines().count(), 7, "{stdout}");
     assert_eq!(run(&["prune", "--job", "bogus"]).0, Some(2));
 
     // Nothing listens on port 1: each command fails at startup, on the database.
@@ -864,5 +864,5 @@ async fn prune_queues_every_kind_when_stdout_is_closed(pool: sqlx::PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(queued, 6);
+    assert_eq!(queued, 7);
 }

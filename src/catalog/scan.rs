@@ -42,7 +42,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long content that had a link is kept after a detection.
 const INFECTED_HOLD_DAYS: i32 = 30;
 /// How often a scan of the job renews the job's lease.
-const RENEW: Duration = Duration::from_secs(5);
+pub(super) const RENEW: Duration = Duration::from_secs(5);
 /// A file that could not be scanned waits this long, twice as long after each further
 /// failure, and never more than a day.
 pub(super) const FIRST_RETRY_SECONDS: f64 = 300.0;
@@ -645,28 +645,10 @@ pub(super) async fn block_infected_tx(
     .bind(detection)
     .execute(&mut **tx)
     .await?;
-    let blocked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "INSERT INTO fhost.restrictions
-             (id, scope, source, kind, digest, reason, created_by_kind, created_at)
-         VALUES ($1, 'digest', 'scanner', 'malware', $2, $3, 'system', clock_timestamp())
-         ON CONFLICT (digest, kind) WHERE lifted_at IS NULL AND scope = 'digest'
-         DO NOTHING
-         RETURNING created_at",
-    )
-    .bind(Uuid::new_v4())
-    .bind(digest.as_slice())
-    .bind(AuditReason::Malware.as_str())
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(blocked_at) = blocked_at else {
+    let (reason, action) = (AuditReason::Malware, AuditAction::MalwareBlock);
+    let Some(blocked_at) = block_tx(tx, digest, reason, action).await? else {
         return Ok(());
     };
-    let subject: Uuid = sqlx::query_scalar(
-        "UPDATE fhost.payloads SET blocked = true WHERE digest = $1 RETURNING subject_id",
-    )
-    .bind(digest.as_slice())
-    .fetch_one(&mut **tx)
-    .await?;
     // `greatest` skips a NULL hold. A purge has detached its copies, which are not present.
     sqlx::query(
         "UPDATE fhost.generations
@@ -679,17 +661,46 @@ pub(super) async fn block_infected_tx(
     .bind(INFECTED_HOLD_DAYS)
     .execute(&mut **tx)
     .await?;
-    audit::append(
-        tx,
-        AuditEvent::new(
-            AuditActor::System,
-            subject,
-            AuditAction::MalwareBlock,
-            AuditReason::Malware,
-        ),
+    Ok(())
+}
+
+/// Blocks the content for what a checker found, with an audit entry; when, unless that
+/// block was there already. `reason` names the restriction's kind too. The caller holds the
+/// digest lock.
+pub(super) async fn block_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+    reason: AuditReason,
+    action: AuditAction,
+) -> Result<Option<DateTime<Utc>>, Error> {
+    let blocked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "INSERT INTO fhost.restrictions
+             (id, scope, source, kind, digest, reason, created_by_kind, created_at)
+         VALUES ($1, 'digest', 'scanner', $3, $2, $3, 'system', clock_timestamp())
+         ON CONFLICT (digest, kind) WHERE lifted_at IS NULL AND scope = 'digest'
+         DO NOTHING
+         RETURNING created_at",
     )
-    .await
-    .map_err(|_| Error::Unavailable)
+    .bind(Uuid::new_v4())
+    .bind(digest.as_slice())
+    .bind(reason.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if blocked_at.is_some() {
+        let subject: Uuid = sqlx::query_scalar(
+            "UPDATE fhost.payloads SET blocked = true WHERE digest = $1 RETURNING subject_id",
+        )
+        .bind(digest.as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+        audit::append(
+            tx,
+            AuditEvent::new(AuditActor::System, subject, action, reason),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(blocked_at)
 }
 
 /// Stores the clean result of a release scan, if nothing has touched the scan row since
@@ -1041,7 +1052,7 @@ impl Catalog {
 
 /// Waits for `scan` while keeping the job's lease: a scan can outlast it. `None` if asked
 /// to stop first.
-async fn hold<T>(
+pub(super) async fn hold<T>(
     lease: &Lease,
     mut stop: watch::Receiver<bool>,
     scan: impl Future<Output = T>,
@@ -1125,6 +1136,9 @@ pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
     // A transaction of its own: a bulk restore locks both rows of one digest after the
     // other, so holding every scan row while going for the score rows could deadlock.
     let mut tx = pool.begin().await?;
+    jobs::insert(&mut *tx, JobKind::Nsfw)
+        .await
+        .map_err(|_| Error::Unavailable)?;
     let scores = nsfw::retry_tx(&mut tx).await?;
     tx.commit().await?;
     Ok(due.rows_affected() + scores)
