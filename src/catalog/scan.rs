@@ -777,14 +777,7 @@ impl Catalog {
             Err(ScanError::Source) => ModerationError::Unavailable,
         };
         // Nothing to record: only give the lease back.
-        sqlx::query(
-            "UPDATE fhost.scans SET lease_token = NULL, lease_until = NULL
-             WHERE digest = $1 AND lease_token = $2",
-        )
-        .bind(digest.as_slice())
-        .bind(token)
-        .execute(&self.pool)
-        .await?;
+        self.release_scan_lease(digest, token).await?;
         Err(refusal)
     }
 }
@@ -1074,6 +1067,35 @@ async fn hold<T>(
     }
 }
 
+/// Queues the `scans` job if a restore of `restrictions` would bring back content that the
+/// job has skipped and that has no usable clean result. Before any other lock of `tx`: the
+/// job row comes first.
+pub(crate) async fn queue_for_restore_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    restrictions: &[Uuid],
+) -> Result<(), Error> {
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM fhost.restrictions r
+             CROSS JOIN (SELECT revision, virus, rescan_days FROM fhost.scan_policies
+                         ORDER BY revision DESC LIMIT 1) p
+             LEFT JOIN fhost.scans s ON s.digest = r.digest
+             WHERE r.id = ANY($1) AND r.source = 'manual' AND r.scope = 'digest' AND p.virus
+                 AND NOT coalesce(s.failure IS NULL AND s.clean_revision = p.revision
+                     AND s.clean_at + make_interval(days => p.rescan_days) > clock_timestamp(),
+                     false))",
+    )
+    .bind(restrictions)
+    .fetch_one(&mut **tx)
+    .await?;
+    if due {
+        jobs::insert(&mut **tx, JobKind::Scans)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(())
+}
+
 /// Makes every failed file due again, whatever it failed of, and queues the job; how many.
 pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
     let mut tx = pool.begin().await?;
@@ -1081,12 +1103,20 @@ pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
     jobs::insert(&mut *tx, JobKind::Scans)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let due = sqlx::query(&format!(
-        "UPDATE fhost.scans s SET next_at = NULL, failed_revision = NULL
-         FROM fhost.payloads p {STORED}
-         WHERE p.digest = s.digest AND {FILE}
-             AND s.failure IS NOT NULL"
+    // Then the rows in digest order, as a bulk restore takes them.
+    let failed: Vec<Vec<u8>> = sqlx::query_scalar(&format!(
+        "SELECT s.digest FROM fhost.scans s
+         JOIN fhost.payloads p ON p.digest = s.digest {STORED}
+         WHERE {FILE} AND s.failure IS NOT NULL
+         ORDER BY s.digest FOR UPDATE OF s"
     ))
+    .fetch_all(&mut *tx)
+    .await?;
+    let due = sqlx::query(
+        "UPDATE fhost.scans SET next_at = NULL, failed_revision = NULL
+         WHERE digest = ANY($1) AND failure IS NOT NULL",
+    )
+    .bind(&failed)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1145,6 +1175,10 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              SELECT revision, rescan_days,
                  lead(activated_at) OVER (ORDER BY revision) AS superseded_at
              FROM fhost.scan_policies),
+         -- Blocked content is not scanned: the wait starts again when a block is lifted.
+         lifted AS (
+             SELECT digest, max(lifted_at) AS at FROM fhost.restrictions
+             WHERE scope = 'digest' AND lifted_at IS NOT NULL GROUP BY digest),
          files AS (
              SELECT CASE
                      WHEN s.infected_at IS NOT NULL
@@ -1161,8 +1195,8 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
                  -- scanned predates the requirement, which lets no new one out unscanned.
                  CASE
                      WHEN NOT policy.virus THEN NULL
-                     WHEN s.clean_at IS NULL THEN policy.required_since
-                     ELSE greatest(policy.required_since,
+                     WHEN s.clean_at IS NULL THEN greatest(policy.required_since, lifted.at)
+                     ELSE greatest(policy.required_since, lifted.at,
                          least(r.superseded_at,
                              s.clean_at + make_interval(days => r.rescan_days)))
                  END AS due
@@ -1171,7 +1205,8 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              JOIN fhost.generations g
                  ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
              LEFT JOIN fhost.scans s ON s.digest = p.digest
-             LEFT JOIN revisions r ON r.revision = s.clean_revision),
+             LEFT JOIN revisions r ON r.revision = s.clean_revision
+             LEFT JOIN lifted ON lifted.digest = p.digest),
          judged AS (
              SELECT CASE WHEN state = 'clean' AND due <= at THEN 'overdue' ELSE state END AS state,
                  due <= at - interval '24 hours' AS late

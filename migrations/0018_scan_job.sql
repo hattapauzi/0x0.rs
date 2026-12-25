@@ -21,8 +21,9 @@ ALTER TABLE fhost.job_schedules
         ('reclaim', 'attribution', 'bans', 'purges', 'housekeeping', 'scans'));
 
 -- A worker of v0.5 claims whatever job has `run_after` behind it, and fails on a kind it
--- does not know. So the time the scans job is due is kept in `due_after`, which only newer
--- workers read, and its `run_after` stays out of reach.
+-- does not know. So the time a pending scans job is due is kept in `due_after`, which only
+-- newer workers read, and its `run_after` stays out of reach: a v0.5 worker cannot claim
+-- it. It can still take over a running one whose lease has lapsed.
 CREATE FUNCTION fhost.hide_scans_job() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     NEW.due_after := NEW.run_after;

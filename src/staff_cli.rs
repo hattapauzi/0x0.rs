@@ -856,7 +856,8 @@ mod tests {
 
     #[test]
     fn a_restore_outlasts_the_scan_it_waits_for() {
-        // The confirmation lasts 300 s, so by then the server has answered.
+        // A single release is answered before its 300 s confirmation ends; a bulk one scans
+        // file after file and can outlast this limit too.
         assert!(apply_timeout(ActionType::Restore) > Duration::from_secs(300));
         assert_eq!(apply_timeout(ActionType::Purge), REQUEST_TIMEOUT);
     }

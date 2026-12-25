@@ -394,7 +394,8 @@ async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -
                 found.failing,
                 found.infected,
             ),
-            found.failing == 0 && !found.late,
+            // Nothing is owed while scanning is off: failures from before only count.
+            !found.policy.virus || (found.failing == 0 && !found.late),
         ),
     };
     // Not println!: a closed stdout must not turn into a panic.

@@ -22,7 +22,7 @@ use super::{
 use crate::catalog::{
     Attribution, Catalog, ConfirmedPurge, HoldDeadline, ModerationError, Outcome, attribution,
     moderation::{self, Checked, RestoreStep},
-    purge,
+    purge, scan,
 };
 use crate::names;
 
@@ -602,11 +602,20 @@ async fn staff_tx<'a>(
 ) -> Result<(Transaction<'a, Postgres>, Role), StaffError> {
     principal.require(permission)?;
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
-    let (role, _) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
+    let role = actor_role(&mut tx, principal, permission).await?;
+    Ok((tx, role))
+}
+
+async fn actor_role(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &Principal,
+    permission: Permission,
+) -> Result<Role, StaffError> {
+    let (role, _) = sessions::revalidate_actor_tx(tx, principal, false).await?;
     if !role.allows(permission) {
         return Err(StaffError::Forbidden);
     }
-    Ok((tx, role))
+    Ok(role)
 }
 
 async fn lock_network_policy(tx: &mut Transaction<'_, Postgres>) -> Result<(), sqlx::Error> {
@@ -824,7 +833,12 @@ pub async fn apply(
     let mut verified: Vec<Checked> = Vec::new();
     for _ in 0..APPLY_ATTEMPTS {
         let permission = request.kind.permission();
-        let (mut tx, role) = staff_tx(catalog.pool(), principal, permission).await?;
+        principal.require(permission)?;
+        let mut tx = catalog.pool().begin().await?;
+        if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
+            scan::queue_for_restore_tx(&mut tx, ids).await?;
+        }
+        let role = actor_role(&mut tx, principal, permission).await?;
         let found: Option<StoredConfirmation> = sqlx::query_as(
             "SELECT operation, reason, hold_until, impact_hash, expires_at
              FROM fhost.action_confirmations
@@ -988,6 +1002,15 @@ pub struct Malware {
     pub deletes_at: Option<DateTime<Utc>>,
 }
 
+/// Why the last scan of the content gave no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFailure {
+    /// `limit`, `scanner` or `storage`.
+    pub failure: String,
+    /// When the job may try again; none for a file too large.
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDetail {
     pub file: FileSummary,
@@ -996,6 +1019,7 @@ pub struct FileDetail {
     /// Active digest restrictions plus those of the listed links.
     pub restrictions: Vec<RestrictionSummary>,
     pub malware: Option<Malware>,
+    pub scan_failure: Option<ScanFailure>,
     pub next_after: Option<Uuid>,
 }
 
@@ -1180,6 +1204,18 @@ pub async fn get_file(
         deletes_at: row.get("deletes_at"),
     });
 
+    let scan_failure = sqlx::query(
+        "SELECT failure, next_at FROM fhost.scans WHERE digest = $1 AND failure IS NOT NULL",
+    )
+    .bind(&digest)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .map(|row| ScanFailure {
+        failure: row.get("failure"),
+        retry_at: row.get("next_at"),
+    });
+
     let now = clock(&mut tx).await.map_err(unavailable)?;
     let mut attributed: HashMap<String, Attribution> =
         attribution::link_attribution_tx(&mut tx, &link_ids, attribution_days, now)
@@ -1202,6 +1238,7 @@ pub async fn get_file(
         links,
         restrictions,
         malware,
+        scan_failure,
         next_after,
     })
 }

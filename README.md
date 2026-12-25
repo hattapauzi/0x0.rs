@@ -123,7 +123,7 @@ revision 1: virus required, rescan every 7 days
 clean=3 never_scanned=0 overdue=0 too_large=0 failing=0 infected=1
 ```
 
-It counts every stored file. `overdue` files wait for their rescan, `too_large` ones are beyond the scan limits, `failing` ones could not be scanned (storage or scanner errors; they are retried, waiting longer each time). It exits `1` if files are failing, or if one has been waiting for more than a day. `0x0 policy retry` makes failed and too-large files due again at once:
+It counts every stored file. `overdue` files wait for their rescan, `too_large` ones are beyond the scan limits, `failing` ones could not be scanned (storage or scanner errors; they are retried, waiting longer each time). While scanning is required, it exits `1` if files are failing, or if one has been waiting for more than a day. `0x0 staff file inspect <subject>` shows why a file has no result under `scan_failure`: `limit` (too large), `scanner` or `storage`, and when it is tried again. Restoring a quarantined or banned file that has no current clean result queues a scan of it; the restore does not wait for that. `0x0 policy retry` makes failed and too-large files due again at once:
 
 ```bash
 docker compose exec worker 0x0 policy retry
@@ -365,7 +365,7 @@ Exit code `0` means every job is `ok` or `working`. Exit code `1` means somethin
 
 `failure=storage` means that nothing was deleted, or not everything: storage refused or could not be reached, or the worker's storage is not the server's. The second case includes a server that has not started since the upgrade to v0.5.1. The worker log says which. Fix the cause; the next run tries again.
 
-`failure=scanner` means that `clamd` could not be reached or its signatures are too old. Like any failed job it is tried again, after 30, 60, 120 and 240 seconds, and then at the next interval. With the systemd timer a retry does not run after those delays but with the next pass, every 15 minutes.
+`failure=scanner` means that `clamd` could not be reached or its signatures are too old, that the worker has no `SCAN_CLAMD_SOCKET`, that the daemon died on a file, or that 20 scans in a row failed in the scanner. Like any failed job it is tried again, after 30, 60, 120 and 240 seconds, and then at the next interval. With the systemd timer a retry does not run after those delays but with the next pass, every 15 minutes.
 
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
@@ -572,6 +572,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 ### v0.6 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
+- There is no list of the files that are too large or failing: `policy status` counts them and `file inspect` explains one. The list comes with the v0.7 dashboard.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.

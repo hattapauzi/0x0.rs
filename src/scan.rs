@@ -90,7 +90,8 @@ impl Scanner {
         }
     }
 
-    /// How long an answer about the engine stands, so that a test need not race the clock.
+    /// Only for tests, which need not race the clock: how long an engine answer stands.
+    #[doc(hidden)]
     pub fn with_engine_cache(mut self, engine_cache: Duration) -> Self {
         self.engine_cache = engine_cache;
         self

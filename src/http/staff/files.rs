@@ -119,12 +119,19 @@ struct MalwareView {
 }
 
 #[derive(Serialize)]
+struct ScanFailureView {
+    failure: String,
+    retry_at: Option<String>,
+}
+
+#[derive(Serialize)]
 struct FileDetailResponse {
     #[serde(flatten)]
     file: FileView,
     links: Vec<LinkView>,
     restrictions: Vec<RestrictionView>,
     malware: Option<MalwareView>,
+    scan_failure: Option<ScanFailureView>,
     next_after: Option<String>,
 }
 
@@ -242,6 +249,10 @@ async fn handle_get_file(
                 .iter()
                 .map(RestrictionView::from)
                 .collect(),
+            scan_failure: detail.scan_failure.map(|scan| ScanFailureView {
+                failure: scan.failure,
+                retry_at: scan.retry_at.map(|ts| ts.to_rfc3339()),
+            }),
             malware: detail.malware.map(|malware| MalwareView {
                 detection: malware.detection,
                 detected_at: malware.detected_at.to_rfc3339(),

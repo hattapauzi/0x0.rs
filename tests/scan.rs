@@ -36,10 +36,12 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Error, Limits, Link, ScanGate},
+    catalog::{Action, ByteKind, CanonicalName, Catalog, Error, Limits, Link, ScanGate},
     jobs::{JobError, JobKind, Maintenance, Ran, enqueue},
+    limits::{LimitConfig, Limiter},
     retention::Retention,
     scan::{ScanError, Scanner, Verdict},
+    staff::{AuditReason, Secret, Staff},
     storage::{ByteStream, StoreError},
 };
 
@@ -1026,11 +1028,17 @@ async fn status_counts(pool: PgPool) {
                 .to_owned()
         )
     );
+    // Failures from before do not fail the command while scanning is off; they still show.
     scanned(&pool, "outage", "failure", "'scanner'").await;
     scanned(&pool, "storage", "failure", "'storage'").await;
+    let counted = "never_scanned=4 overdue=0 too_large=1 failing=2 infected=2\n";
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.ends_with(counted), "{stdout}");
+    apply(&pool, &REQUIRED).await;
     let (code, stdout) = status(&pool).await;
     assert_eq!(code, Some(1), "failing");
-    assert!(stdout.ends_with("never_scanned=4 overdue=0 too_large=1 failing=2 infected=2\n"));
+    assert!(stdout.contains(" failing=2 "), "{stdout}");
 
     // A closed stdout is not a panic.
     let (reader, writer) = std::io::pipe().unwrap();
@@ -3493,6 +3501,140 @@ async fn an_upload_that_never_reached_the_daemon_blames_no_file(pool: PgPool) {
         )
         .await
     );
+}
+
+/// A quarantined file is skipped by the job, so a restore has to ask for its scan.
+#[sqlx::test]
+async fn restoring_a_quarantine_queues_a_scan(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let http = site.publish(b"by http", "http").await;
+    let direct = site.publish(b"by call", "call").await;
+    let vouched = site.publish(b"vouched", "vouched").await;
+    let admin = support::replica::login(replica.admin, "admin").await;
+    let apply_http = async |action: serde_json::Value, reason: &str| {
+        let (status, impact) =
+            support::replica::preview(replica.admin, &admin, &action, reason).await;
+        assert_eq!(status, 200, "{impact}");
+        let (status, body) =
+            support::replica::apply(replica.admin, &admin, &action, reason, &impact, false).await;
+        assert_eq!(status, 200, "{body}");
+    };
+    for link in [&http, &direct, &vouched] {
+        let subject = site.content_subject(link).await;
+        apply_http(
+            json!({ "type": "quarantine", "subjects": [subject] }),
+            "abuse",
+        )
+        .await;
+    }
+    apply(&pool, &REQUIRED).await;
+    scanned_clean(&pool, "vouched", "1 hour").await;
+    // Long enough for a file never scanned to count as late.
+    activated(&pool, "25 hours").await;
+    sql(&pool, "DELETE FROM fhost.jobs").await;
+    let restriction = async |bytes: &[u8]| -> Uuid {
+        sqlx::query_scalar("SELECT id FROM fhost.restrictions WHERE digest = $1")
+            .bind(sha(bytes).as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let restore = async |bytes: &[u8]| {
+        let id = restriction(bytes).await.to_string();
+        apply_http(
+            json!({ "type": "restore", "restriction_ids": [id] }),
+            "false_positive",
+        )
+        .await;
+    };
+    let queued = async || count(&pool, "FROM fhost.jobs WHERE kind = 'scans'").await;
+
+    restore(b"vouched").await;
+    assert_eq!(queued().await, 0);
+    restore(b"by http").await;
+    assert_eq!(queued().await, 1);
+    let (code, stdout) = status(&pool).await;
+    assert_eq!(code, Some(0), "{stdout}");
+
+    sql(&pool, "DELETE FROM fhost.jobs").await;
+    let staff = Staff::new(pool.clone());
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    let principal = staff
+        .login(
+            &limiter,
+            "127.0.0.1".parse().unwrap(),
+            "admin",
+            Secret::new(support::replica::PASSWORD.into()),
+        )
+        .await
+        .unwrap()
+        .principal;
+    let action = Action::Restore {
+        restriction_id: restriction(b"by call").await,
+        reason: AuditReason::FalsePositive,
+    };
+    site.catalog.apply_action(&principal, action).await.unwrap();
+    assert_eq!(queued().await, 1);
+}
+
+/// Staff can tell why a file has no result.
+#[sqlx::test]
+async fn inspect_shows_why_a_file_has_no_result(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let link = site.publish(b"huge", "huge").await;
+    let admin = support::replica::login(replica.admin, "admin").await;
+    let path = format!("/api/v1/files/{}", site.content_subject(&link).await);
+    let inspect = async || {
+        let (status, file) = support::replica::get(replica.admin, &admin, &path).await;
+        assert_eq!(status, 200, "{file}");
+        file["scan_failure"].clone()
+    };
+    assert_eq!(inspect().await, json!(null));
+    scanned(&pool, "huge", "failure", "'limit'").await;
+    assert_eq!(
+        inspect().await,
+        json!({ "failure": "limit", "retry_at": null })
+    );
+    sql(
+        &pool,
+        "UPDATE fhost.scans SET failure = 'storage', next_at = '2027-01-02 03:04:05+00'",
+    )
+    .await;
+    assert_eq!(
+        inspect().await,
+        json!({ "failure": "storage", "retry_at": "2027-01-02T03:04:05+00:00" })
+    );
+}
+
+/// A bulk restore locks scan rows in digest order, so `policy retry` must too.
+#[sqlx::test]
+async fn policy_retry_locks_in_digest_order(pool: PgPool) {
+    let mut names = ["one", "two"];
+    names.sort_by_key(|name| sha(name.as_bytes()));
+    let [low, high] = names.map(|name| sha(name.as_bytes()).to_vec());
+    // The higher row first, where an update in table order would start.
+    for name in [names[1], names[0]] {
+        file(&pool, name).await;
+        scanned(&pool, name, "failure", "'scanner'").await;
+    }
+    let lock = "SELECT 1 FROM fhost.scans WHERE digest = $1 FOR UPDATE NOWAIT";
+    let mut holder = session(&pool).await;
+    let mut tx = holder.begin().await.unwrap();
+    sqlx::query(lock).bind(low).execute(&mut *tx).await.unwrap();
+    let retry = retry(&pool);
+    let check = async {
+        blocked(&pool, 1).await;
+        sqlx::query(lock)
+            .bind(high)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let (printed, ()) = tokio::join!(retry, check);
+    assert_eq!(printed, "retry=2\n");
 }
 
 /// The line of `scans` in `maintenance status`.

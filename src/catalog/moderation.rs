@@ -1235,6 +1235,7 @@ impl Catalog {
 
         for _ in 0..RESTORE_ATTEMPTS {
             let mut tx = self.pool.begin().await?;
+            scan::queue_for_restore_tx(&mut tx, &[restriction_id]).await?;
             let (role, _) = sessions::revalidate_actor_tx(&mut tx, principal, false).await?;
             if !role.allows(Permission::Moderate) {
                 return Err(ModerationError::Forbidden);
