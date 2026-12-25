@@ -1898,11 +1898,11 @@ async fn idle_processes_stop_promptly(pool: PgPool) {
         exec(&pool, "DELETE FROM fhost.jobs").await;
         exec(&pool, "DELETE FROM fhost.job_schedules").await;
         let scheduler = Process::spawn(&url, &root, &["scheduler"], &[]);
-        until(&pool, "(SELECT count(*) = 5 FROM fhost.jobs)").await;
+        until(&pool, "(SELECT count(*) = 6 FROM fhost.jobs)").await;
         let worker = Process::spawn(&url, &root, &["worker"], &[]);
         until(
             &pool,
-            "(SELECT count(*) = 5 FROM fhost.jobs WHERE state = 'succeeded')",
+            "(SELECT count(*) = 6 FROM fhost.jobs WHERE state = 'succeeded')",
         )
         .await;
         for process in [scheduler, worker] {
