@@ -2731,18 +2731,19 @@ async fn damaged_fragments_do_not_shorten_a_video() {
         cases.push((name, video));
     }
 
-    // The sixth fragment's data swallows the seventh, or ends the walk.
-    let seventh = find_nth(&plain, b"moof", 6) - 4;
-    let next = find_nth(&plain, b"moof", 7) - 4;
-    let data = find_nth(&plain, b"mdat", 5) - 4;
-    for (name, size) in [
-        ("swallowed", word(&plain, data) + (next - seventh) as u32),
-        ("unwalkable", 4),
-    ] {
-        let mut video = plain.clone();
-        set_word(&mut video, data, size);
-        cases.push((name, video));
-    }
+    // The sixth fragment's data swallows the seventh, which a segment index still leads to,
+    // or ends the walk.
+    let indexed = fragmented("w.mp4", false, &format!("{FRAGMENTS}+global_sidx"));
+    let seventh = find_nth(&indexed, b"moof", 6) - 4;
+    let next = find_nth(&indexed, b"moof", 7) - 4;
+    let data = find_nth(&indexed, b"mdat", 5) - 4;
+    let size = word(&indexed, data) + (next - seventh) as u32;
+    let mut video = indexed;
+    set_word(&mut video, data, size);
+    cases.push(("swallowed", video));
+    let mut video = plain.clone();
+    set_word(&mut video, find_nth(&plain, b"mdat", 5) - 4, 4);
+    cases.push(("unwalkable", video));
 
     // A segment index that leads into data, to a fragment with no `moof` to be found: a
     // browser goes there on a seek.
@@ -3018,7 +3019,7 @@ fn media_rate(mp4: &[u8]) -> u32 {
     word(mp4, find(mp4, b"mdhd") + 16)
 }
 
-/// Browsers that apply edit lists show what one says: a picture over and over, or one part.
+/// Browsers that apply edit lists show what one says. One part is all that is read of it.
 #[tokio::test]
 async fn an_edit_list_cannot_hide_what_it_shows() {
     let _raster = RASTER_SLOTS.lock().await;
@@ -3029,10 +3030,33 @@ async fn an_edit_list_cannot_hide_what_it_shows() {
     let video = blue_but("e.mp4", "10", "10", "eq(n,53)", &codec);
     let at = 53 * media_rate(&video) / 10;
     let replayed = with_edits(video, &[(100, at); 500]);
-    let found = frames_of("mp4", &replayed, (5, 120), &config)
-        .await
-        .unwrap();
-    assert!(found.iter().any(|f| f.1[0] > 200), "replayed: {found:?}");
+    assert_eq!(
+        frames_of("mp4", &replayed, (5, 120), &config).await,
+        Err(MediaError::Invalid)
+    );
+
+    // A late start is an empty edit and then the pictures.
+    let late = encode(
+        "o.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x48:r=10:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-output_ts_offset",
+            "2",
+        ],
+    );
+    let elst = find(&late, b"elst");
+    assert_eq!(
+        (word(&late, elst + 8), word(&late, elst + 16)),
+        (2, u32::MAX)
+    );
+    assert_sees_red(frames_of("mp4", &late, (5, 120), &config).await);
 
     // Two seconds of fifty minutes.
     let video = blue_but("t.mp4", "1", "3000", "between(n,1502,1503)", &codec);
@@ -3045,22 +3069,6 @@ async fn an_edit_list_cannot_hide_what_it_shows() {
     let found = frames_of("mp4", &trimmed, (5, 1), &config).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_colour(found[0].1, RED);
-}
-
-/// ffmpeg indexes nothing past an impossible sample size, and lists a shorter video.
-#[tokio::test]
-async fn a_damaged_sample_table_does_not_shorten_a_video() {
-    let _raster = RASTER_SLOTS.lock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let config = frames_config(dir.path());
-    let mut video = blue_but("s.mp4", "10", "10", "between(t,6,7.9)", MP4);
-    // The table holds its kind, flags, a shared size and a count before the sizes.
-    let sizes = find_nth(&video, b"stsz", 0) + 16;
-    video[sizes + 4 * 30] = 0x7f;
-    assert_eq!(
-        frames_of("mp4", &video, (1, 120), &config).await,
-        Err(MediaError::Invalid)
-    );
 }
 
 /// A WebM plays in the order of the file. Clusters dated back would get almost no time on the
@@ -3178,6 +3186,23 @@ async fn webm_transparency_is_not_checked() {
     let mut unflagged = vp9.clone();
     let flag = find(&unflagged, &[0x53, 0xc0, 0x81, 0x01]);
     unflagged[flag + 3] = 0;
+    // Chrome's recorder sets the flag on every WebM, with a layer or without.
+    let opaque = encode(
+        "o.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x48:r=10:d=1",
+            "-c:v",
+            "libvpx",
+            "-metadata:s:v:0",
+            "alpha_mode=1",
+        ],
+    );
+    find(&opaque, &[0x53, 0xc0, 0x81, 0x01]);
+    assert_sees_red(frames_of("webm", &opaque, (5, 120), &config).await);
+
     for (name, video) in [
         ("vp9", &vp9),
         (

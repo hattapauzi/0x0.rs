@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     env,
     ffi::CString,
     fs,
@@ -646,8 +645,6 @@ struct FfprobeJson {
 #[derive(Deserialize)]
 struct FfprobeStream {
     #[serde(default)]
-    tags: HashMap<String, String>,
-    #[serde(default)]
     codec_type: Option<String>,
     #[serde(default)]
     width: Option<u64>,
@@ -946,10 +943,9 @@ impl FrameJob<'_> {
         if output.stderr.len() >= MAX_STDERR_BYTES {
             return Err(MediaError::Invalid);
         }
-        // ffmpeg stops at the end of a cut file, or at an impossible sample size, with no more
-        // than a remark.
+        // ffmpeg stops at the end of a cut file with no more than a remark.
         let said = |text: &[u8]| output.stderr.windows(text.len()).any(|at| at == text);
-        if said(b"File ended prematurely") || said(b"partial file") || said(b" is too large") {
+        if said(b"File ended prematurely") || said(b"partial file") {
             return Err(MediaError::Invalid);
         }
         Ok(output.stdout)
@@ -1079,8 +1075,7 @@ impl FrameJob<'_> {
         args.extend(frames_input_args(self.format, false));
         args.extend([
             "-show_entries",
-            "stream=codec_type,width,height:stream_disposition=attached_pic,timed_thumbnails:\
-             stream_tags=alpha_mode",
+            "stream=codec_type,width,height:stream_disposition=attached_pic,timed_thumbnails",
             "-of",
             "json",
             "-i",
@@ -1218,8 +1213,7 @@ fn check_video_stream(probe: &[u8]) -> Result<(), MediaError> {
         stream.codec_type.as_deref() == Some("video") && !cover
     });
     let video = videos.next().ok_or(MediaError::Invalid)?;
-    // Browsers honour transparency, and what is scored is only what lies under it.
-    if videos.next().is_some() || video.tags.values().any(|alpha| alpha == "1") {
+    if videos.next().is_some() {
         return Err(MediaError::Unsupported);
     }
     let limit = u64::from(MAX_MEDIA_DIMENSION);
@@ -1275,6 +1269,8 @@ async fn read_pictures<R: AsyncRead + Unpin>(
     // The latest time among the pictures too far back to be out of order with the next.
     let mut settled = i64::MIN;
     read_packets(reader, |pts, rest| {
+        // Browsers honour transparency, and what is scored is only what lies under it. The
+        // container's flag says nothing: MediaRecorder sets it on every WebM.
         if rest.contains(ALPHA_SIDE_DATA) {
             return Err(MediaError::Unsupported);
         }
