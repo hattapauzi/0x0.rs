@@ -1,8 +1,8 @@
 # 0x0.rs
 
-Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
+Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.6).** Do **not** deploy v0.6 to the public internet yet: the v1.0 release gates are not met, and NSFW scanning is not implemented. A clean [malware scan](#malware-scanning) is no guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.6 limits](#v06-limits).
+> **Warning — NOT production-ready (v0.6.1).** Do **not** deploy v0.6.1 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.6.1 limits](#v061-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -40,11 +40,11 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `414` | Request URI (path + query) exceeds 4096 bytes |
 | `415` | Unsupported content/media type |
 | `416` | Unsatisfiable `Range` header |
-| `422` | Empty uploaded file, or a file beyond the [malware scan limits](#what-a-scan-can-and-cannot-do) |
+| `422` | Empty uploaded file, or a file beyond the [malware scan limits](#what-a-scan-can-and-cannot-do) or, in [`reject`](#nsfw-check), the NSFW check's size limit |
 | `429` | Client over its upload budget or concurrency limit (`Retry-After` set) |
-| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of malware, banned or restricted content, or upload from a banned network |
+| `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of malware, banned or restricted content, upload over the NSFW threshold in [`reject`](#nsfw-check), or upload from a banned network |
 | `500` | Storage integrity mismatch |
-| `503` | Storage/database unavailable, sandbox busy, or the malware scanner not ready (`Retry-After` set) |
+| `503` | Storage/database unavailable, sandbox busy, the malware scanner not ready, or, in [`reject`](#nsfw-check), a picture or video that cannot be checked (`Retry-After` set) |
 
 ### Limits
 
@@ -84,11 +84,11 @@ If you supply your own password instead of generating a hex string, store the ra
 docker compose up -d --build
 ```
 
-This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance), and `clamav`, which [scans uploads](#malware-scanning).
+This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance), `clamav`, which [scans uploads](#malware-scanning), and `model`, `nsfw` and `frames` for the [NSFW check](#nsfw-check). `model` downloads 88 MB from `huggingface.co` on the first start, then exits. Compose 2.20 or later is needed.
 
 The scanner needs, on top of the rest of the stack:
 
-- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB. Give the host at least 4 GiB.
+- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB. Give the host at least 4 GiB, and count the [NSFW check](#nsfw-check) on top.
 - **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
 - **Internet:** `clamav` downloads signatures from `database.clamav.net`.
 
@@ -210,9 +210,123 @@ SCAN_VIRUS=required 0x0 policy apply   # needs only DATABASE_URL or DATABASE_URL
 0x0 policy status
 ```
 
+## NSFW check
+
+Pictures and videos get a score from 0 to 1 from a model that runs on your own host. Nothing is sent to a service elsewhere. Compose starts in `detect`; natively it is `off` until you turn it on.
+
+| `SCAN_NSFW` | What happens |
+| --- | --- |
+| `detect` | Uploads are published as before, never delayed or refused. The `worker` scores them afterwards. |
+| `reject` | An upload is scored before it gets a link. Over the threshold it answers `451`; a file that cannot be checked answers `503` (too large: `422`). Stored files over the threshold are blocked (`451`) too, but not deleted early. |
+| `off` | No scoring, no model download. |
+
+### What it can and cannot do
+
+- **The model is strict by design:** pictures with much skin count as NSFW, so harmless swimwear or portraits can score high.
+- By its maker's own figures it is about 96.5% accurate, and about 86% on AI-generated pictures. It misses some things and flags others wrongly.
+- Videos and animations are sampled, not watched: **a short scene between two samples can be missed.**
+- **It is not a check for child abuse material** and must not be used as one.
+- Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM. Other images and videos, by content or by extension, are "not checked" in `detect` and refused with `503` in `reject`. So are videos with more than one video stream. Other files are not affected.
+- Changing the threshold or the mode later does not lift blocks already made.
+
+The model is [AdamCodd/vit-base-nsfw-detector](https://huggingface.co/AdamCodd/vit-base-nsfw-detector) (Apache-2.0), quantized, pinned to one commit and checked by SHA-256. It is downloaded, not shipped with this repository.
+
+### With Docker Compose
+
+`docker compose up -d` does everything. It returns only when the download has ended, although the rest of the stack is already running; if you interrupt it, run it again. `nsfw` (the model) and `frames` (pictures out of videos) have no network and hold no secrets. A failed download does not stop the rest of the stack: `docker compose logs model` says why, `nsfw` waits, and the next `docker compose up -d` tries again. Meanwhile uploads work in `detect`, and pictures and videos answer `503` in `reject`.
+
+```bash
+docker compose exec worker 0x0 policy status   # counts, including what is waiting or failing
+docker compose exec worker 0x0 policy retry    # try failed files again now
+```
+
+In `detect`, files that have failed or waited for more than a day make `policy status` exit `1`.
+
+**Without internet:** get [the model file](https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx) (88,500,985 bytes) on another machine, make it readable by others (`chmod 644`), and install it. It is verified like a download.
+
+```bash
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/0x0 -v "$PWD/model_quantized.onnx:/source.onnx:ro" \
+    model model fetch --dir /models --from /source.onnx
+```
+
+This needs the images already built; building them needs the internet.
+
+### Turning it off
+
+Put `SCAN_NSFW=off` in `.env` and run `docker compose up -d`. `model` downloads nothing and `nsfw` does nothing. To remove the two containers as well, add `--scale nsfw=0 --scale frames=0` to every `up`. Stored blocks stay.
+
+### Settings and limits
+
+Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one unset to keep its default.
+
+| Setting | Default | What it does, and what raising it costs |
+| --- | --- | --- |
+| `SCAN_NSFW` | `detect` in Compose, `off` natively | `off`, `detect` or `reject`. |
+| `SCAN_NSFW_THRESHOLD` | `0.8` | 0.01 to 1. A score above it counts as NSFW. Lower flags more, including more harmless pictures. |
+| `SCAN_NSFW_FRAME_SECONDS` | `5` | 1 to 600. Time between samples of a video or animation. Lower misses less and takes longer. |
+| `SCAN_NSFW_MAX_FRAMES` | `120` | 1 to 600. Samples per file; a long video is sampled further apart. 120 take about 50 s to score, and each is 432 KiB of memory in the `worker` or `app`. |
+| `SCAN_NSFW_MAX_BYTES` | `100663296` (96 MiB) | Largest file checked. Raise `NSFW_FRAMES_TMP` and `NSFW_FRAMES_MEMORY` with it, see below. |
+| `SCAN_NSFW_SCORE_SECONDS` | `10` | 1 to 300. Time allowed per picture. It must exceed the time for one picture times the number of files scored at once. |
+| `SCAN_NSFW_DECODE_SECONDS` | `120` | 5 to 600. Time to take the pictures out of one file. Higher lets longer videos pass, and one can hold `frames` that long. |
+| `SCAN_NSFW_DECODERS` | `1` | 1 to 4. Animations decoded at once in each of `app` and `worker`; a large one can take about 500 MiB each. |
+| `NSFW_THREADS` | `2` | Threads, and so CPUs, of the model. About 0.4 s per picture with 2, 0.74 s with 1. |
+| `NSFW_MEMORY` | `512m` | Memory limit of `nsfw` and `model`. The scorer was measured at up to about 270 MiB. |
+| `NSFW_FRAMES_TMP` | `128m` | Temporary space of `frames`, in memory. Must be more than `SCAN_NSFW_MAX_BYTES` plus 16 MiB, or `frames` does not start. |
+| `NSFW_FRAMES_MEMORY` | `512m` | Memory limit of `frames`, which includes that temporary space. It used about 123 MiB beside the video for 120 pictures. |
+| `NSFW_FRAMES_CPUS` | `1.0` | CPUs of `frames`. Fewer make long videos run out of time. |
+| `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
+
+For example, to check videos up to 256 MiB:
+
+```ini
+SCAN_NSFW_MAX_BYTES=268435456
+NSFW_FRAMES_TMP=300m
+NSFW_FRAMES_MEMORY=768m
+```
+
+The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed (in `reject`, `503`).
+
+### Natively (Debian)
+
+Debian 12 or later, x86-64 or ARM64. Create the `zero-host` user as for the [systemd timer](#with-a-systemd-timer); the server, the worker and the two services below must all run as it, because only the owner can use the sockets. Then install the binary, `ffmpeg`, ONNX Runtime 1.32.0 and the model:
+
+```bash
+sudo apt install ffmpeg curl
+cargo build --locked --release && sudo install -m 0755 target/release/0x0 /usr/local/bin/0x0
+
+arch=x64 sum=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+# ARM64: arch=aarch64 sum=81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939
+name=onnxruntime-linux-$arch-1.32.0
+curl -fLO "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/$name.tgz"
+echo "$sum  $name.tgz" | sha256sum -c - && tar -xzf "$name.tgz"
+sudo install -m 0644 "$name/lib/libonnxruntime.so.1.32.0" /usr/local/lib/
+
+sudo install -d -m 0755 /var/lib/0x0/models
+sudo 0x0 model fetch --dir /var/lib/0x0/models   # offline: add --from model_quantized.onnx
+
+sudo cp packaging/systemd/0x0-nsfw.service packaging/systemd/0x0-frames.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now 0x0-nsfw 0x0-frames
+```
+
+Give the server these settings, and put the same lines in [`/etc/0x0/maintenance.env`](#with-a-systemd-timer) for the worker:
+
+```ini
+SCAN_NSFW_SCORER_SOCKET=/run/0x0-nsfw/scorer.sock
+SCAN_NSFW_FRAMES_SOCKET=/run/0x0-frames/sandbox.sock
+```
+
+Then store the rule, with your virus setting, after `0x0 migrate`:
+
+```bash
+SCAN_VIRUS=required SCAN_NSFW=detect 0x0 policy apply   # needs only DATABASE_URL or DATABASE_URL_FILE
+```
+
+The threads, the size limit and the memory limits are in the two unit files; change them with `sudo systemctl edit --full`. `--max-input-bytes` in `0x0-frames.service` must match `SCAN_NSFW_MAX_BYTES`.
+
 ## Reverse-Proxy Example (Nginx)
 
-Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min`:
+Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: allow more for long videos):
 
 ```nginx
 location / {
@@ -259,6 +373,7 @@ Maintenance deletes what has run out and rescans stored files. A scheduler queue
 | `bans` | hour | Removes network bans that have ended. |
 | `purges` | 15 minutes | Moves pending purges forward. |
 | `scans` | hour | [Scans](#malware-scanning) stored files that have no current result. |
+| `nsfw` | hour, and after an upload of a picture or video | [Scores](#nsfw-check) pictures and videos that have no current score. In `reject` it blocks stored files over the threshold. It runs beside the other jobs and does not hold them up. |
 | `housekeeping` | day | Deletes expired staff sessions and confirmations, and job records older than 30 days. |
 
 Pick **one** of the two ways to run it: Compose or a systemd timer. Running both is safe but pointless: they share one queue.
@@ -390,6 +505,26 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links that were purged;
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
+
+### Upgrading from v0.6
+
+**Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back works as described there too: restore that backup.
+
+**Stop the v0.6 workers first.** They do not know the `nsfw` job and would take it. With Compose:
+
+```bash
+(umask 077; docker compose exec -T db pg_dump -U fhost -Fc fhost > ~/0x0-before-v0.6.1.dump)
+git pull
+docker compose build
+docker compose stop app worker scheduler
+docker compose up -d
+```
+
+Natively: stop the server and the timer (let a running pass end), set up the [NSFW check](#natively-debian-1), copy the new `0x0-maintenance.service` (with the two socket settings in its environment file), run `0x0 migrate` and `0x0 policy apply`, then start the new server and timer.
+
+- With Compose the check is on afterwards, in `detect`. To upgrade without it, put `SCAN_NSFW=off` in `.env` first.
+- The `worker` then scores every stored picture and video, newest first, about half a second or more per picture.
+- In `reject`, a v0.6 server that is still running cannot publish unscored pictures or videos.
 
 ### Upgrading from v0.5
 
@@ -569,7 +704,7 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.6 limits
+### v0.6.1 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - There is no list of the files that are too large or failing: `policy status` counts them and `file inspect` explains one. The list comes with the v0.7 dashboard.
@@ -599,3 +734,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rul
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The `nsfw` image contains [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT); its licence and third-party notices are in `/usr/share/doc/onnxruntime/`. The [NSFW model](https://huggingface.co/AdamCodd/vit-base-nsfw-detector) is Apache-2.0 and is downloaded from its publisher, not distributed here.

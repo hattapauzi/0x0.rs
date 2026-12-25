@@ -1,0 +1,50 @@
+# Scores decoded pictures for NSFW content. See README.md for the model and ONNX Runtime.
+[Unit]
+Description=0x0 NSFW scorer
+
+[Service]
+User=zero-host
+Group=zero-host
+Environment=ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so.1.32.0
+# One runtime thread per host CPU would pass TasksMax on a large host.
+Environment=TOKIO_WORKER_THREADS=2
+ExecStart=/usr/local/bin/0x0 nsfw-scorer --socket /run/0x0-nsfw/scorer.sock --model /var/lib/0x0/models/model.onnx --threads 2
+RuntimeDirectory=0x0-nsfw
+RuntimeDirectoryMode=0700
+# Keeps trying while the model is missing.
+Restart=on-failure
+RestartSec=10s
+MemoryMax=512M
+TasksMax=64
+PrivateTmp=yes
+UMask=0077
+# No network; nothing is writable but the socket's directory and a private /tmp.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+# The server's files and secrets are out of reach, and so are its processes: this unit runs as
+# the same user, because the socket is readable by its owner only.
+InaccessiblePaths=-/var/lib/0x0/data -/var/lib/0x0/scratch -/etc/0x0
+PrivateUsers=yes
+ProtectProc=invisible
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

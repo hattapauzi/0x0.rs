@@ -176,13 +176,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
 
-      - name: Run Compose smoke test
-        run: bash tests/compose.sh
+      # Cached by the model's checksum, as the ClamAV signatures are cached by day.
+      - name: Cache the NSFW model
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: nsfw-model
+          shared-key: 432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404
+          cache-directories: ${{ runner.temp }}/nsfw
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
 
-      - name: Verify runtime and media images exclude Node and Playwright
+      # With an empty cache the test downloads through the program, which also checks that an
+      # interrupted download leaves nothing behind; a cached copy skips that part. The copy is
+      # fetched and kept first: a download that outruns the signal then fails one run, not every one.
+      - name: Run the NSFW model test (real model)
         run: |
           set -euo pipefail
-          for target in runtime media; do
+          model="$RUNNER_TEMP/nsfw/model.onnx"
+          if [[ -f $model ]]; then
+            NSFW_MODEL_FILE=$model bash tests/nsfw-model.sh
+          else
+            mkdir -p "$RUNNER_TEMP/nsfw"
+            curl -fsSL --proto '=https' -o "$model" \
+              https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx
+            echo "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404  $model" | sha256sum -c - ||
+              { rm -f -- "$model"; exit 1; }
+            bash tests/nsfw-model.sh
+          fi
+
+      - name: Run Compose smoke test
+        env:
+          NSFW_MODEL_FILE: ${{ runner.temp }}/nsfw/model.onnx
+        run: bash tests/compose.sh
+
+      - name: Verify runtime, media and nsfw images exclude Node and Playwright
+        run: |
+          set -euo pipefail
+          for target in runtime media nsfw; do
             docker build --target "$target" -t "0x0-ci-check:$target" .
             docker run --rm --entrypoint /bin/sh "0x0-ci-check:$target" -ec '
               for bin in node npm npx playwright chromium chromium-browser google-chrome; do

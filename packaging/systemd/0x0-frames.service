@@ -1,0 +1,50 @@
+# Takes pictures out of videos for NSFW scoring, with Debian's ffmpeg.
+[Unit]
+Description=0x0 frames sandbox for NSFW scoring
+
+[Service]
+User=zero-host
+Group=zero-host
+# --max-input-bytes is SCAN_NSFW_MAX_BYTES. /tmp must hold it plus 16 MiB, and MemoryMax counts
+# /tmp too: raise the three together.
+ExecStart=/usr/local/bin/0x0 media-sandbox --socket /run/0x0-frames/sandbox.sock --max-input-bytes 100663296
+RuntimeDirectory=0x0-frames
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=10s
+TemporaryFileSystem=/tmp:size=128M,mode=1777
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+UMask=0077
+# No network; nothing is writable but the socket's directory and a private /tmp.
+PrivateNetwork=yes
+# AF_INET: it checks at startup that there is no network, and refuses to start otherwise.
+RestrictAddressFamilies=AF_UNIX AF_INET
+ProtectSystem=strict
+ProtectHome=yes
+# The server's files and secrets are out of reach, and so are its processes: this unit runs as
+# the same user, because the socket is readable by its owner only.
+InaccessiblePaths=-/var/lib/0x0/data -/var/lib/0x0/scratch -/etc/0x0
+PrivateUsers=yes
+ProtectProc=invisible
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Landlock, which Debian 12's @system-service does not include.
+SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self
+
+[Install]
+WantedBy=multi-user.target
