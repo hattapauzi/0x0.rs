@@ -1,0 +1,112 @@
+# Roadmap
+
+This page says where 0x0.rs is going, what is still open, and what we do not plan to build. It has no dates: a release ships when its exit condition is met.
+
+| Status | Meaning |
+| --- | --- |
+| **Planned** | Agreed. It will be built. |
+| **Under consideration** | Worth discussing. Not agreed, and not promised. |
+| **On demand** | Agreed in principle, but it waits until operators or users need it. |
+
+## Up to v1.0
+
+| Version | Content | Done when |
+| --- | --- | --- |
+| v0.7 | Terminal interface and web dashboard for staff, with a list of files that cannot be scanned; ARM64 builds and tests in CI | Sign-in, instant revocation, CSRF protection, safe previews, audit and redaction are tested on a separate staff host; the test suite passes on ARM64 |
+| v0.8 | Uploading from a URL with a scoped API token; tests with several replicas; protected `/metrics` | Every redirect is checked against the address rules, limits are shared, and shutdown loses no data; metrics are reachable only on internal or staff listeners |
+| v0.9 | Importing an existing Dockerized 0x0 installation, on local storage and S3 | A rehearsed import handles duplicates, missing files and conflicting types, and a rollback never makes a blocked file public again |
+| v1.0-rc | Release rehearsal | Migration, security, licences and recovery documents are verified; memory and speed are measured on x86-64 and ARM64 hardware |
+| v1.0 | Stable release | Signed artifacts, SBOMs, and native and Docker tests pass on x86-64 and ARM64 |
+
+## After v1.0
+
+### Planned
+
+- **NSFW checks for more video formats**, such as MKV, AVI, MOV and Ogg video. Each format needs:
+  - its own checks for hidden or damaged content, as MP4 has;
+  - a review of the added decoding risk;
+  - tests that use only harmless generated files.
+
+  Until then these files are "not checked": accepted in `detect`, and refused in `reject` when they are recognised.
+
+### On demand
+
+- **Resumable uploads**, for large files on unreliable connections.
+- **Distribution packages**, such as `.deb`.
+
+### Under consideration
+
+These are grouped by theme. The first item in each group is the one we would discuss first.
+
+**Safety and moderation**
+
+- **Abuse reports:** a public contact and report page that feeds a queue for staff. It needs protection against spam, and rules for how long a reporter's details are kept.
+- **Operator text** on the home page and on the page for blocked files, such as terms and an abuse contact.
+- **Review of refused uploads:** staff can release an upload that a check refused by mistake. Today its bytes are deleted at once.
+- **Block lists:** import SHA-256 lists of files to refuse. Matches are exact only.
+- **Matching against databases of known child abuse material**, through a recognised service. It needs legal advice before any code, and it would send data to a third party.
+- **Ignored malware signatures:** an audited list for known false alarms.
+- **Upload rules by file type**, for operators who fight abuse of one format.
+- **NSFW checks for AVIF and HEIC pictures**, with the same requirements as for video formats.
+- **Archive listings for staff**, read inside the sandbox.
+
+**Control for uploaders**
+
+Identical uploads share one link today. The first three items therefore need links that are not shared.
+
+- **Deletion tokens:** the uploader can delete their own upload without an account.
+- **Shorter expiry**, chosen at upload.
+- **Password-protected links.**
+- **Removal of picture metadata**, such as location. It changes the file, and so its digest.
+
+**Uploading and previews**
+
+- **Private instances:** uploads only with a token.
+- **Several files at once and QR codes** on the upload page.
+- **Ready-made client settings**, such as a ShareX profile and shell helpers.
+- **Larger video previews:** a setting for the size limit, which is 96 MiB today.
+- **Better link previews** for videos shared in chat applications.
+
+**Operations**
+
+- **Safer restores:** restoring an old backup keeps the blocks and deletions that staff made after it.
+- **A second factor for staff**, such as one-time codes or passkeys.
+- **Fair use of the malware scanner:** no single client can occupy every scan slot of a server.
+- **Keep expired link records for good**, as an option next to `MAINTENANCE_EXPIRED_LINK_DAYS`.
+
+**Reach**
+
+- **Accessibility review** against WCAG, and translations.
+- **Import from an upstream 0x0 installation.**
+
+## Known limitations
+
+- All uploads on a server share four malware scan slots. Files that are slow to scan can delay others.
+- ARM64 is prepared but not tested yet. CI tests it from v0.7, and it is supported from v1.0.
+- The NSFW check looks at samples of a video or animation, so it can miss a short scene. Transparent pictures are scored on a white background.
+- The upload page does not yet link its hints to its fields for screen readers.
+
+See also the limits in the [README](README.md#v061-limits).
+
+## Out of scope for v1.0
+
+We will not accept these before v1.0: uploader accounts, deletion tokens, browser upload history, generic short URLs, importing an upstream 0x0 database, custom staff roles, replication across regions, and native Windows or macOS builds.
+
+Some of these are under consideration for later, as listed above.
+
+These do not fit the project, before or after v1.0:
+
+- **End-to-end encryption**, because the server could no longer check or preview files.
+- **One-time links and download limits**, because link previews and partial downloads would use them up, and every download would need a database write.
+- **Albums and file requests**, because they need accounts and ownership.
+
+0x0.rs will also not require Redis, Kubernetes, a Python runtime or an external identity provider.
+
+## Contributing to the roadmap
+
+- **To propose something**, open an issue. Describe the problem, who has it, and what happens today, before the solution.
+- **To work on an item**, say so in its issue first, so that we can agree on the scope. Items under consideration need that agreement before any code.
+- **For anything that opens uploaded files, blocks or deletes content, or changes the database**, include the risks and how you will test them.
+- **Report security problems, and ways around the malware or NSFW checks, privately to the maintainers**, not in a public issue.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rules on authorship, licences and tests.

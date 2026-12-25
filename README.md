@@ -731,6 +731,10 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`bubblewrap` distribution notes.
 
+## Roadmap
+
+[ROADMAP.md](ROADMAP.md) lists what is planned, what is under consideration and what is out of scope.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
