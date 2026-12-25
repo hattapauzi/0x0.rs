@@ -239,7 +239,7 @@ print(urlunsplit((u.scheme, u.netloc, "/" + sys.argv[1], query, "")))
     upload during-run echo-echo; bodies[$path]=echo-echo
     upload during-run-duplicate bravo; bodies[$path]=bravo
     wait_for "the other kinds" is \
-        "SELECT count(DISTINCT kind) FROM fhost.jobs WHERE state = 'succeeded' AND kind <> 'reclaim'" 5
+        "SELECT count(DISTINCT kind) FROM fhost.jobs WHERE state = 'succeeded' AND kind <> 'reclaim'" 6
 
     is "SELECT state || lease_token FROM fhost.jobs WHERE id = '$job'" "running$token" ||
         fail "reclaim left worker-a before the kill"
