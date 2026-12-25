@@ -144,7 +144,7 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: ${NSFW_MEMORY:-512m}
-    pids_limit: 64
+    pids_limit: ${NSFW_PIDS:-64}
     # Internet only: it cannot reach the database.
     networks:
       - model
@@ -185,7 +185,7 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: ${NSFW_MEMORY:-512m}
-    pids_limit: 64
+    pids_limit: ${NSFW_PIDS:-64}
     volumes:
       - nsfw_models:/models:ro
       - nsfw_run:/run/0x0-nsfw
@@ -214,7 +214,7 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: ${NSFW_FRAMES_MEMORY:-512m}
-    pids_limit: 64
+    pids_limit: ${NSFW_FRAMES_PIDS:-64}
     cpus: ${NSFW_FRAMES_CPUS:-1.0}
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=${NSFW_FRAMES_TMP:-128m},uid=10001,gid=10001,mode=0700
@@ -257,8 +257,18 @@ services:
       SCAN_NSFW_DECODE_SECONDS:
       SCAN_NSFW_DECODERS:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
-      # 512 MiB when unset, and never above SCAN_MAX_BYTES.
+      # 512 MiB when unset, 1 to 9223372036854775807, and never above SCAN_MAX_BYTES.
       PUBLIC_MAX_BYTES:
+      # true (the HTML page for browsers) or false; true when unset.
+      PUBLIC_UI:
+      # dynamic (when unset), fixed or permanent. MIN (30) and MAX (365), 1 to about 95 million days, are for
+      # dynamic only; FIXED (no default, same range) is for fixed only and needed there.
+      PUBLIC_RETENTION:
+      PUBLIC_FIXED_DAYS:
+      PUBLIC_MIN_DAYS:
+      PUBLIC_MAX_DAYS:
+      # Per process, 1 to 4096; 32 when unset.
+      DATABASE_MAX_CONNECTIONS:
       ACCESS_STAFF_ORIGIN:
       ACCESS_TRUSTED_PROXIES:
       ACCESS_ATTRIBUTION_DAYS:
@@ -307,6 +317,7 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL_FILE: /run/secrets/database_url
+      DATABASE_MAX_CONNECTIONS:
     secrets:
       - database_url
     # A stop can take about 10 s during a database outage.
@@ -339,6 +350,7 @@ services:
       # Passed through only when set in the shell or .env.
       PUBLIC_MAX_BYTES:
       ACCESS_ATTRIBUTION_DAYS:
+      DATABASE_MAX_CONNECTIONS:
       # 30 when unset. Set but empty is passed on, and refused at startup.
       MAINTENANCE_EXPIRED_LINK_DAYS: ${MAINTENANCE_EXPIRED_LINK_DAYS-30}
     volumes:

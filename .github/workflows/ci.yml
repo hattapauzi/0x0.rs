@@ -172,6 +172,7 @@ jobs:
   compose:
     name: Docker Compose smoke test and runtime image check
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
@@ -198,7 +199,7 @@ jobs:
             NSFW_MODEL_FILE=$model bash tests/nsfw-model.sh
           else
             mkdir -p "$RUNNER_TEMP/nsfw"
-            curl -fsSL --proto '=https' -o "$model" \
+            curl -fsSL --proto '=https' --retry 3 --max-time 600 -o "$model" \
               https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx
             echo "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404  $model" | sha256sum -c - ||
               { rm -f -- "$model"; exit 1; }

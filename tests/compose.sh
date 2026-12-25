@@ -115,6 +115,8 @@ limits=(
     ACCESS_UPLOADS_PER_CLIENT=5 ACCESS_UPLOADS_GLOBAL=65
     ACCESS_COSTLY_JOBS_PER_CLIENT=3 ACCESS_COSTLY_JOBS_GLOBAL=9
     PUBLIC_MAX_BYTES=1048576
+    PUBLIC_UI=false PUBLIC_RETENTION=dynamic PUBLIC_MIN_DAYS=2 PUBLIC_MAX_DAYS=9
+    DATABASE_MAX_CONNECTIONS=17
 )
 # Unset limits stay unset in the container, so the built-in defaults apply.
 for limit in "${limits[@]}"; do
@@ -123,7 +125,13 @@ done
 unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS SCAN_VIRUS SCAN_RESCAN_DAYS SCAN_MAX_BYTES
 unset SCAN_NSFW SCAN_NSFW_THRESHOLD SCAN_NSFW_FRAME_SECONDS SCAN_NSFW_MAX_FRAMES SCAN_NSFW_MAX_BYTES \
     SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS NSFW_THREADS NSFW_MEMORY \
-    NSFW_FRAMES_TMP NSFW_FRAMES_MEMORY NSFW_FRAMES_CPUS
+    NSFW_FRAMES_TMP NSFW_FRAMES_MEMORY NSFW_FRAMES_CPUS NSFW_PIDS NSFW_FRAMES_PIDS PUBLIC_FIXED_DAYS
+# Fixed retention reaches the server: without its days it is refused, with them accepted.
+rc=0
+PUBLIC_RETENTION=fixed dc run --rm --no-deps app check >"$TMP_CHECK" 2>&1 || rc=$?
+[[ $rc -eq 2 ]]
+grep -q fixed_days "$TMP_CHECK"
+PUBLIC_RETENTION=fixed PUBLIC_FIXED_DAYS=7 dc run --rm --no-deps app check
 # NSFW_MODEL_FILE installs a local copy the way the README does offline; otherwise the first
 # `up` downloads the model.
 install_model() {
@@ -192,6 +200,9 @@ for limit in "${limits[@]}"; do
 done
 # The worker checks the upload size against the scan size too.
 [[ $(dc exec -T worker printenv PUBLIC_MAX_BYTES) == 1048576 ]]
+for service in worker scheduler; do
+    [[ $(dc exec -T "$service" printenv DATABASE_MAX_CONNECTIONS) == 17 ]]
+done
 for service in migrate policy app scheduler worker; do
     cid=$(dc ps -aq "$service")
     [[ $(docker inspect -f '{{.Config.User}}' "$cid") == 10001:10001 ]]
@@ -336,13 +347,16 @@ done
 [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/models"}}{{.RW}}{{end}}{{end}}' "$(dc ps -q nsfw)") == false ]]
 # Every limit is set from the shell or .env.
 SCAN_NSFW_SCORE_SECONDS=17 SCAN_NSFW_DECODE_SECONDS=90 SCAN_NSFW_DECODERS=2 SCAN_NSFW_MAX_BYTES=134217728 \
-    NSFW_THREADS=1 NSFW_MEMORY=600m NSFW_FRAMES_TMP=200m NSFW_FRAMES_MEMORY=600m NSFW_FRAMES_CPUS=0.5 \
+    NSFW_THREADS=1 NSFW_MEMORY=600m NSFW_FRAMES_TMP=200m NSFW_FRAMES_MEMORY=600m NSFW_FRAMES_CPUS=0.5 NSFW_PIDS=80 NSFW_FRAMES_PIDS=96 \
     dc up -d --wait --wait-timeout 300
 for service in app worker; do
     [[ $(dc exec -T "$service" printenv SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS | tr '\n' ' ') == "17 90 2 " ]]
 done
 [[ $(dc exec -T nsfw printenv NSFW_THREADS) == 1 ]]
 [[ $(docker inspect -f '{{.HostConfig.Memory}}' "$(dc ps -q nsfw)") == 629145600 ]]
+[[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$(dc ps -q nsfw)") == 80 ]]
+[[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$(dc ps -aq model)") == 80 ]]
+[[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$(dc ps -q frames)") == 96 ]]
 [[ $(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$(dc ps -q frames)") == "629145600 500000000" ]]
 [[ $(docker inspect -f '{{json .Args}}' "$(dc ps -q frames)") == *'"--max-input-bytes","134217728"'* ]]
 [[ $(dc exec -T frames stat -f -c '%b %S' /tmp) == "51200 4096" ]]
