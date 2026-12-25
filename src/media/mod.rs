@@ -541,12 +541,7 @@ fn restarts_in_order(data: &[u8]) -> Option<()> {
         let (&marker, after) = rest.split_first()?;
         match marker {
             0xd9 => return Some(()),
-            // No length follows.
-            0x01 => {
-                rest = after;
-                continue;
-            }
-            0x00 | 0xd0..=0xd8 => return None,
+            0x00 | 0x01 | 0xd0..=0xd8 => return None,
             _ => {}
         }
         let length = usize::from(u16::from_be_bytes([*after.first()?, *after.get(1)?]));
@@ -1154,6 +1149,9 @@ mod tests {
         assert_eq!(restarts_in_order(&jpeg(&turn)), Some(()));
         let filled = b"\xff\0\xff\xff\xd0\xff\xff\0\xff\xd1";
         assert_eq!(restarts_in_order(&jpeg(filled)), Some(()));
+        // The decoder reads a length after FF 01.
+        let tem = [&head[..], b"\xff\x01", sos, b"\xff\xd9"].concat();
+        assert_eq!(restarts_in_order(&tem), None);
         for scan in [&b"\xff\xd1"[..], b"\xff\xd0\xff\xd0"] {
             assert_eq!(restarts_in_order(&jpeg(scan)), None, "{scan:?}");
         }
