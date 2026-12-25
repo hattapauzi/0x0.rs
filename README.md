@@ -92,7 +92,7 @@ The scanner needs, on top of the rest of the stack:
 - **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
 - **Internet:** `clamav` downloads signatures from `database.clamav.net`.
 
-**The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why. A download that fails or is refused is tried again, at the latest after an hour; `docker compose restart clamav` tries it at once.
+**The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why. A download that fails is tried again after 2 hours, and `docker compose restart clamav` tries it at once. A refusal by the mirror is different: after a `403` FreshClam downloads nothing for 24 hours, and after a `429` for the time the mirror names, or 4 hours. The cool-down is stored in the `clamav_db` volume, so a restart does not shorten it; after a restart the log names when it ends (`cool-down until after`).
 
 Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) are served **only** on the admin port and return `404` on the public port.
 
@@ -365,7 +365,7 @@ Exit code `0` means every job is `ok` or `working`. Exit code `1` means somethin
 
 `failure=storage` means that nothing was deleted, or not everything: storage refused or could not be reached, or the worker's storage is not the server's. The second case includes a server that has not started since the upgrade to v0.5.1. The worker log says which. Fix the cause; the next run tries again.
 
-`failure=scanner` means that `clamd` could not be reached or its signatures are too old. Like any failed job it is tried again, after 30, 60, 120 and 240 seconds, and then at the next interval.
+`failure=scanner` means that `clamd` could not be reached or its signatures are too old. Like any failed job it is tried again, after 30, 60, 120 and 240 seconds, and then at the next interval. With the systemd timer a retry does not run after those delays but with the next pass, every 15 minutes.
 
 `state=` is the queued or running job (`pending`, `running`, `stalled`), otherwise how the last one ended (`succeeded`, `failed`, or `none`).
 
@@ -393,14 +393,16 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 
 ### Upgrading from v0.5
 
-**Back up the database before the upgrade; going back means restoring that backup** into an empty database. There is no downgrade. Files uploaded in between are lost with it: their links answer `404`, and their bytes stay in storage, unused. Links whose files were deleted in between come back without them.
+**Back up the database before the upgrade; going back means restoring that backup** into an empty database. There is no downgrade. Files uploaded in between are lost with it: their links answer `404`, and their bytes stay in storage, unused. Links whose files were deleted in between come back without them. Staff blocks, holds and purge records made since the backup are undone too: blocked content can be served or uploaded again until staff repeat them.
+
+The backup holds private data, such as upload addresses and staff accounts. Keep it outside the checkout, readable only by you, as the command below does.
 
 Stop the old servers and workers **first**, then migrate and start. A v0.5 server that is still running cannot publish once scanning is on, and a v0.5 worker does not know the `scans` job.
 
 With Compose:
 
 ```bash
-docker compose exec -T db pg_dump -U fhost -Fc fhost > before-v0.6.dump
+(umask 077; docker compose exec -T db pg_dump -U fhost -Fc fhost > ~/0x0-before-v0.6.dump)
 git pull
 docker compose build
 docker compose stop app worker scheduler

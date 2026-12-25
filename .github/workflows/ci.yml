@@ -82,7 +82,8 @@ jobs:
           # FreshClam writes here as the user of the ClamAV image, not as the runner.
           mkdir -m 0777 "$RUNNER_TEMP/clamav"
 
-      # One download a day instead of one a run: the mirror rate-limits.
+      # The scan contract downloads once a day, not once a run: the mirror rate-limits. The
+      # Compose contract still downloads on every run, into a new volume.
       - name: Cache ClamAV signatures
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

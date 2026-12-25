@@ -100,7 +100,7 @@ pub enum Failure {
     Database,
     Storage,
     Internal,
-    /// The daemon or its signatures; the job is not retried before the next hour.
+    /// The daemon could not be reached, or its signatures are too old.
     Scanner,
 }
 
