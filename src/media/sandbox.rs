@@ -943,9 +943,10 @@ impl FrameJob<'_> {
         if output.stderr.len() >= MAX_STDERR_BYTES {
             return Err(MediaError::Invalid);
         }
-        // ffmpeg stops at the end of a cut file with no more than a remark.
+        // ffmpeg stops at the end of a cut file, or at an impossible sample size, with no more
+        // than a remark.
         let said = |text: &[u8]| output.stderr.windows(text.len()).any(|at| at == text);
-        if said(b"File ended prematurely") || said(b"partial file") {
+        if said(b"File ended prematurely") || said(b"partial file") || said(b" is too large") {
             return Err(MediaError::Invalid);
         }
         Ok(output.stdout)
