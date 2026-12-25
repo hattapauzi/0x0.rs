@@ -11,6 +11,8 @@ use tokio::{
 };
 use zero_host::nsfw::{FRAME_BYTES, Frame, ScoreError, Scorer, model, scorer};
 
+const PER_FRAME: Duration = Duration::from_secs(10);
+
 fn frame(value: u8) -> Frame {
     Frame::new(vec![value; FRAME_BYTES]).unwrap()
 }
@@ -42,7 +44,7 @@ fn fake(answer: Vec<u8>) -> (TempDir, Scorer) {
             stream.write_all(&answer).await.unwrap();
         }
     });
-    (dir, Scorer::new(socket))
+    (dir, Scorer::new(socket, PER_FRAME))
 }
 
 #[tokio::test]
@@ -66,8 +68,6 @@ async fn client_accepts_only_a_whole_answer_of_valid_scores() {
         reply(&[0.5, 1.001]),
         reply(&[0.5]),
         reply(&[0.5, 0.5, 0.5]),
-        // The scorer died after the first frame.
-        reply(&[0.5]),
         long,
         wrong_magic,
         wrong_version,
@@ -84,6 +84,39 @@ async fn client_accepts_only_a_whole_answer_of_valid_scores() {
 }
 
 #[tokio::test]
+async fn a_scorer_that_dies_between_frames_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let died = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut read = vec![0; 10 + FRAME_BYTES];
+        stream.read_exact(&mut read).await.unwrap();
+    });
+    let scorer = Scorer::new(socket, PER_FRAME);
+    assert_eq!(
+        scorer.score(&[frame(0), frame(1)]).await,
+        Err(ScoreError::Unavailable)
+    );
+    died.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_frame_adds_its_time_to_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    // Accepted by the kernel, never answered.
+    let socket = dir.path().join("s.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let scorer = Scorer::new(socket, Duration::from_secs(100));
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        scorer.score(&[frame(0), frame(0), frame(0)]).await,
+        Err(ScoreError::Unavailable)
+    );
+    assert_eq!(started.elapsed().as_secs(), 60 + 3 * 100);
+}
+
+#[tokio::test]
 async fn client_reads_the_model_id_strictly() {
     let mut answer = b"0X0S\x01".to_vec();
     answer.extend_from_slice(&[0xab; 32]);
@@ -97,7 +130,7 @@ async fn client_reads_the_model_id_strictly() {
 
 #[tokio::test]
 async fn a_missing_scorer_is_unreachable() {
-    let scorer = Scorer::new(PathBuf::from("/nonexistent/s.sock"));
+    let scorer = Scorer::new(PathBuf::from("/nonexistent/s.sock"), PER_FRAME);
     assert_eq!(scorer.model().await, Err(ScoreError::Unreachable));
     assert_eq!(
         scorer.score(&[frame(0)]).await,
@@ -130,7 +163,7 @@ fn service() -> (TempDir, PathBuf) {
 #[tokio::test]
 async fn service_scores_each_frame_in_order() {
     let (_dir, socket) = service();
-    let scorer = Scorer::new(socket);
+    let scorer = Scorer::new(socket, PER_FRAME);
     assert_eq!(scorer.model().await.unwrap().as_str(), "07".repeat(32));
     assert_eq!(
         scorer.score(&[frame(0), frame(51), frame(0)]).await,

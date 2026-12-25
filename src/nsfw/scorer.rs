@@ -80,6 +80,8 @@ fn load(model: &Path, threads: u16) -> Result<(Infer, [u8; 32]), String> {
     let environment = ort::init_from(library)
         .map_err(|_| "nsfw-scorer: cannot load ONNX Runtime from ORT_DYLIB_PATH")?
         .with_telemetry(false)
+        // Its messages name nodes and paths. With a logger set, ORT_LOG has no say.
+        .with_logger(Arc::new(|_, _, _, _, _| {}))
         .build()
         .map_err(|_| "nsfw-scorer: cannot start ONNX Runtime")?;
 

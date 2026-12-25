@@ -30,7 +30,6 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
 const MODEL_DEADLINE: Duration = Duration::from_secs(10);
 // Room for other jobs' frames: the scorer runs one at a time.
 const SCORE_DEADLINE: Duration = Duration::from_secs(60);
-const FRAME_DEADLINE: Duration = Duration::from_secs(5);
 
 /// One decoded picture: 384 by 384 pixels of RGB.
 #[derive(Clone)]
@@ -74,11 +73,13 @@ fn valid(score: f32) -> bool {
 #[derive(Clone)]
 pub struct Scorer {
     socket: PathBuf,
+    per_frame: Duration,
 }
 
 impl Scorer {
-    pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+    /// `per_frame` is how long each frame may add to the wait for an answer.
+    pub fn new(socket: PathBuf, per_frame: Duration) -> Self {
+        Self { socket, per_frame }
     }
 
     pub async fn model(&self) -> Result<ModelId, ScoreError> {
@@ -94,7 +95,7 @@ impl Scorer {
         if frames.len() > MAX_FRAMES {
             return Err(ScoreError::Unavailable);
         }
-        let deadline = SCORE_DEADLINE + FRAME_DEADLINE * frames.len() as u32;
+        let deadline = SCORE_DEADLINE + self.per_frame * frames.len() as u32;
         let reply = self
             .ask(OP_SCORE, frames, frames.len() * 4, deadline)
             .await?;

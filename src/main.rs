@@ -116,7 +116,14 @@ async fn async_main(cli: Cli) -> ExitCode {
     {
         let done = match from {
             Some(from) => nsfw::model::install(dir, from, sha256.as_deref()),
-            None => nsfw::model::fetch(dir).await,
+            // A signal drops the download, which removes its temporary file.
+            None => match http::shutdown_signal() {
+                Ok(stop) => tokio::select! {
+                    done = nsfw::model::fetch(dir) => done,
+                    () = stop => Err("model: interrupted".to_owned()),
+                },
+                Err(_) => Err("runtime: failed to watch signals".to_owned()),
+            },
         };
         return match done {
             Ok(installed) => {

@@ -28,9 +28,74 @@ if [[ -n ${NSFW_MODEL_FILE:-} ]]; then
         --volume "$(realpath -- "$NSFW_MODEL_FILE"):/source.onnx:ro" \
         "$image" model fetch --dir /models --from /source.onnx
 else
+    # An interrupted download leaves nothing behind.
+    mkdir "$scratch/partial"
+    for stop in INT TERM; do
+        container=$(docker run --detach --user "$user" --volume "$scratch/partial:/models" \
+            "$image" model fetch --dir /models)
+        for ((attempt = 0; attempt < 600; attempt++)); do
+            [[ -n $(ls -A "$scratch/partial") ]] && break
+            sleep 0.05
+        done
+        [[ -n $(ls -A "$scratch/partial") ]] || { echo 'the download did not start' >&2; exit 1; }
+        docker kill --signal "$stop" "$container" >/dev/null
+        status=$(timeout 30 docker wait "$container") || status="still running"
+        docker rm -f "$container" >/dev/null
+        container=''
+        if [[ $status != 1 || -n $(ls -A "$scratch/partial") ]]; then
+            echo "SIG$stop: status $status, left: $(ls -A "$scratch/partial")" >&2
+            exit 1
+        fi
+        echo "download stopped by SIG$stop: nothing left"
+    done
     docker run --rm --user "$user" --volume "$scratch/models:/models" \
         "$image" model fetch --dir /models
 fi
+
+# The runtime's own messages name nodes and source paths: only ours may appear, even with ORT_LOG set.
+python3 -I - "$scratch/run" <<'PY'
+import struct, sys
+
+def number(n):
+    out = b""
+    while n > 127:
+        out, n = out + bytes([n & 127 | 128]), n >> 7
+    return out + bytes([n])
+
+def field(tag, value):
+    if isinstance(value, int):
+        return number(tag << 3) + number(value)
+    value = value.encode() if isinstance(value, str) else value
+    return number(tag << 3 | 2) + number(len(value)) + value
+
+def tensor(name, dims):
+    shape = b"".join(field(1, field(2, d) if isinstance(d, str) else field(1, d)) for d in dims)
+    return field(1, name) + field(2, field(1, field(1, 1) + field(2, shape)))
+
+def model(operator):
+    node = field(1, "pixel_values") + field(1, "shape") + field(2, "logits")
+    node += field(3, "secret_node") + field(4, operator)
+    shape = field(1, 2) + field(2, 7) + field(8, "shape") + field(9, struct.pack("<2q", 1, 2))
+    graph = field(1, node) + field(2, "g") + field(5, shape)
+    graph += field(11, tensor("pixel_values", ["n", 3, 384, 384])) + field(12, tensor("logits", ["n", 2]))
+    return field(1, 8) + field(8, field(2, 13)) + field(7, graph)
+
+# An unknown operator fails while loading; this reshape fails while running.
+for name, operator in (("load", "SecretOperator"), ("run", "Reshape")):
+    with open(f"{sys.argv[1]}/{name}.onnx", "wb") as out:
+        out.write(model(operator))
+PY
+for case in 'load:cannot load the model' 'run:the model failed its first run'; do
+    status=0
+    output=$(docker run --rm --network none --read-only --user "$user" --env ORT_LOG=verbose \
+        --volume "$scratch/run:/run/0x0-nsfw" "$image" \
+        nsfw-scorer --socket /run/0x0-nsfw/scorer.sock --model "/run/0x0-nsfw/${case%%:*}.onnx" 2>&1) || status=$?
+    if [[ $status != 2 || $output != "nsfw-scorer: ${case#*:}" ]]; then
+        printf 'status %s, output:\n%s\n' "$status" "$output" >&2
+        exit 1
+    fi
+    echo "broken model (${case%%:*}): only our message"
+done
 
 start() {
     container=$(docker run --detach --network none --read-only --user "$user" \

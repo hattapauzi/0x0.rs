@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -60,6 +61,11 @@ pub struct Cli {
     media_sandbox_socket: Option<String>,
     #[arg(long, global = true)]
     scan_clamd_socket: Option<String>,
+    /// Seconds each picture may add to the wait for the NSFW scorer, 1 to 300, default 10.
+    /// The scorer takes one picture at a time, so this must exceed the time per picture
+    /// times the number of files scored at once.
+    #[arg(long, global = true)]
+    scan_nsfw_score_seconds: Option<u32>,
     #[arg(long, global = true)]
     access_trusted_proxies: Option<String>,
     #[arg(long, global = true)]
@@ -461,6 +467,11 @@ pub struct Settings {
     pub media_sandbox_socket: Option<PathBuf>,
     pub scan_clamd_socket: Option<PathBuf>,
     pub scan_max_bytes: u64,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the scorer's caller passes it on")
+    )]
+    pub scan_nsfw_per_frame: Duration,
     pub expired_link_days: u32,
 }
 
@@ -518,6 +529,7 @@ struct ScanFileConfig {
     max_bytes: Option<u64>,
     virus: Option<String>,
     rescan_days: Option<u32>,
+    nsfw_score_seconds: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -660,6 +672,7 @@ impl Settings {
                 Ok(PathBuf::from(raw))
             })
             .transpose()?;
+        let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
         let scan_clamd_socket = cli
             .scan_clamd_socket
             .clone()
@@ -690,6 +703,7 @@ impl Settings {
             media_sandbox_socket,
             scan_clamd_socket,
             scan_max_bytes,
+            scan_nsfw_per_frame,
             expired_link_days: load_expired_link_days(cli, &file.maintenance, &lookup)?,
         })
     }
@@ -712,6 +726,25 @@ fn load_expired_link_days(
         return Err(ConfigError(GUIDANCE));
     }
     Ok(days)
+}
+
+fn load_scan_nsfw_per_frame(
+    cli: &Cli,
+    file: &ScanFileConfig,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Duration, ConfigError> {
+    const GUIDANCE: &str = "scan: SCAN_NSFW_SCORE_SECONDS must be between 1 and 300";
+    let seconds = access::number(
+        cli.scan_nsfw_score_seconds,
+        lookup("SCAN_NSFW_SCORE_SECONDS"),
+        file.nsfw_score_seconds,
+        10,
+        GUIDANCE,
+    )?;
+    if !(1..=300).contains(&seconds) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(Duration::from_secs(seconds.into()))
 }
 
 fn load_scan_max_bytes(env: Option<String>, file: Option<u64>) -> Result<u64, ConfigError> {
@@ -1186,6 +1219,36 @@ mod tests {
                 assert_eq!(scratch, Path::new("/tmp/cli-scratch"));
             }
         }
+    }
+
+    #[test]
+    fn scan_nsfw_score_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let per_frame = |args: &[&str], value: Option<&str>| {
+            load(&path, args, |key| match key {
+                "SCAN_NSFW_SCORE_SECONDS" => value.map(str::to_owned),
+                _ => fixture_database(key),
+            })
+            .map(|settings| settings.scan_nsfw_per_frame.as_secs())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(per_frame(&["check"], None), Ok(10));
+        assert_eq!(per_frame(&["check"], Some("1")), Ok(1));
+        assert_eq!(per_frame(&["check"], Some("300")), Ok(300));
+        for bad in ["0", "301", "", "-1", "5s"] {
+            assert_eq!(
+                per_frame(&["check"], Some(bad)),
+                Err("scan: SCAN_NSFW_SCORE_SECONDS must be between 1 and 300".to_owned()),
+                "{bad}"
+            );
+        }
+        fs::write(&path, "[scan]\nnsfw_score_seconds = 20\n").unwrap();
+        assert_eq!(per_frame(&["check"], None), Ok(20));
+        assert_eq!(per_frame(&["check"], Some("30")), Ok(30));
+        let flag = ["--scan-nsfw-score-seconds", "40", "check"];
+        assert_eq!(per_frame(&flag, Some("30")), Ok(40));
     }
 
     #[test]
