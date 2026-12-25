@@ -74,6 +74,9 @@ grep -qx worker <<<"$services"
 grep -qx scheduler <<<"$services"
 grep -qx clamav <<<"$services"
 grep -qx policy <<<"$services"
+for service in model nsfw frames; do
+    grep -qx "$service" <<<"$services"
+done
 rc=0
 grep -qx scrub-attribution <<<"$services" || rc=$?
 [[ $rc -eq 1 ]]
@@ -118,6 +121,19 @@ for limit in "${limits[@]}"; do
     unset "${limit%%=*}"
 done
 unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS SCAN_VIRUS SCAN_RESCAN_DAYS SCAN_MAX_BYTES
+unset SCAN_NSFW SCAN_NSFW_THRESHOLD SCAN_NSFW_FRAME_SECONDS SCAN_NSFW_MAX_FRAMES SCAN_NSFW_MAX_BYTES \
+    SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS NSFW_THREADS NSFW_MEMORY \
+    NSFW_FRAMES_TMP NSFW_FRAMES_MEMORY NSFW_FRAMES_CPUS
+# NSFW_MODEL_FILE installs a local copy the way the README does offline; otherwise the first
+# `up` downloads the model.
+install_model() {
+    dc run --rm --no-deps --entrypoint /usr/local/bin/0x0 \
+        -v "$(realpath -- "$NSFW_MODEL_FILE"):/source.onnx:ro" \
+        model model fetch --dir /models --from /source.onnx
+}
+if [[ -n ${NSFW_MODEL_FILE:-} ]]; then
+    install_model
+fi
 # The server first: the worker deletes nothing until the server has marked the storage.
 dc up -d --wait --wait-timeout 90 app
 marked=""
@@ -195,7 +211,7 @@ for service in scheduler worker; do
     [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.Config.StopTimeout}}' "$cid") == "unless-stopped 45" ]]
 done
 [[ $(mounts scheduler) == "/run/secrets/database_url " ]]
-[[ $(mounts worker) == "/run/clamav /run/secrets/database_url /var/lib/0x0/data /var/lib/0x0/scratch " ]]
+[[ $(mounts worker) == "/run/0x0-frames /run/0x0-nsfw /run/clamav /run/secrets/database_url /var/lib/0x0/data /var/lib/0x0/scratch " ]]
 # The scanner: unprivileged, no published port, and on a network of its own.
 cid=$(dc ps -q clamav)
 [[ $(docker inspect -f '{{.Config.User}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}}' "$cid") == 'clamav ["ALL"] ["no-new-privileges:true"]' ]]
@@ -282,3 +298,92 @@ dc up -d --wait --wait-timeout 300
 [[ $(dc exec -T app cat /var/lib/0x0/data/volume_marker) == persist ]]
 dc exec -T app rm /var/lib/0x0/data/volume_marker
 curl -fsS "http://127.0.0.1:$ADMIN_PORT/readyz"
+
+# NSFW scoring: both services answer on the sockets the app and worker use.
+ask() { # socket, request in hex; prints the answer in hex
+    dc exec -T app perl -MIO::Socket::UNIX -e '
+        my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or exit 1;
+        print $s pack("H*", $ARGV[1]);
+        $s->shutdown(1);
+        local $/;
+        print unpack("H*", <$s> // "")' "$1" "$2"
+}
+scorer_model=""
+sockets_answer() {
+    scorer_model=""
+    for _ in $(seq 1 120); do
+        # "0X0N", version 1, the model question; the answer ends with the model's SHA-256.
+        scorer_model=$(ask /run/0x0-nsfw/scorer.sock 3058304e010100000000) && break
+        sleep 1
+    done
+    [[ $scorer_model == 3058305301432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404 ]]
+    # An operation the frames sidecar does not know is still answered, with "0X0R".
+    [[ $(ask /run/0x0-frames/sandbox.sock 3058304d010900000000000000000000) == 30583052* ]]
+}
+sockets_answer
+# Hardened like media: unprivileged, read-only, no capabilities, nothing published.
+for service in model nsfw frames; do
+    cid=$(dc ps -aq "$service")
+    [[ $(docker inspect -f '{{.Config.User}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}} {{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.PortBindings}}' "$cid") == '10001:10001 ["ALL"] ["no-new-privileges:true"] true {}' ]]
+    [[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$cid") == 64 ]]
+    [[ $(docker inspect -f '{{.HostConfig.Memory}}' "$cid") -gt 0 ]]
+done
+for service in nsfw frames; do
+    [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(dc ps -q "$service")") == none ]]
+done
+[[ $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$(dc ps -aq model)") == "${project}_model " ]]
+[[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/models"}}{{.RW}}{{end}}{{end}}' "$(dc ps -q nsfw)") == false ]]
+# Every limit is set from the shell or .env.
+SCAN_NSFW_SCORE_SECONDS=17 SCAN_NSFW_DECODE_SECONDS=90 SCAN_NSFW_DECODERS=2 SCAN_NSFW_MAX_BYTES=134217728 \
+    NSFW_THREADS=1 NSFW_MEMORY=600m NSFW_FRAMES_TMP=200m NSFW_FRAMES_MEMORY=600m NSFW_FRAMES_CPUS=0.5 \
+    dc up -d --wait --wait-timeout 300
+for service in app worker; do
+    [[ $(dc exec -T "$service" printenv SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS | tr '\n' ' ') == "17 90 2 " ]]
+done
+[[ $(dc exec -T nsfw printenv NSFW_THREADS) == 1 ]]
+[[ $(docker inspect -f '{{.HostConfig.Memory}}' "$(dc ps -q nsfw)") == 629145600 ]]
+[[ $(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$(dc ps -q frames)") == "629145600 500000000" ]]
+[[ $(docker inspect -f '{{json .Args}}' "$(dc ps -q frames)") == *'"--max-input-bytes","134217728"'* ]]
+[[ $(dc exec -T frames stat -f -c '%b %S' /tmp) == "51200 4096" ]]
+# The rule's values reach the policy service; unset ones stay unset, and detect is the default.
+policy_env() { dc run --rm --no-deps -T --entrypoint printenv policy "$@" | tr '\n' ' '; }
+[[ $(policy_env SCAN_NSFW) == "detect " ]]
+rc=0
+dc run --rm --no-deps -T --entrypoint printenv policy SCAN_NSFW_THRESHOLD >/dev/null || rc=$?
+[[ $rc -eq 1 ]]
+[[ $(SCAN_NSFW=reject SCAN_NSFW_THRESHOLD=0.7 SCAN_NSFW_FRAME_SECONDS=3 SCAN_NSFW_MAX_FRAMES=60 \
+    SCAN_NSFW_MAX_BYTES=1048576 policy_env SCAN_NSFW SCAN_NSFW_THRESHOLD SCAN_NSFW_FRAME_SECONDS \
+    SCAN_NSFW_MAX_FRAMES SCAN_NSFW_MAX_BYTES) == "reject 0.7 3 60 1048576 " ]]
+# A model download that fails (no network here) stops nothing else. SCAN_NSFW=off tries none.
+cat >"$TMP_ENV" <<'EOF'
+services:
+  model:
+    networks: !reset []
+    network_mode: none
+EOF
+offline() { docker compose -p "$project" -f compose.yaml -f "$TMP_ENV" "$@"; }
+model_exit() { docker wait "$(dc ps -aq model)"; }
+no_model() { dc down && docker volume rm "${project}_nsfw_models" >/dev/null; }
+no_model
+SCAN_NSFW=off SCAN_VIRUS=off offline up -d --wait --wait-timeout 300 --scale clamav=0
+[[ $(model_exit) == 0 ]]
+rc=0
+dc exec -T nsfw test -e /models/model.onnx || rc=$?
+[[ $rc -eq 1 ]]
+[[ $(dc ps --status running --services | grep -cxE 'app|worker|nsfw|frames') == 4 ]]
+no_model
+SCAN_VIRUS=off offline up -d --scale clamav=0
+[[ $(model_exit) != 0 ]]
+dc logs model | grep -q 'model: download failed'
+SCAN_VIRUS=off offline up -d --wait --wait-timeout 90 app
+upload 'no model'
+[[ $code == 200 ]]
+[[ $(dc ps --status running --services | grep -cxE 'worker|nsfw|frames') == 3 ]]
+rc=0
+ask /run/0x0-nsfw/scorer.sock 3058304e010100000000 >/dev/null || rc=$?
+[[ $rc -eq 1 ]]
+# The waiting scorer starts once the model is installed.
+if [[ -n ${NSFW_MODEL_FILE:-} ]]; then
+    install_model
+    sockets_answer
+fi

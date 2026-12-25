@@ -51,6 +51,12 @@ services:
       SCAN_VIRUS: ${SCAN_VIRUS-required}
       # 7 when unset.
       SCAN_RESCAN_DAYS:
+      # NSFW scoring: off, detect or reject. The others keep their built-in values when unset.
+      SCAN_NSFW: ${SCAN_NSFW-detect}
+      SCAN_NSFW_THRESHOLD:
+      SCAN_NSFW_FRAME_SECONDS:
+      SCAN_NSFW_MAX_FRAMES:
+      SCAN_NSFW_MAX_BYTES:
     secrets:
       - database_url
 
@@ -119,6 +125,103 @@ services:
       - media_ipc:/run/0x0-media
     stop_grace_period: 10s
 
+  # Downloads the NSFW model once, checks it and exits; nothing is downloaded with SCAN_NSFW=off.
+  # A failure stops nothing else: `docker compose up -d` tries again.
+  model:
+    build:
+      context: .
+      target: nsfw
+    entrypoint: ["sh", "-c", 'if [ "$$SCAN_NSFW" != off ]; then exec 0x0 model fetch --dir /models; fi']
+    command: []
+    restart: "no"
+    environment:
+      SCAN_NSFW: ${SCAN_NSFW-detect}
+      # One runtime thread per host CPU would pass the process limit on a large host.
+      TOKIO_WORKER_THREADS: "2"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${NSFW_MEMORY:-512m}
+    pids_limit: 64
+    # Internet only: it cannot reach the database.
+    networks:
+      - model
+    volumes:
+      - nsfw_models:/models
+
+  # Scores decoded pictures for NSFW content: no network, no secrets, the model read-only. It
+  # waits for the model and does nothing with SCAN_NSFW=off.
+  nsfw:
+    build:
+      context: .
+      target: nsfw
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        if [ "$$SCAN_NSFW" = off ]; then exec sleep infinity; fi;
+        until [ -f /models/model.onnx ]; do sleep 5; done;
+        exec 0x0 nsfw-scorer --socket /run/0x0-nsfw/scorer.sock --model /models/model.onnx
+        --threads "$$NSFW_THREADS"
+    command: []
+    init: true
+    restart: unless-stopped
+    # Waits for the download, but starts even if it failed.
+    depends_on:
+      model:
+        condition: service_completed_successfully
+        required: false
+    environment:
+      SCAN_NSFW: ${SCAN_NSFW-detect}
+      # Also bounds the CPUs it uses.
+      NSFW_THREADS: ${NSFW_THREADS:-2}
+      TOKIO_WORKER_THREADS: "2"
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${NSFW_MEMORY:-512m}
+    pids_limit: 64
+    volumes:
+      - nsfw_models:/models:ro
+      - nsfw_run:/run/0x0-nsfw
+    stop_grace_period: 10s
+
+  # Takes pictures out of videos for NSFW scoring: a second media sidecar, so that a long video
+  # does not hold up posters and upload checks.
+  frames:
+    build:
+      context: .
+      target: media
+    restart: unless-stopped
+    # NSFW_FRAMES_TMP must be more than SCAN_NSFW_MAX_BYTES plus 16 MiB, or it refuses to start.
+    command:
+      [
+        "media-sandbox",
+        "--socket",
+        "/run/0x0-media/sandbox.sock",
+        "--max-input-bytes",
+        "${SCAN_NSFW_MAX_BYTES:-100663296}",
+      ]
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${NSFW_FRAMES_MEMORY:-512m}
+    pids_limit: 64
+    cpus: ${NSFW_FRAMES_CPUS:-1.0}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=${NSFW_FRAMES_TMP:-128m},uid=10001,gid=10001,mode=0700
+    volumes:
+      - frames_run:/run/0x0-media
+    stop_grace_period: 10s
+
   app:
     build:
       context: .
@@ -147,6 +250,12 @@ services:
       SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
       # 512 MiB when unset. Keep it equal to the sizes in packaging/clamav/clamd.conf.
       SCAN_MAX_BYTES:
+      SCAN_NSFW_SCORER_SOCKET: /run/0x0-nsfw/scorer.sock
+      SCAN_NSFW_FRAMES_SOCKET: /run/0x0-frames/sandbox.sock
+      # Built-in values when unset.
+      SCAN_NSFW_SCORE_SECONDS:
+      SCAN_NSFW_DECODE_SECONDS:
+      SCAN_NSFW_DECODERS:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
       # 512 MiB when unset, and never above SCAN_MAX_BYTES.
       PUBLIC_MAX_BYTES:
@@ -166,6 +275,8 @@ services:
       - appdata:/var/lib/0x0/data
       - media_ipc:/run/0x0-media
       - clamav_run:/run/clamav:ro
+      - nsfw_run:/run/0x0-nsfw:ro
+      - frames_run:/run/0x0-frames:ro
     tmpfs:
       - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
     ports:
@@ -220,6 +331,11 @@ services:
       STORAGE_SCRATCH: /var/lib/0x0/scratch
       SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
       SCAN_MAX_BYTES:
+      SCAN_NSFW_SCORER_SOCKET: /run/0x0-nsfw/scorer.sock
+      SCAN_NSFW_FRAMES_SOCKET: /run/0x0-frames/sandbox.sock
+      SCAN_NSFW_SCORE_SECONDS:
+      SCAN_NSFW_DECODE_SECONDS:
+      SCAN_NSFW_DECODERS:
       # Passed through only when set in the shell or .env.
       PUBLIC_MAX_BYTES:
       ACCESS_ATTRIBUTION_DAYS:
@@ -228,6 +344,8 @@ services:
     volumes:
       - appdata:/var/lib/0x0/data
       - clamav_run:/run/clamav:ro
+      - nsfw_run:/run/0x0-nsfw:ro
+      - frames_run:/run/0x0-frames:ro
     tmpfs:
       - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-512m}
     secrets:
@@ -246,9 +364,22 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: uid=1000,gid=1000,mode=0755
+  nsfw_models: {}
+  # Sockets, in memory and owned by the services' user, whichever container mounts them first.
+  nsfw_run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=10001,gid=10001,mode=0700
+  frames_run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=10001,gid=10001,mode=0700
 
 networks:
   clamav: {}
+  model: {}
 
 secrets:
   db_password:
