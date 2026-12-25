@@ -374,6 +374,45 @@ fn is_icon(head: &[u8], size: u64) -> bool {
         })
 }
 
+/// Whether a walk over the top-level boxes within the head meets one that QuickTime and MP4
+/// players start from: `ftyp` need not come first. A box's type counts before its size,
+/// as a size of 0 means "to the end of the file".
+fn has_movie_box(head: &[u8]) -> bool {
+    let word = |at: usize| head.get(at..)?.first_chunk::<8>();
+    let mut at = 0;
+    while let Some(&[a, b, c, d, ref kind @ ..]) = word(at) {
+        if matches!(
+            kind,
+            b"ftyp"
+                | b"moov"
+                | b"mdat"
+                | b"pnot"
+                | b"udta"
+                | b"ediw"
+                | b"wide"
+                | b"free"
+                | b"junk"
+                | b"pict"
+                | b"skip"
+                | b"uuid"
+                | b"prfl"
+        ) {
+            return true;
+        }
+        let size = match u32::from_be_bytes([a, b, c, d]) {
+            1 => word(at + 8).map_or(0, |large| u64::from_be_bytes(*large)),
+            size => size.into(),
+        };
+        let next = usize::try_from(size)
+            .ok()
+            .filter(|&size| size >= 8)
+            .and_then(|size| at.checked_add(size));
+        let Some(next) = next else { break };
+        at = next;
+    }
+    false
+}
+
 /// Pictures and videos that are neither decoded nor served inline, named so that they
 /// count as media (`fhost.is_media`). Only what browsers themselves reject a file for may
 /// rule one out, or junk in an ignored field would let a picture through.
@@ -386,6 +425,7 @@ fn other_media(head: &[u8], size: u64) -> Option<&'static str> {
         [0, 0, 0, 0x0C, rest @ ..] if rest.starts_with(b"JXL \r\n\x87\n") => "jxl",
         [b'B', b'M', ..] if head.get(14..).is_some_and(is_dib_header) => "bmp",
         [0, 0, 1 | 2, 0, ..] if is_icon(head, size) => "ico",
+        _ if has_movie_box(head) => "ftyp",
         _ => return None,
     })
 }

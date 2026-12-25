@@ -28,6 +28,9 @@ pub struct Resolved {
     pub size: u64,
     pub facts: FileFacts,
     pub cache_version: String,
+    /// The NSFW mode is `reject` and this is not media, so it was published without a
+    /// score: other sites must not embed it.
+    pub same_origin: bool,
     generation: Uuid,
 }
 
@@ -47,6 +50,7 @@ impl fmt::Debug for Resolved {
             .field("size", &self.size)
             .field("facts", &self.facts)
             .field("cache_version", &self.cache_version)
+            .field("same_origin", &self.same_origin)
             .finish_non_exhaustive()
     }
 }
@@ -254,6 +258,12 @@ impl Catalog {
                     g.generation,
                     p.size,
                     p.kind,
+                    -- `CASE` asks what the content is only in `reject`; no policy is off.
+                    CASE WHEN (SELECT mode FROM fhost.nsfw_policies
+                               ORDER BY revision DESC LIMIT 1) = 'reject'
+                        THEN NOT fhost.is_media_content(p.digest, l.extension)
+                        ELSE false
+                    END AS same_origin,
                     gf.revision,
                     gf.byte_kind,
                     gf.byte_class,
@@ -319,6 +329,7 @@ impl Catalog {
             size,
             facts,
             cache_version,
+            same_origin: row.try_get("same_origin")?,
             generation,
         })
     }

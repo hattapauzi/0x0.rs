@@ -645,6 +645,19 @@ fn ico(kind: u8, count: u16, offset: u32, image: &[u8]) -> Vec<u8> {
     data
 }
 
+/// The header of a top-level MP4 box.
+fn atom(size: u32, kind: &[u8; 4]) -> Vec<u8> {
+    [&size.to_be_bytes()[..], kind].concat()
+}
+
+/// An unknown box of `size` bytes with a movie box after it.
+fn behind(size: u32) -> Vec<u8> {
+    let mut data = atom(size, b"abcd");
+    data.resize(size as usize, 0);
+    data.extend(atom(8, b"moov"));
+    data
+}
+
 #[sqlx::test]
 async fn pictures_and_videos_without_a_format_of_their_own_are_named(pool: PgPool) {
     let (_root, catalog) = catalog(&pool, Limits::default());
@@ -678,6 +691,25 @@ async fn pictures_and_videos_without_a_format_of_their_own_are_named(pool: PgPoo
             b"\0\0\0\x0cJXL \r\n\x87\x0a\0\0\0\x14ftypjxl ".to_vec(),
         ),
     ]);
+    // QuickTime and MP4 players do not need `ftyp` to come first.
+    for first in [
+        b"moov", b"mdat", b"pnot", b"udta", b"ediw", b"wide", b"free", b"junk", b"pict", b"skip",
+        b"uuid", b"prfl",
+    ] {
+        cases.push(("ftyp", atom(8, first)));
+    }
+    // Found by walking: after other boxes, and after a box with a 64-bit size.
+    cases.push((
+        "ftyp",
+        [atom(16, b"abcd"), vec![0; 8], atom(8, b"moov")].concat(),
+    ));
+    let mut large = atom(1, b"abcd");
+    large.extend_from_slice(&24u64.to_be_bytes());
+    large.resize(24, 0);
+    large.extend(atom(8, b"ftyp"));
+    cases.push(("ftyp", large));
+    // A size that says "to the end of the file" does not hide the box's own type.
+    cases.push(("ftyp", atom(0, b"mdat")));
     for (token, data) in cases {
         let staged = stage_bytes(&catalog, &data).await;
         let found = catalog.inspect(&staged).await.unwrap();
@@ -716,6 +748,15 @@ async fn text_and_other_binaries_are_not_taken_for_pictures(pool: PgPool) {
         // A directory longer than the file.
         ico(1, 40_000, 38, &40u32.to_le_bytes()),
         b"\0\0\x01\0".to_vec(),
+        // The walk stops at a size below 8, also a 64-bit one.
+        [atom(4, b"abcd"), b"moov".to_vec()].concat(),
+        [atom(1, b"abcd"), vec![0; 8], atom(8, b"moov")].concat(),
+        // And where it leaves the file, however large the size claims to be.
+        [atom(1, b"abcd"), vec![0xff; 8], atom(8, b"moov")].concat(),
+        // It does not leave the head: an unknown box over 64 KiB, and a size of exactly
+        // 64 KiB (`00 01 00 00`), each with a movie box behind it.
+        behind(70_000),
+        behind(65_536),
     ] {
         let staged = stage_bytes(&catalog, &data).await;
         let found = catalog.inspect(&staged).await.unwrap();

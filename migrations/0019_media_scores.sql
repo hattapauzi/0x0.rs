@@ -61,6 +61,23 @@ RETURN coalesce(byte_class IN ('jpeg', 'png', 'gif', 'webp', 'mp4', 'webm',
     OR coalesce(lower(substring(extension FROM '\.[^.]*$')) = ANY (fhost.media_extensions()),
         false);
 
+-- Stored bytes under a link's name: media by the name, by a score, or by what inspection
+-- detected in any copy of them. A score keeps content media under any name; a failure does
+-- not: a stranger can cause one by uploading another's text under a picture's name. The
+-- stored copy may have no facts, and a newer upload's copy is already marked for removal
+-- when its link goes in. Publishing and serving both ask here. PL/pgSQL keeps the plan.
+CREATE FUNCTION fhost.is_media_content(content bytea, extension text) RETURNS boolean
+    LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN fhost.is_media(NULL, extension)
+        OR EXISTS (SELECT 1 FROM fhost.media_scores s
+            WHERE s.digest = content AND s.score IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM fhost.generations g
+            JOIN fhost.generation_facts f ON f.generation = g.generation
+            WHERE g.digest = content AND fhost.is_media(f.byte_class, NULL));
+END
+$$;
+
 -- Under `reject`, holds every server to the policy, including one that predates it: a new
 -- or revived link to media, other bytes or another extension for one, or a longer life,
 -- needs a score at or below the threshold taken with the current sampling, or an allowance
@@ -82,14 +99,7 @@ BEGIN
     IF known.allowed_at IS NULL
         AND (known.score <= policy.threshold AND known.frame_seconds = policy.frame_seconds
             AND known.max_frames = policy.max_frames) IS NOT TRUE
-        -- What has a score stays media, whatever it is now called. A failure does not: a
-        -- stranger can cause one by uploading another's text under a picture's name. Any
-        -- copy's facts count, as the stored one may have none and the newer upload's
-        -- copy is already marked for removal.
-        AND (known.score IS NOT NULL OR fhost.is_media(NULL, NEW.extension) OR EXISTS (
-            SELECT 1 FROM fhost.generations g
-            JOIN fhost.generation_facts f ON f.generation = g.generation
-            WHERE g.digest = NEW.digest AND fhost.is_media(f.byte_class, NULL)))
+        AND fhost.is_media_content(NEW.digest, NEW.extension)
     THEN
         RAISE EXCEPTION 'content has not passed NSFW scoring' USING ERRCODE = 'ZS002';
     END IF;

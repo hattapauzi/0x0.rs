@@ -149,9 +149,20 @@ pub async fn serve_file(
         return map_catalog_error(err, accept, surface, is_head);
     }
 
+    // Every answer for the file's own bytes passes through here.
+    let embedding = |mut response: Response| {
+        if resolved.same_origin {
+            response.headers_mut().insert(
+                "cross-origin-resource-policy",
+                HeaderValue::from_static("same-origin"),
+            );
+        }
+        response
+    };
+
     // Step 6: Evaluate conditional validator only after authorization, eligibility, and storage check.
     if headers::if_none_match(headers.get(header::IF_NONE_MATCH), &etag) {
-        return not_modified(etag);
+        return embedding(not_modified(etag));
     }
 
     // Step 7: Evaluate Range / If-Range on rangeable surfaces.
@@ -159,14 +170,14 @@ pub async fn serve_file(
         match headers::evaluate_range(&headers, &etag, resolved.size) {
             Ok(range) => range,
             Err(RangeError::Unsatisfiable) => {
-                return error_response(
+                return embedding(error_response(
                     PublicError::RangeNotSatisfiable {
                         size: resolved.size,
                     },
                     accept,
                     surface,
                     is_head,
-                );
+                ));
             }
         }
     } else {
@@ -226,7 +237,7 @@ pub async fn serve_file(
         builder = builder.header(header::CONTENT_RANGE, range_header);
     }
 
-    builder.body(body).expect("valid file response")
+    embedding(builder.body(body).expect("valid file response"))
 }
 
 pub(crate) fn is_exact_raw_path(path: &str) -> bool {

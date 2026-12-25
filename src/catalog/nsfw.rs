@@ -220,7 +220,7 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              LEFT JOIN fhost.media_scores s ON s.digest = p.digest
              LEFT JOIN lifted ON lifted.digest = p.digest
              LEFT JOIN named ON named.digest = p.digest
-             -- Any copy's facts, as in the trigger. Probed per file: joined as a set it
+             -- As `fhost.is_media_content`, probed per file: joined as a set it
              -- needs more shared memory than a container has by default.
              WHERE named.digest IS NOT NULL OR s.score IS NOT NULL OR EXISTS (
                  SELECT 1 FROM fhost.generations c

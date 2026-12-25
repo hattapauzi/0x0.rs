@@ -13,11 +13,12 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use object_store::{ClientOptions, RetryConfig, aws::AmazonS3Builder};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Limits},
+    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits},
     retention::Retention,
     storage::Store,
 };
@@ -2003,4 +2004,137 @@ async fn slow_poster_asks_to_retry(pool: PgPool) {
         );
         assert_eq!(response.headers()[header::RETRY_AFTER], "30", "{method}");
     }
+}
+
+/// Publishes `bytes` as `name` with facts of `class`, as an upload would.
+async fn publish_class(catalog: &Catalog, bytes: &'static [u8], name: &str, class: &str) -> String {
+    let facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: match class {
+            "binary" => ByteClass::Binary,
+            token => ByteClass::Format(token.into()),
+        },
+        revision: Some(1),
+        media: None,
+    };
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from_static(bytes))]).boxed())
+        .await
+        .unwrap();
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    let extension = &name[name.find('.').unwrap()..];
+    let link = catalog
+        .publish_inspected(
+            staged,
+            CanonicalName::new(name, extension),
+            facts,
+            Retention::Fixed { days: 1 },
+        )
+        .await
+        .unwrap();
+    format!("{}{}", link.id, link.extension)
+}
+
+#[sqlx::test]
+async fn reject_keeps_other_sites_from_embedding_what_needs_no_score(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::local(&root).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+
+    let other = publish_class(&catalog, b"\0other", "other.bin", "binary").await;
+    let by_class = publish_class(&catalog, b"\0class", "class.bin", "ftyp").await;
+    let by_name = publish_class(&catalog, b"\0name", "name.tar.JPG", "binary").await;
+    let by_score = publish_class(&catalog, b"\0score", "score.bin", "binary").await;
+    sqlx::query(
+        "INSERT INTO fhost.media_scores (digest, model, frame_seconds, max_frames, score,
+             frames, flagged_ms, scored_at)
+         VALUES ($1, repeat('a', 64), 5, 120, 0, 1, '{}', clock_timestamp())",
+    )
+    .bind(Sha256::digest(b"\0score").as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The stored copy says `binary`; only a later upload of the same bytes knows better.
+    let by_copy = publish_class(&catalog, b"\0copy", "copy.bin", "binary").await;
+    publish_class(&catalog, b"\0copy", "copy.dat", "bmp").await;
+
+    let settings = PublicSettings {
+        origin: "http://127.0.0.1:8080".into(),
+        ui: true,
+        max_bytes: 536_870_912,
+        retention: Retention::default(),
+        storage: StorageSettings::Local {
+            root,
+            scratch: dir.path().join("scratch"),
+        },
+    };
+    let app = public_for_test(PublicState::for_test(catalog, Arc::new(settings)));
+
+    for mode in [None, Some("detect"), Some("reject"), Some("off")] {
+        if let Some(mode) = mode {
+            sqlx::query(
+                "INSERT INTO fhost.nsfw_policies (mode, threshold, frame_seconds, max_frames,
+                     max_bytes) VALUES ($1, 0.8, 5, 120, 1)",
+            )
+            .bind(mode)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (file, isolated) in [
+            (&other, mode == Some("reject")),
+            (&by_class, false),
+            (&by_name, false),
+            (&by_score, false),
+            (&by_copy, false),
+        ] {
+            for uri in [format!("/{file}"), format!("/download/{file}")] {
+                let download = uri.starts_with("/download/");
+                let first = send(&app, Method::GET, &uri, &[]).await;
+                let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+                let mut answers = vec![
+                    (first, StatusCode::OK),
+                    (send(&app, Method::HEAD, &uri, &[]).await, StatusCode::OK),
+                    (
+                        send(&app, Method::GET, &uri, &[("if-none-match", &etag)]).await,
+                        StatusCode::NOT_MODIFIED,
+                    ),
+                ];
+                if download {
+                    for (range, status) in [
+                        ("bytes=1-2", StatusCode::PARTIAL_CONTENT),
+                        ("bytes=99-", StatusCode::RANGE_NOT_SATISFIABLE),
+                    ] {
+                        let answer = send(&app, Method::GET, &uri, &[("range", range)]).await;
+                        answers.push((answer, status));
+                    }
+                }
+                for (answer, status) in answers {
+                    assert_eq!(answer.status(), status, "{mode:?} {uri}");
+                    assert_eq!(
+                        answer
+                            .headers()
+                            .get("cross-origin-resource-policy")
+                            .map(|value| value.to_str().unwrap()),
+                        isolated.then_some("same-origin"),
+                        "{mode:?} {status} {uri}"
+                    );
+                    assert!(!answer.headers().contains_key("access-control-allow-origin"));
+                }
+            }
+        }
+    }
+}
+
+async fn send(app: &Router, method: Method, uri: &str, headers: &[(&str, &str)]) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    app.clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
 }
