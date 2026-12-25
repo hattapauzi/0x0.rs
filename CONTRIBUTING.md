@@ -13,6 +13,8 @@ Before approving or merging any pull request, reviewers must verify and record e
    - The `runtime` stage installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), with **no** `ffmpeg`, Node.js, or Playwright.
    - The `media` sidecar stage installs only **`ffmpeg`** (`--no-install-recommends`, Debian Bookworm candidate **`7:5.1.9-0+deb12u1`**; provides `ffmpeg` and `ffprobe`), isolated in a read-only, networkless, secretless container. For native host deployments on Debian Bookworm, **`bubblewrap`** (`0.12.0-1~deb12u1`) provides `bwrap` namespace isolation (verified on host with `bubblewrap 0.13.1` and `ffmpeg n9.1`).
    - **FFmpeg GPL/LGPL corresponding-source obligation:** Debian's `ffmpeg` binary package is compiled with optional GPLv2+/GPLv3+/LGPLv2.1+ libraries (such as `libx264`). It is executed solely as an external isolated subprocess in the separate `media` container/process (never linked into the MIT-licensed `0x0` Rust binary). Anyone redistributing a built `media` container image must comply with Debian's `/usr/share/doc/ffmpeg/copyright` and the applicable GPL/LGPL corresponding-source obligations.
+   - The `nsfw` stage installs only **`ca-certificates`** and adds **ONNX Runtime 1.32.0** (MIT), downloaded from its GitHub release and checked by SHA-256; its `LICENSE` and `ThirdPartyNotices.txt` stay in the image under `/usr/share/doc/onnxruntime/`.
+   - The NSFW model ([AdamCodd/vit-base-nsfw-detector](https://huggingface.co/AdamCodd/vit-base-nsfw-detector), Apache-2.0) is pinned to one commit and SHA-256 and downloaded at run time. It is not in the repository or in any image.
    - The Compose `clamav` service runs the official `clamav/clamav-debian` image, pinned by digest and unmodified, as its own container. ClamAV is GPLv2: the `0x0` binary only talks to `clamd` over a socket and must never link `libclamav`.
    - Reviewers must audit any addition or change to OS packages or base images for license compatibility, minimal package footprint, and notice obligations.
 5. **Secret hygiene:** Never commit `.env` files or credentials, and never expose database URIs or passwords in `argv`, logs, diagnostics, or container layers.
@@ -59,8 +61,10 @@ cargo deny --version
 cargo deny --locked check
 bash tests/storage-s3.sh
 bash tests/media-sandbox.sh
+bash tests/nsfw-model.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/public-contract.sh
 bash tests/compose.sh
+bash tests/nsfw-contract.sh
 bash tests/staff-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/maintenance-contract.sh
 bash tests/clamd.sh
@@ -74,6 +78,10 @@ git diff --check main...HEAD
 `tests/maintenance-contract.sh` needs Docker, OpenSSL, curl, Python 3, `psql` and a disposable `DATABASE_URL` whose role may create databases. It checks the units in `packaging/systemd` (with `systemd-analyze verify` when available) and the Compose services, then runs a server, two schedulers and two workers on local and private S3 storage, and kills one worker in the middle of a run.
 
 `tests/clamd.sh` runs the ignored scanner tests against the pinned ClamAV image with `packaging/clamav/clamd.conf`; it needs Docker and Python 3, and no network. `tests/scan-contract.sh` needs what the maintenance contract needs, and access to `database.clamav.net`: it runs two servers, a worker and a real `clamd` on local and private S3 storage. It keeps the signatures in the Docker volume `zero-scan-signatures` (or in the directory `SCAN_SIGNATURES` names), updates them when they are older than a day, and fails if it has none younger than 48 hours. Both need about 1.1 GiB of memory for `clamd` (more while signatures update), so do not run them side by side, or next to `tests/compose.sh`, which starts `clamd` too.
+
+`tests/nsfw-model.sh` builds the `nsfw` image, installs the pinned model and scores generated pictures; it needs Docker and Python 3. It downloads the model (88 MB) unless `NSFW_MODEL_FILE` names a local copy. `tests/compose.sh` takes `NSFW_MODEL_FILE` too: without it, its first `up` downloads the model.
+
+`tests/nsfw-contract.sh` needs Docker with Compose, OpenSSL, curl and Python 3, but no `DATABASE_URL`. It starts the Compose services (server, worker, scorer, `frames` and a throwaway PostgreSQL) in a project of its own with the real model, takes `NSFW_MODEL_FILE` like the two above, uploads generated pictures and a test video, drives the staff CLI from the built image, and removes what it created. It needs an x86-64 or ARM64 Linux host that can run the image's binary (glibc 2.36 or later).
 
 `tests/compose.sh` does not depend on the signature download: it expects an upload with the scanner to answer `200`, or `503` while the signatures are not current.
 

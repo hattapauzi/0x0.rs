@@ -47,7 +47,8 @@ trap 'exit 143' TERM
 
 echo "== shipped units and Compose services"
 units=packaging/systemd
-for unit in 0x0-maintenance.service 0x0-maintenance.timer; do
+unit_files=(0x0-maintenance.service 0x0-maintenance.timer 0x0-nsfw.service 0x0-frames.service)
+for unit in "${unit_files[@]}"; do
     [[ -f $units/$unit ]] || fail "missing $units/$unit"
 done
 services=$(docker compose config --services)
@@ -65,13 +66,13 @@ fi
 
 if command -v systemd-analyze >/dev/null 2>&1; then
     # The installed binary path does not exist here: verify copies that point at this build.
-    for unit in 0x0-maintenance.service 0x0-maintenance.timer; do
+    for unit in "${unit_files[@]}"; do
         sed "s|/usr/local/bin/0x0|$bin|g" "$units/$unit" >"$tmp/$unit"
     done
-    verified=$(systemd-analyze verify --man=no "$tmp/0x0-maintenance.service" "$tmp/0x0-maintenance.timer" 2>&1) ||
+    verified=$(systemd-analyze verify --man=no "${unit_files[@]/#/$tmp/}" 2>&1) ||
         { echo "$verified" >&2; fail "systemd-analyze verify"; }
     # Unknown keys only warn and still exit 0.
-    ! grep -F 0x0-maintenance <<<"$verified" || fail "systemd-analyze warned about a unit"
+    ! grep -E '0x0-(maintenance|nsfw|frames)' <<<"$verified" || fail "systemd-analyze warned about a unit"
 else
     echo "SKIP: systemd-analyze is not available; units not verified"
 fi

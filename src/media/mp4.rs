@@ -176,7 +176,7 @@ impl Walk<'_> {
                 b"trak" | b"mdia" | b"udta" | b"meta" | b"ilst" if depth > 0 => {
                     self.text(&child, depth - 1)?
                 }
-                // Those in `ilst` start with a copyright sign or are numbers.
+                // Most of those in `ilst` start with a copyright sign or are numbers.
                 [0 | 0xa9, ..]
                 | b"----"
                 | b"desc"

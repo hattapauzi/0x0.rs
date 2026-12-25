@@ -54,7 +54,38 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 - **Mermaid diagrams:** `64 KiB` source cap, `2 s` render budget, rendered inside an opaque-origin `<iframe sandbox="allow-scripts">` with strict CSP (`default-src 'none'`), `securityLevel: 'stricter'`, and vendored `mermaid` `13.0.0` (zero remote loads). Directives (`%%{...}%%`) and YAML frontmatter are rejected.
 - **CSV grids:** `200 × 50` row/column tiles, `16 MiB` max row, `1 MiB` max cell, `16,384` max columns, `8 MiB` max JSON page response, `30 s` indexing budget, `2` concurrent indexers, `32`-entry / `64 MiB` cache.
 - **Raster images:** `40 MP` (`40,000,000` pixels), `65,535` max dimension, `512 MiB` max decoder allocation, `5 s` deadline.
-- **Video sidecar (`media` Compose service):** `96 MiB` (`100,663,296` bytes) input cap aligned to its `128 MiB` `/tmp` `tmpfs` and `512 MiB` memory limit (`64` PIDs limit, `1.0` CPU, `read_only: true`, `network_mode: none`).
+- **Video sidecar (`media` Compose service):** `96 MiB` (`100,663,296` bytes) input cap, `128 MiB` `/tmp` `tmpfs`, `512 MiB` memory, `64` PIDs and `1.0` CPU by default ([settable](#compose-service-limits)); `read_only: true`, `network_mode: none`.
+
+### Upload settings
+
+Set these in `.env` (or the shell) with Compose, then run `docker compose up -d`; natively, give them to the server. Leave one unset to keep its default.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PUBLIC_MAX_BYTES` | `536870912` | Largest upload, 1 to 9223372036854775807. See [what belongs together](#settings) before raising it. |
+| `PUBLIC_RETENTION` | `dynamic` | `dynamic`: smaller files are kept longer. `fixed`: every file for the same time. `permanent`: files do not expire. |
+| `PUBLIC_MIN_DAYS` | `30` | `dynamic` only. Days for a file of the largest size; 1 or more, not above `PUBLIC_MAX_DAYS`. |
+| `PUBLIC_MAX_DAYS` | `365` | `dynamic` only. Days the smallest files get close to. Up to about 95 million. |
+| `PUBLIC_FIXED_DAYS` | none | `fixed` only, and required there. 1 to about 95 million. |
+| `PUBLIC_UI` | `true` | `true` or `false`. With `false`, `/` answers plain text to browsers too. |
+| `DATABASE_MAX_CONNECTIONS` | `32` | 1 to 4096 database connections for each server, worker or scheduler. All processes together must stay below PostgreSQL's `max_connections`, 100 in the shipped `db`. |
+
+A day setting that does not belong to the mode, or a value set but empty, is refused at startup. A new retention applies to later uploads; existing links keep their expiry.
+
+### Compose service limits
+
+Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one unset to keep its default. The [NSFW services](#settings-and-limits) have their own.
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `SCRATCH_SIZE` | `1g` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each) or NSFW-checked, so it must grow with that setting; see [scratch space](#settings-and-limits). |
+| `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video that `media` probes or makes a poster from. |
+| `MEDIA_TMP` | `128m` | Temporary space of `media`, in memory. Must be more than `MEDIA_MAX_INPUT_BYTES` plus 16 MiB, or `media` does not start. |
+| `MEDIA_MEMORY` | `512m` | Memory limit of `media`, which includes that temporary space. |
+| `MEDIA_PIDS` | `64` | Process and thread limit of `media`. |
+| `MEDIA_CPUS` | `1.0` | CPUs of `media`. |
+| `CLAMAV_MEMORY` | `3g` | Memory limit of `clamav`. A [signature update peaks at about 1.8 GiB](#malware-scanning). |
+| `CLAMAV_PIDS` | `64` | Process and thread limit of `clamav`. |
 
 ## Running with Docker Compose
 
@@ -88,7 +119,7 @@ This also starts the `scheduler` and `worker` services, which run [scheduled mai
 
 The scanner needs, on top of the rest of the stack:
 
-- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB. Give the host at least 4 GiB, and count the [NSFW check](#nsfw-check) on top.
+- **Memory:** `clamd` holds about 1.1 GiB, and about 1.8 GiB was the measured peak while signatures update. The service is limited to 3 GiB (`CLAMAV_MEMORY`). Give the host at least 4 GiB, and count the [NSFW check](#nsfw-check) on top. `app` can also use up to `SCRATCH_SIZE` of memory on top. Small servers in `detect` or `off` can set `SCRATCH_SIZE=512m`.
 - **Disk:** 560 MB for the image, about 200 MB for signatures (twice that during an update), and temporary space while scanning: a few GB when several large archives arrive at once.
 - **Internet:** `clamav` downloads signatures from `database.clamav.net`.
 
@@ -121,9 +152,10 @@ docker compose exec worker 0x0 policy status
 ```text
 revision 1: virus required, rescan every 7 days
 clean=3 never_scanned=0 overdue=0 too_large=0 failing=0 infected=1
+nsfw=detect scored=2 flagged=0 allowed=0 never_scored=0 not_checkable=0 failing=0 blocked=0
 ```
 
-It counts every stored file. `overdue` files wait for their rescan, `too_large` ones are beyond the scan limits, `failing` ones could not be scanned (storage or scanner errors; they are retried, waiting longer each time). While scanning is required, it exits `1` if files are failing, or if one has been waiting for more than a day. `0x0 staff file inspect <subject>` shows why a file has no result under `scan_failure`: `limit` (too large), `scanner` or `storage`, and when it is tried again. Restoring a quarantined or banned file that has no current clean result queues a scan of it; the restore does not wait for that. `0x0 policy retry` makes failed and too-large files due again at once:
+It counts every stored file. `overdue` files wait for their rescan, `too_large` ones are beyond the scan limits, `failing` ones could not be scanned (storage or scanner errors; they are retried, waiting longer each time). While scanning is required, it exits `1` if files are failing, or if one has been waiting for more than a day; the `nsfw` line has [its own rules](#with-docker-compose). `0x0 staff file inspect <subject>` shows why a file has no result under `scan_failure`: `limit` (too large), `scanner` or `storage`, and when it is tried again. Restoring a quarantined or banned file that has no current clean result queues a scan of it; the restore does not wait for that. `0x0 policy retry` makes failed and too-large files due again at once:
 
 ```bash
 docker compose exec worker 0x0 policy retry
@@ -210,6 +242,8 @@ SCAN_VIRUS=required 0x0 policy apply   # needs only DATABASE_URL or DATABASE_URL
 0x0 policy status
 ```
 
+With the [NSFW check](#natively-debian-1), use the command there instead: this one turns that check off.
+
 ## NSFW check
 
 Pictures and videos get a score from 0 to 1 from a model that runs on your own host. Nothing is sent to a service elsewhere. Compose starts in `detect`; natively it is `off` until you turn it on.
@@ -225,22 +259,30 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 - **The model is strict by design:** pictures with much skin count as NSFW, so harmless swimwear or portraits can score high.
 - By its maker's own figures it is about 96.5% accurate, and about 86% on AI-generated pictures. It misses some things and flags others wrongly.
 - Videos and animations are sampled, not watched: **a short scene between two samples can be missed.**
+- In very long files (longer than `SCAN_NSFW_FRAME_SECONDS` × `SCAN_NSFW_MAX_FRAMES`, 10 minutes by default) samples are spread out after the start, so **short scenes later on can be missed.**
 - **It is not a check for child abuse material** and must not be used as one.
-- Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM. Other images and videos, by content or by extension, are "not checked" in `detect` and refused with `503` in `reject`. So are videos with more than one video stream. Other files are not affected.
-- Changing the threshold or the mode later does not lift blocks already made.
+- Scored: JPEG, PNG/APNG, GIF, WebP, MP4 and WebM.
+- **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, and files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
+- **Failing** (tried again): damaged files, such as a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
+- **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
+- Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
+- In `reject`, files that are not recognised as pictures or videos (audio such as MP3 included) can still be downloaded, but other sites cannot embed them any more. `detect` and `off` change nothing here.
+- Changing the threshold or the mode later does not lift blocks already made. Staff can [allow](#nsfw-decisions) a file that was flagged by mistake.
 
 The model is [AdamCodd/vit-base-nsfw-detector](https://huggingface.co/AdamCodd/vit-base-nsfw-detector) (Apache-2.0), quantized, pinned to one commit and checked by SHA-256. It is downloaded, not shipped with this repository.
 
 ### With Docker Compose
 
-`docker compose up -d` does everything. It returns only when the download has ended, although the rest of the stack is already running; if you interrupt it, run it again. `nsfw` (the model) and `frames` (pictures out of videos) have no network and hold no secrets. A failed download does not stop the rest of the stack: `docker compose logs model` says why, `nsfw` waits, and the next `docker compose up -d` tries again. Meanwhile uploads work in `detect`, and pictures and videos answer `503` in `reject`.
+`docker compose up -d` does everything. It returns only when the download has ended, although the rest of the stack is already running; if you interrupt it, run it again. `nsfw` (the model) and `frames` (pictures out of videos) have no network and hold no secrets. A failed download does not stop the rest of the stack: `docker compose logs model` says why, `nsfw` waits, and the next `docker compose up -d` tries again. With `up -d --wait`, a failed download makes Compose exit `1` although the site is up; `docker compose up -d --wait app` waits for the site only. Meanwhile uploads work in `detect`, and pictures and videos answer `503` in `reject`.
 
 ```bash
 docker compose exec worker 0x0 policy status   # counts, including what is waiting or failing
 docker compose exec worker 0x0 policy retry    # try failed files again now
 ```
 
-In `detect`, files that have failed or waited for more than a day make `policy status` exit `1`.
+The `nsfw` job takes, in this order: in `reject`, stored scores over the threshold (blocked without the model); files with no current score, newest first; then failed files that are due again. Only one run goes at a time and a file is not interrupted, so one very long file at the highest settings delays blocking from stored scores.
+
+While the check is on, `policy status` exits `1` if files are failing, or if one has waited more than a day for a current score. In `reject` it also exits `1` while any stored file is `not_checkable`.
 
 **Without internet:** get [the model file](https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx) (88,500,985 bytes) on another machine, make it readable by others (`chmod 644`), and install it. It is verified like a download.
 
@@ -264,17 +306,22 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `SCAN_NSFW` | `detect` in Compose, `off` natively | `off`, `detect` or `reject`. |
 | `SCAN_NSFW_THRESHOLD` | `0.8` | 0.01 to 1. A score above it counts as NSFW. Lower flags more, including more harmless pictures. |
 | `SCAN_NSFW_FRAME_SECONDS` | `5` | 1 to 600. Time between samples of a video or animation. Lower misses less and takes longer. |
-| `SCAN_NSFW_MAX_FRAMES` | `120` | 1 to 600. Samples per file; a long video is sampled further apart. 120 take about 50 s to score, and each is 432 KiB of memory in the `worker` or `app`. |
+| `SCAN_NSFW_MAX_FRAMES` | `120` | 1 to 600. Samples per file; a longer file is sampled further apart after the start. 120 take about 50 s to score, and each is 432 KiB of memory in the `worker` or `app`. |
 | `SCAN_NSFW_MAX_BYTES` | `100663296` (96 MiB) | Largest file checked. Raise `NSFW_FRAMES_TMP` and `NSFW_FRAMES_MEMORY` with it, see below. |
 | `SCAN_NSFW_SCORE_SECONDS` | `10` | 1 to 300. Time allowed per picture. It must exceed the time for one picture times the number of files scored at once. |
 | `SCAN_NSFW_DECODE_SECONDS` | `120` | 5 to 600. Time to take the pictures out of one file. Higher lets longer videos pass, and one can hold `frames` that long. |
-| `SCAN_NSFW_DECODERS` | `1` | 1 to 4. Animations decoded at once in each of `app` and `worker`; a large one can take about 500 MiB each. |
+| `SCAN_NSFW_DECODERS` | `1` | 1 to 4. Animations decoded at once in each of `app` and `worker`; a large one can take about 500 MiB each, and its scratch copy comes on top (see below). |
+| `SCAN_NSFW_UPLOADS` | `4` | 1 to 16. Uploads that one server scores at once in `reject`; others wait. Each can put a copy of the file in scratch (see below). |
 | `NSFW_THREADS` | `2` | Threads, and so CPUs, of the model. About 0.4 s per picture with 2, 0.74 s with 1. |
 | `NSFW_MEMORY` | `512m` | Memory limit of `nsfw` and `model`. The scorer was measured at up to about 270 MiB. |
+| `NSFW_PIDS` | `64` | Process and thread limit of `nsfw` and `model`. The scorer uses about `NSFW_THREADS` plus 3, so keep this well above `NSFW_THREADS`, which goes up to 256. |
 | `NSFW_FRAMES_TMP` | `128m` | Temporary space of `frames`, in memory. Must be more than `SCAN_NSFW_MAX_BYTES` plus 16 MiB, or `frames` does not start. |
 | `NSFW_FRAMES_MEMORY` | `512m` | Memory limit of `frames`, which includes that temporary space. It used about 123 MiB beside the video for 120 pictures. |
 | `NSFW_FRAMES_CPUS` | `1.0` | CPUs of `frames`. Fewer make long videos run out of time. |
+| `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
+
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1g` fits that; several large ones at the same moment need more. Raise it with any of the four. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -282,9 +329,10 @@ For example, to check videos up to 256 MiB:
 SCAN_NSFW_MAX_BYTES=268435456
 NSFW_FRAMES_TMP=300m
 NSFW_FRAMES_MEMORY=768m
+SCRATCH_SIZE=2g
 ```
 
-The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed (in `reject`, `503`).
+The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed (in `reject`, `503`). A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
 
 ### Natively (Debian)
 
@@ -322,11 +370,13 @@ Then store the rule, with your virus setting, after `0x0 migrate`:
 SCAN_VIRUS=required SCAN_NSFW=detect 0x0 policy apply   # needs only DATABASE_URL or DATABASE_URL_FILE
 ```
 
-The threads, the size limit and the memory limits are in the two unit files; change them with `sudo systemctl edit --full`. `--max-input-bytes` in `0x0-frames.service` must match `SCAN_NSFW_MAX_BYTES`.
+Give all `SCAN_*` rule settings every time: one you leave out returns to its default, and without `SCAN_NSFW` the check is turned off.
+
+The threads (`--threads`, with `TasksMax` well above it), the size limit and the memory limits are in the two unit files; change them with `sudo systemctl edit --full`. `--max-input-bytes` in `0x0-frames.service` must match `SCAN_NSFW_MAX_BYTES`.
 
 ## Reverse-Proxy Example (Nginx)
 
-Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: allow more for long videos):
+Disable request and response buffering so streaming uploads and downloads do not spool into proxy memory/disk, set the body limit slightly above the `512 MiB` payload cap (`520M` for multipart framing), allow `15 min` for sending an upload, and `330 s` for the answer, because a scan can take `5 min` (in [NSFW `reject`](#nsfw-check) the answer also waits for the score: this includes the wait for the score; a file that takes longer answers `503`, and the check goes on, so sending it again later can succeed):
 
 ```nginx
 location / {
@@ -358,7 +408,7 @@ Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x
 
 A native install also needs [scheduled maintenance](#scheduled-maintenance).
 
-Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-origin`, `--storage-*`, `--media-sandbox-socket`, `--scan-clamd-socket`, `--scan-nsfw-scorer-socket`, `--scan-nsfw-frames-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_ORIGIN`, `PUBLIC_MAX_BYTES`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `SCAN_*`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
+Configuration precedence is: CLI flags (`--config`, `--public-bind`, `--admin-bind`, `--public-*`, `--database-max-connections`, `--storage-*`, `--media-sandbox-socket`, `--scan-clamd-socket`, `--scan-nsfw-scorer-socket`, `--scan-nsfw-frames-socket`, `--access-*`, `--maintenance-expired-link-days`), environment variables (`PUBLIC_BIND`, `ADMIN_BIND`, `PUBLIC_*`, `DATABASE_MAX_CONNECTIONS`, `STORAGE_*`, `MEDIA_SANDBOX_SOCKET`, `SCAN_*`, `ACCESS_*`, `MAINTENANCE_EXPIRED_LINK_DAYS`, `DATABASE_URL` or `DATABASE_URL_FILE`), `config.toml`, and built-in defaults (`127.0.0.1:8080` public, `127.0.0.1:8082` admin).
 
 Supply database credentials via `DATABASE_URL_FILE` (e.g., systemd `LoadCredential=`) rather than plaintext URIs in `config.toml`. Setting both `DATABASE_URL` and `DATABASE_URL_FILE` is rejected.
 
@@ -510,7 +560,7 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back works as described there too: restore that backup.
 
-**Stop the v0.6 workers first.** They do not know the `nsfw` job and would take it. With Compose:
+**Stop the v0.6 workers first.** They do not know the `nsfw` job and would take it. The database migration also builds an index on the links, and uploads wait while it does (about 1 s per 300,000 links). With Compose:
 
 ```bash
 (umask 077; docker compose exec -T db pg_dump -U fhost -Fc fhost > ~/0x0-before-v0.6.1.dump)
@@ -520,7 +570,7 @@ docker compose stop app worker scheduler
 docker compose up -d
 ```
 
-Natively: stop the server and the timer (let a running pass end), set up the [NSFW check](#natively-debian-1), copy the new `0x0-maintenance.service` (with the two socket settings in its environment file), run `0x0 migrate` and `0x0 policy apply`, then start the new server and timer.
+Natively: stop the server and the timer (let a running pass end), set up the [NSFW check](#natively-debian-1), copy the new `0x0-maintenance.service` (with the two socket settings in its environment file), run `0x0 migrate`, store the rule with the [full `policy apply` command](#natively-debian-1), then start the new server and timer.
 
 - With Compose the check is on afterwards, in `detect`. To upgrade without it, put `SCAN_NSFW=off` in `.env` first.
 - The `worker` then scores every stored picture and video, newest first, about half a second or more per picture.
@@ -544,7 +594,7 @@ docker compose stop app worker scheduler
 docker compose up -d
 ```
 
-Scanning is on afterwards. To upgrade without it, put [`SCAN_VIRUS=off`](#turning-scanning-off) in `.env` first. Natively: stop the server and the timer (let a running pass end), set up [`clamd`](#natively-debian), run `0x0 migrate` and `0x0 policy apply`, then start the new server and timer.
+Scanning is on afterwards. To upgrade without it, put [`SCAN_VIRUS=off`](#turning-scanning-off) in `.env` first. Natively: stop the server and the timer (let a running pass end), set up [`clamd`](#natively-debian), run `0x0 migrate` and [store the rule](#natively-debian) (to have the [NSFW check](#natively-debian-1) too, set it up first and use its command), then start the new server and timer.
 
 - Uploads answer `503` until the signatures are downloaded. Downloads work, and files that were stored before stay available while they wait to be scanned.
 - The `worker` then scans every stored file, one at a time. It keeps trying while the scanner starts; if the download takes longer than about 7 minutes, it starts within the hour, or at once with `docker compose exec worker 0x0 prune --job scans`.
@@ -645,6 +695,10 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff file list
 0x0 staff file find https://files.example/<id><ext>  # or just <id><ext>
 0x0 staff file inspect <subject>
+0x0 staff file list --flagged                   # scored over the NSFW threshold
+0x0 staff file list --recheck                   # malware blocks with no stored copy
+0x0 staff action apply allow --reason false_positive --subject <subject>
+0x0 staff action apply recheck --reason false_positive --subject <subject>
 0x0 staff action preview quarantine --reason abuse --subject <subject>
 0x0 staff action apply ban --reason malware --subject <subject> --subject <subject>
 0x0 staff action apply restore --reason false_positive --restriction <id>
@@ -661,7 +715,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 
 `file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
 
-Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore` and `purge`. `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore`, `purge`, [`allow`](#nsfw-decisions) and [`recheck`](#blocked-malware) (Admin only). `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 
 A hold keeps stored bytes from cleanup and purge until its deadline, and `set_hold` can only extend it. To undo a mistyped one, an Admin ends it early:
 
@@ -671,11 +725,11 @@ A hold keeps stored bytes from cleanup and purge until its deadline, and `set_ho
 
 It ends every active hold on the content, including one left on a copy that a re-upload replaced. The preview shows the latest deadline being ended (`deadlines.content`). Once applied, the bytes are no longer protected: they can be purged at once (a purge is still refused while an operation on the bytes is in progress), and cleanup may delete them if no unexpired link needs them. That cannot be undone. Nothing else changes: restrictions, bans, quarantine and link lifetimes stay as they were. A subject with no active hold refuses the whole batch with `409`.
 
-Ending the hold on [blocked malware](#blocked-malware) lets the next cleanup delete the file, permanent links or not, and the block can then never be released. For a suspected false alarm, `restore` first.
+Ending the hold on [blocked malware](#blocked-malware) lets the next cleanup delete the file, permanent links or not, and it can then not be restored. For a suspected false alarm, `restore` first.
 
 ### Blocked malware
 
-A detection blocks the content at once: every link answers `451`, and the same bytes are refused when uploaded again. A copy that never got a link is deleted straight away. A file that had one is kept for 30 days from the detection (longer if a staff hold says so), and `reclaim` then deletes it, permanent links included. The block, the scan result and the audit record stay. While the hold lasts a purge is refused, a bulk purge as a whole; release the hold first. That lets the next cleanup delete the file, permanent links or not, and it can then never be released, so for a suspected false alarm `restore` first.
+A detection blocks the content at once: every link answers `451`, and the same bytes are refused when uploaded again. A copy that never got a link is deleted straight away. A file that had one is kept for 30 days from the detection (longer if a staff hold says so), and `reclaim` then deletes it, permanent links included. The block, the scan result and the audit record stay. While the hold lasts a purge is refused, a bulk purge as a whole; release the hold first. That lets the next cleanup delete the file, permanent links or not, and it can then not be restored, so for a suspected false alarm `restore` first.
 
 `0x0 staff file inspect <subject>` shows the detection, its time and the deletion date under `malware`. To release a false positive, an Admin runs `restore` on the malware restriction:
 
@@ -683,14 +737,35 @@ A detection blocks the content at once: every link answers `451`, and the same b
 0x0 staff action apply restore --reason false_positive --restriction <id>
 ```
 
-The server scans the stored file again first, so it needs a working scanner with current signatures, and it needs the file: once the bytes are deleted, the block cannot be released. Release large files one at a time. A refused upload that was never stored has no bytes left, so a false alarm on it cannot be released. Expired links stay expired, other restrictions and the hold stay.
+The server scans the stored file again first, so it needs a working scanner with current signatures, and it needs the file. Release large files one at a time. Expired links stay expired, other restrictions and the hold stay.
+
+When no copy is stored (a refused upload, or a file that cleanup has deleted), `restore` cannot help. For a false alarm, an Admin runs `recheck` instead:
+
+```bash
+0x0 staff file list --recheck
+0x0 staff action apply recheck --reason false_positive --subject <subject>
+```
+
+It needs malware scanning to be on, no stored copy, and no other block on the content. It deletes the detection, so the next upload of the same bytes is scanned again, and blocked again if it is still detected. If it passes, old links that have not expired serve it again.
+
+### NSFW decisions
+
+`0x0 staff file list --flagged` lists content that scored over the current threshold and is neither blocked nor allowed, highest first. That includes uploads that `reject` refused (`"stored": false`). Files that are already blocked are not in it: find one from its link with `file find`. It also lists files whose bytes have since been deleted, and scores taken with earlier sampling settings, which `policy status` does not count as flagged.
+
+`file list` shows the score of each file as `nsfw_score`. `file inspect <subject>` shows more under `nsfw`: `score`, the current `threshold`, `model`, `allowed_at`, `failure` and `retry_at`. Its `over_threshold_when_scored_ms` holds the times of the samples that were over the threshold **of the moment they were scored**, so an empty list does not mean that nothing is over the current one.
+
+```bash
+0x0 staff action apply allow --reason false_positive --subject <subject>
+```
+
+`allow` lets the content through whatever it scores, and lifts its NSFW block if it has one; `restore` on that block does the same. A refused upload has to be sent again. Other blocks are not touched, and a later quarantine, ban or purge withdraws the allowance.
 
 ### Roles and revocation
 
 | Role | May |
 | --- | --- |
 | Admin | Everything, including accounts, fetch tokens, purge and releasing holds |
-| Moderator | Find, list and inspect files, preview and apply actions other than purge and releasing holds (and not lifting the ban on purged content), manage network bans, read audit |
+| Moderator | Find, list and inspect files, preview and apply actions other than purge, releasing holds and `recheck` (and not restoring a malware block or lifting the ban on purged content), manage network bans, read audit |
 
 Disabling an account, changing its role or password, or `token revoke` takes effect on every replica at once; sessions also expire after 8 hours. The last enabled administrator cannot be disabled or demoted. Fetch tokens are only for later fetch features and are never accepted as staff credentials.
 
@@ -707,6 +782,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 ### v0.6.1 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
+- In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - There is no list of the files that are too large or failing: `policy status` counts them and `file inspect` explains one. The list comes with the v0.7 dashboard.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
@@ -715,7 +791,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 
 ## Storage, Permissions, and Media Isolation
 
-- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs` defaulting to `512m`). Local storage is single-host only.
+- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs`, [`SCRATCH_SIZE`](#compose-service-limits), defaulting to `1g`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
 - **Storage marker:** When it starts, the server stores one small object in its storage and records its ID in the database. Leave it there. A worker that cannot find it deletes nothing. If it is lost, restart the server: it writes a new one. If storage is unreachable at startup, the server still serves and tries again.
 - **Moving storage:** Follow this order:
