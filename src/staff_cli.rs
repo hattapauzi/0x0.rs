@@ -519,7 +519,8 @@ fn page(path: &str, page: &PageArgs) -> String {
 /// How long to wait for an apply to be answered.
 fn apply_timeout(kind: ActionType) -> Duration {
     match kind {
-        ActionType::Restore => RESTORE_TIMEOUT,
+        // `allow` lifts a block as `restore` does, and reads the file first.
+        ActionType::Restore | ActionType::Allow => RESTORE_TIMEOUT,
         _ => REQUEST_TIMEOUT,
     }
 }
@@ -626,7 +627,25 @@ async fn execute(
             TokenCommand::Revoke { id } => api.delete(&format!("/tokens/{id}")).await?,
         },
         StaffCommand::File { command } => match command {
-            FileCommand::List(args) => api.get(&page("/files", args)).await?,
+            FileCommand::List {
+                flagged,
+                recheck,
+                page: args,
+            } => {
+                let path = page("/files", args);
+                let filter = match (flagged, recheck) {
+                    (true, _) => Some("flagged=true"),
+                    (_, true) => Some("recheck=true"),
+                    _ => None,
+                };
+                match filter {
+                    Some(filter) => {
+                        let join = if path.contains('?') { '&' } else { '?' };
+                        api.get(&format!("{path}{join}{filter}")).await?
+                    }
+                    None => api.get(&path).await?,
+                }
+            }
             FileCommand::Find { link } => {
                 api.get(&format!("/files?link={}", link_name(link)?))
                     .await?

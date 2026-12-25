@@ -1093,7 +1093,8 @@ pub(crate) async fn queue_for_restore_tx(
              CROSS JOIN (SELECT revision, virus, rescan_days FROM fhost.scan_policies
                          ORDER BY revision DESC LIMIT 1) p
              LEFT JOIN fhost.scans s ON s.digest = r.digest
-             WHERE r.id = ANY($1) AND r.source = 'manual' AND r.scope = 'digest' AND p.virus
+             WHERE r.id = ANY($1) AND (r.source = 'manual' OR r.kind = 'nsfw')
+                 AND r.scope = 'digest' AND p.virus
                  AND NOT coalesce(s.failure IS NULL AND s.clean_revision = p.revision
                      AND s.clean_at + make_interval(days => p.rescan_days) > clock_timestamp(),
                      false))",

@@ -658,7 +658,14 @@ async fn remote_without_db(pool: PgPool) {
     assert_eq!(updated["enabled"], false);
 
     stack.ok(&["file", "list", "--limit", "10"]).await;
+    for filter in ["--flagged", "--recheck"] {
+        stack.ok(&["file", "list", filter]).await;
+        stack.ok(&["file", "list", filter, "--limit", "10"]).await;
+    }
     let detail = stack.ok(&["file", "inspect", &subject]).await;
+    let allowed = ["action", "preview", "allow", "--reason", "false_positive"];
+    let allowed = [&allowed[..], &["--subject", &subject]].concat();
+    assert_eq!(stack.ok(&allowed).await["scope"], "digest");
     assert_eq!(detail["links"][0]["canonical_name"], "remote");
 
     let ban = stack

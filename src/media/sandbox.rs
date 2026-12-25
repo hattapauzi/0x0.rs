@@ -827,10 +827,15 @@ pub(super) async fn run_raster_frames(
 ) -> Result<Vec<Sampled>, MediaError> {
     let decode_bin = match &config.decode_bin {
         Some(path) => path.clone(),
-        None => env::current_exe().map_err(|_| MediaError::Unavailable)?,
+        None => env::current_exe().map_err(|_| MediaError::SandboxUnavailable)?,
     };
-    let (_dir, input_path) =
-        copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes).await?;
+    // A copy that cannot be made is a fault of this machine, not of the file.
+    let (_dir, input_path) = copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes)
+        .await
+        .map_err(|error| match error {
+            MediaError::Unavailable => MediaError::SandboxUnavailable,
+            error => error,
+        })?;
     let ruleset = build_job_ruleset(&input_path, None, Some(&decode_bin))
         .map_err(|_| MediaError::SandboxUnavailable)?;
 
@@ -1726,13 +1731,10 @@ async fn spawn_and_collect_inner<T, F: Future<Output = Result<T, MediaError>>>(
         });
     }
 
-    let mut child = cmd.spawn().map_err(|_| {
-        if is_bwrap {
-            SpawnError::Media(MediaError::SandboxUnavailable)
-        } else {
-            SpawnError::Media(MediaError::Unavailable)
-        }
-    })?;
+    // A process that does not start is never the file's doing.
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| SpawnError::Media(MediaError::SandboxUnavailable))?;
     // Parent no longer needs the ruleset FD once the child has cloned it.
     drop(landlock_ruleset);
 
@@ -2925,5 +2927,29 @@ mod tests {
         let message = check_scratch_size(dir.path(), 1 << 60).unwrap_err();
         assert!(message.contains(&((1u64 << 60) + (16 << 20)).to_string()));
         assert!(message.contains("holds"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn frames_that_cannot_be_started_are_not_the_files_fault() {
+        let root = tempfile::tempdir().unwrap();
+        let chunk = stream::iter([Ok(bytes::Bytes::from_static(b"picture"))]).boxed();
+        let mut input = Scratch::materialize(root.path(), chunk, 7).await.unwrap();
+        let decoder = root.path().join("decoder");
+        fs::write(&decoder, "#!/bin/sh\n").unwrap();
+        let sampling = Sampling {
+            seconds: 5,
+            max_frames: 1,
+        };
+        let mut config = SandboxConfig {
+            scratch_dir: root.path().join("missing"),
+            decode_bin: Some(decoder),
+            ..SandboxConfig::default()
+        };
+        // No scratch copy, then a decoder that cannot be run.
+        for _ in 0..2 {
+            let taken = run_raster_frames(&mut input, "png", sampling, &config).await;
+            assert_eq!(taken.err(), Some(MediaError::SandboxUnavailable));
+            config.scratch_dir = root.path().to_path_buf();
+        }
     }
 }

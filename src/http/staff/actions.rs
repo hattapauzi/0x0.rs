@@ -126,6 +126,17 @@ impl From<ActionError> for StaffHttpError {
                 }
                 ModerationError::StillInfected => Self::Conflict("still detected as malware"),
                 ModerationError::BytesGone => Self::Conflict("stored bytes are gone"),
+                ModerationError::NotMalware => Self::Conflict("content is not blocked as malware"),
+                ModerationError::CopyStored => {
+                    Self::Conflict("a copy is still stored; restore it instead")
+                }
+                ModerationError::CopyPending => {
+                    Self::Conflict("a copy is being uploaded or removed; try again")
+                }
+                ModerationError::OtherBlock => Self::Conflict("another block is on this content"),
+                ModerationError::NotScored => {
+                    Self::Conflict("content has not passed NSFW scoring; allow it first")
+                }
                 ModerationError::Conflict => Self::Conflict("state conflict"),
                 ModerationError::Absent | ModerationError::Integrity => {
                     Self::Conflict("stored object failed verification")

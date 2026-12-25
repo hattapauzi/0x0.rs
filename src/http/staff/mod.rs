@@ -450,9 +450,14 @@ pub(super) fn parse_page_query(
     default_limit: u32,
     max_limit: u32,
 ) -> Result<(Option<Uuid>, u32), StaffHttpError> {
-    let Some(query) = uri.query() else {
-        return Ok((None, default_limit));
-    };
+    parse_page(uri.query().unwrap_or(""), default_limit, max_limit)
+}
+
+pub(super) fn parse_page(
+    query: &str,
+    default_limit: u32,
+    max_limit: u32,
+) -> Result<(Option<Uuid>, u32), StaffHttpError> {
     let mut after: Option<Uuid> = None;
     let mut limit: Option<u32> = None;
 

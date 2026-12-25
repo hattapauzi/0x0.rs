@@ -56,10 +56,14 @@ pub enum ActionKind {
     Restore,
     /// Irreversible and admin only.
     Purge,
+    /// Allows content whatever it scores, and lifts its nsfw block.
+    Allow,
+    /// Forgets that bytes which are gone were detected as malware. Admin only.
+    Recheck,
 }
 
 impl ActionKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::RemoveLink,
         Self::Quarantine,
         Self::Ban,
@@ -67,6 +71,8 @@ impl ActionKind {
         Self::ReleaseHold,
         Self::Restore,
         Self::Purge,
+        Self::Allow,
+        Self::Recheck,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -78,6 +84,8 @@ impl ActionKind {
             Self::ReleaseHold => "release_hold",
             Self::Restore => "restore",
             Self::Purge => "purge",
+            Self::Allow => "allow",
+            Self::Recheck => "recheck",
         }
     }
 
@@ -91,7 +99,12 @@ impl ActionKind {
             Self::RemoveLink => Some("link_remove"),
             Self::Quarantine => Some("quarantine"),
             Self::Ban => Some("ban"),
-            Self::SetHold | Self::ReleaseHold | Self::Restore | Self::Purge => None,
+            Self::SetHold
+            | Self::ReleaseHold
+            | Self::Restore
+            | Self::Purge
+            | Self::Allow
+            | Self::Recheck => None,
         }
     }
 
@@ -99,6 +112,7 @@ impl ActionKind {
         match self {
             Self::Purge => Permission::Purge,
             Self::ReleaseHold => Permission::ReleaseHold,
+            Self::Recheck => Permission::ReleaseMalware,
             _ => Permission::Moderate,
         }
     }
@@ -433,8 +447,11 @@ async fn lock_impact(
         moderation::lock_digest_mod(tx, *digest).await?;
     }
     let digests: Vec<Vec<u8>> = ordered.iter().map(|d| d.to_vec()).collect();
-    // A release writes scan rows, which come before links.
-    if request.kind == ActionKind::Restore {
+    // These write scan rows, which come before links.
+    if matches!(
+        request.kind,
+        ActionKind::Restore | ActionKind::Allow | ActionKind::Recheck
+    ) {
         sqlx::query(
             "SELECT digest FROM fhost.scans WHERE digest = ANY($1) ORDER BY digest FOR UPDATE",
         )
@@ -442,6 +459,13 @@ async fn lock_impact(
         .execute(&mut **tx)
         .await?;
     }
+    // Then score rows, also before links.
+    sqlx::query(
+        "SELECT digest FROM fhost.media_scores WHERE digest = ANY($1) ORDER BY digest FOR UPDATE",
+    )
+    .bind(&digests)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("SELECT id FROM fhost.links WHERE digest = ANY($1) ORDER BY id FOR UPDATE")
         .bind(&digests)
         .execute(&mut **tx)
@@ -538,6 +562,32 @@ async fn check_preconditions(
             purge::check_purgeable_tx(tx, digest_of(digest.clone())?).await?;
         }
     }
+    // As `restore_tx` will judge lifting the block, so that a preview promises no more.
+    if request.kind == ActionKind::Allow {
+        let (purging, purged): (bool, bool) = sqlx::query_as(
+            "SELECT coalesce(bool_or(p.purge_pending), false),
+                    coalesce(bool_or(
+                        EXISTS (SELECT 1 FROM fhost.purges q WHERE q.digest = p.digest)
+                        AND EXISTS (SELECT 1 FROM fhost.restrictions r
+                            WHERE r.digest = p.digest AND r.scope = 'digest'
+                                AND r.kind = 'nsfw' AND r.lifted_at IS NULL)), false)
+             FROM fhost.payloads p WHERE p.digest = ANY($1)",
+        )
+        .bind(digests)
+        .fetch_one(&mut **tx)
+        .await?;
+        if purged && !role.allows(Permission::Purge) {
+            return Err(ModerationError::Forbidden.into());
+        }
+        if purging {
+            return Err(ModerationError::PurgePending.into());
+        }
+    }
+    if request.kind == ActionKind::Recheck {
+        for digest in digests {
+            moderation::check_recheckable_tx(tx, digest_of(digest.clone())?).await?;
+        }
+    }
     if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
         let rows: Vec<(bool, String, String, bool, bool)> = sqlx::query_as(
             "SELECT r.lifted_at IS NOT NULL, r.source, r.kind,
@@ -555,7 +605,7 @@ async fn check_preconditions(
             if lifted {
                 return Err(ModerationError::Conflict.into());
             }
-            let releasable = source == "manual" || (kind == "malware" && admin);
+            let releasable = source == "manual" || kind == "nsfw" || (kind == "malware" && admin);
             if !releasable || (purged && !admin) {
                 return Err(ModerationError::Forbidden.into());
             }
@@ -787,6 +837,26 @@ pub async fn preview(
                 vec!["expired_links_are_not_revived"],
                 "allowed_unless_other_restrictions_remain",
             ),
+            // Quarantine takes it back.
+            ActionKind::Allow => (
+                "digest",
+                true,
+                true,
+                false,
+                vec!["expired_links_are_not_revived"],
+                "allowed_unless_other_restrictions_remain",
+            ),
+            ActionKind::Recheck => (
+                "digest",
+                false,
+                false,
+                false,
+                vec![
+                    "detection_record_is_deleted",
+                    "unexpired_links_serve_a_clean_reupload",
+                ],
+                "scanned_again",
+            ),
         };
 
     Ok(Impact {
@@ -835,8 +905,26 @@ pub async fn apply(
         let permission = request.kind.permission();
         principal.require(permission)?;
         let mut tx = catalog.pool().begin().await?;
-        if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
-            scan::queue_for_restore_tx(&mut tx, ids).await?;
+        match (&request.selection, request.kind) {
+            (Selection::Ids(ids), ActionKind::Restore) => {
+                scan::queue_for_restore_tx(&mut tx, ids).await?;
+            }
+            // The blocks it will lift.
+            (Selection::Ids(ids), ActionKind::Allow) => {
+                let blocks: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM fhost.restrictions
+                     WHERE scope = 'digest' AND kind = 'nsfw' AND lifted_at IS NULL
+                         AND digest IN (
+                             SELECT digest FROM fhost.payloads WHERE subject_id = ANY($1)
+                             UNION
+                             SELECT digest FROM fhost.links WHERE subject_id = ANY($1))",
+                )
+                .bind(ids)
+                .fetch_all(&mut *tx)
+                .await?;
+                scan::queue_for_restore_tx(&mut tx, &blocks).await?;
+            }
+            _ => {}
         }
         let role = actor_role(&mut tx, principal, permission).await?;
         let found: Option<StoredConfirmation> = sqlx::query_as(
@@ -929,6 +1017,22 @@ pub async fn apply(
                         RestoreStep::Done(outcome) => outcome,
                     }
                 }
+                ActionKind::Allow => {
+                    match moderation::allow_tx(
+                        &mut tx, actor, role, digest, subject, reason, now, &verified,
+                    )
+                    .await?
+                    {
+                        RestoreStep::Verify(verification) => {
+                            needed.push(verification);
+                            continue;
+                        }
+                        RestoreStep::Done(outcome) => outcome,
+                    }
+                }
+                ActionKind::Recheck => {
+                    moderation::recheck_tx(&mut tx, actor, digest, subject, reason, now).await?
+                }
             };
             outcomes.push(outcome);
         }
@@ -953,6 +1057,9 @@ pub async fn apply(
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        if request.kind == ActionKind::Restore {
+            catalog.queue_scoring();
+        }
         let purge = (request.kind == ActionKind::Purge).then(|| {
             let digests = locked.selected.targets.iter().map(|t| t.digest).collect();
             ConfirmedPurge::new(actor, digests)
@@ -963,7 +1070,7 @@ pub async fn apply(
 }
 
 /// One content subject as listed to staff.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FileSummary {
     pub subject: Uuid,
     pub size: Option<i64>,
@@ -974,9 +1081,21 @@ pub struct FileSummary {
     pub hold_until: Option<DateTime<Utc>>,
     pub link_count: i64,
     pub restriction_count: i64,
+    /// The highest of its frames' NSFW scores, if it was ever scored.
+    pub nsfw_score: Option<f32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which content subjects a list holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFilter {
+    All,
+    /// Scored over the current threshold, neither allowed nor blocked; highest first.
+    Flagged,
+    /// Blocked as malware only, with no stored copy left: what `recheck` takes.
+    Recheck,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FilePage {
     pub files: Vec<FileSummary>,
     pub next_after: Option<Uuid>,
@@ -1011,7 +1130,23 @@ pub struct ScanFailure {
     pub retry_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the score row says of the content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nsfw {
+    pub score: Option<f32>,
+    /// The threshold now, not the one in force when it was scored.
+    pub threshold: Option<f32>,
+    /// Times of the frames over the threshold of the moment it was scored: none here does
+    /// not mean that none is over the current one.
+    pub flagged_ms: Option<Vec<i64>>,
+    pub model: Option<String>,
+    pub allowed_at: Option<DateTime<Utc>>,
+    /// Why the last scoring gave no score.
+    pub failure: Option<String>,
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FileDetail {
     pub file: FileSummary,
     /// One page of aliases with attribution, masked once outside the window.
@@ -1020,6 +1155,7 @@ pub struct FileDetail {
     pub restrictions: Vec<RestrictionSummary>,
     pub malware: Option<Malware>,
     pub scan_failure: Option<ScanFailure>,
+    pub nsfw: Option<Nsfw>,
     pub next_after: Option<Uuid>,
 }
 
@@ -1028,7 +1164,8 @@ const SUMMARY_SQL: &str = "
            g.hold_until,
            (SELECT count(*) FROM fhost.links l WHERE l.digest = p.digest) AS link_count,
            (SELECT count(*) FROM fhost.restrictions r
-             WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count
+             WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count,
+           (SELECT m.score FROM fhost.media_scores m WHERE m.digest = p.digest) AS nsfw_score
     FROM fhost.payloads p
     LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
          AND g.state = 'present' AND g.zone = 'ordinary'";
@@ -1043,13 +1180,34 @@ fn summary(row: &PgRow) -> FileSummary {
         hold_until: row.get("hold_until"),
         link_count: row.get("link_count"),
         restriction_count: row.get("restriction_count"),
+        nsfw_score: row.get("nsfw_score"),
     }
+}
+
+/// Where a flagged list goes on after `subject`: its score and digest.
+// shortcut: a file scored again between two pages moves in the list; a cursor that carries
+// the score would hold the place, if a change of model or sampling makes that matter.
+async fn flagged_position(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: Uuid,
+) -> Result<(f32, Vec<u8>), StaffError> {
+    sqlx::query_as(
+        "SELECT m.score, m.digest FROM fhost.media_scores m
+         JOIN fhost.payloads p ON p.digest = m.digest
+         WHERE p.subject_id = $1 AND m.score IS NOT NULL",
+    )
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?
+    .ok_or(StaffError::NotFound)
 }
 
 /// Keyset page of content subjects.
 pub async fn list_files(
     pool: &PgPool,
     principal: &Principal,
+    filter: FileFilter,
     after: Option<Uuid>,
     limit: u32,
 ) -> Result<FilePage, StaffError> {
@@ -1057,13 +1215,59 @@ pub async fn list_files(
         return Err(StaffError::InvalidInput);
     }
     let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
-    let rows = sqlx::query(&format!(
-        "{SUMMARY_SQL} WHERE $1::uuid IS NULL OR p.subject_id > $1 ORDER BY p.subject_id LIMIT $2"
-    ))
-    .bind(after)
-    .bind(i64::from(limit) + 1)
-    .fetch_all(&mut *tx)
-    .await
+    let fetch = i64::from(limit) + 1;
+    let rows = match filter {
+        FileFilter::All => {
+            sqlx::query(&format!(
+                "{SUMMARY_SQL} WHERE $1::uuid IS NULL OR p.subject_id > $1
+                 ORDER BY p.subject_id LIMIT $2"
+            ))
+            .bind(after)
+            .bind(fetch)
+            .fetch_all(&mut *tx)
+            .await
+        }
+        FileFilter::Flagged => {
+            // No score is above the first start, so the walk begins at the highest.
+            let (score, digest) = match after {
+                Some(subject) => flagged_position(&mut tx, subject).await?,
+                None => (f32::INFINITY, Vec::new()),
+            };
+            // Walks `media_scores_flagged` backwards.
+            sqlx::query(&format!(
+                "{SUMMARY_SQL} JOIN fhost.media_scores s ON s.digest = p.digest
+                 WHERE NOT p.blocked AND s.score IS NOT NULL AND s.allowed_at IS NULL
+                     AND s.score > (SELECT threshold FROM fhost.nsfw_policies
+                                    ORDER BY revision DESC LIMIT 1)
+                     AND (s.score, s.digest) < ($1, $2)
+                 ORDER BY s.score DESC, s.digest DESC LIMIT $3"
+            ))
+            .bind(score)
+            .bind(digest)
+            .bind(fetch)
+            .fetch_all(&mut *tx)
+            .await
+        }
+        FileFilter::Recheck => {
+            // From the malware blocks, which are few, not from every file.
+            sqlx::query(&format!(
+                "{SUMMARY_SQL} WHERE p.digest = ANY (ARRAY(
+                         SELECT digest FROM fhost.restrictions
+                         WHERE scope = 'digest' AND kind = 'malware' AND lifted_at IS NULL))
+                     AND ($1::uuid IS NULL OR p.subject_id > $1) AND NOT p.purge_pending
+                     AND NOT EXISTS (SELECT 1 FROM fhost.restrictions o
+                         WHERE o.digest = p.digest AND o.scope = 'digest'
+                             AND o.kind <> 'malware' AND o.lifted_at IS NULL)
+                     AND NOT EXISTS (SELECT 1 FROM fhost.generations c
+                         WHERE c.digest = p.digest AND c.state <> 'absent')
+                 ORDER BY p.subject_id LIMIT $2"
+            ))
+            .bind(after)
+            .bind(fetch)
+            .fetch_all(&mut *tx)
+            .await
+        }
+    }
     .map_err(|_| StaffError::Unavailable)?;
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
 
@@ -1216,6 +1420,26 @@ pub async fn get_file(
         retry_at: row.get("next_at"),
     });
 
+    let nsfw = sqlx::query(
+        "SELECT score, flagged_ms, model, allowed_at, failure, next_at,
+                (SELECT threshold FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1)
+                    AS threshold
+         FROM fhost.media_scores WHERE digest = $1",
+    )
+    .bind(&digest)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(unavailable)?
+    .map(|row| Nsfw {
+        score: row.get("score"),
+        threshold: row.get("threshold"),
+        flagged_ms: row.get("flagged_ms"),
+        model: row.get("model"),
+        allowed_at: row.get("allowed_at"),
+        failure: row.get("failure"),
+        retry_at: row.get("next_at"),
+    });
+
     let now = clock(&mut tx).await.map_err(unavailable)?;
     let mut attributed: HashMap<String, Attribution> =
         attribution::link_attribution_tx(&mut tx, &link_ids, attribution_days, now)
@@ -1239,6 +1463,7 @@ pub async fn get_file(
         restrictions,
         malware,
         scan_failure,
+        nsfw,
         next_after,
     })
 }
