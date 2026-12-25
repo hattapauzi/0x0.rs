@@ -31,11 +31,12 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Link, nsfw, scan},
+    catalog::{ByteKind, CanonicalName, Catalog, Link, nsfw, scan as policies},
     jobs::{self, JobKind, Maintenance, Ran},
     media::{Sampling, sandbox::SandboxConfig},
     nsfw::{Scorer, scorer::serve},
     retention::Retention,
+    scan::Scanner,
 };
 
 const SLOW: Duration = Duration::from_secs(60);
@@ -82,7 +83,7 @@ async fn policy(pool: &PgPool, virus: bool, mode: nsfw::Mode) {
         },
         max_bytes: 4000,
     };
-    scan::apply(pool, virus, 7, Some(&rule)).await.unwrap();
+    policies::apply(pool, virus, 7, Some(&rule)).await.unwrap();
 }
 
 async fn sql(pool: &PgPool, statement: &str) {
@@ -663,7 +664,7 @@ async fn a_block_after_the_preview_makes_allow_stale(pool: PgPool) {
     assert_eq!(blocks(&pool, &bytes).await, ["nsfw"]);
     assert!(row(&pool, "media_scores", &bytes, "allowed_at IS NULL").await);
     // What was blocked was not rescanned for malware meanwhile: the job is queued for it.
-    scan::apply(&pool, true, 7, None).await.unwrap();
+    policies::apply(&pool, true, 7, None).await.unwrap();
     sql(&pool, "DELETE FROM fhost.jobs").await;
     stage.acted(&stage.moderator, &action).await;
     assert!(blocks(&pool, &bytes).await.is_empty());
@@ -713,6 +714,156 @@ async fn restored_media_that_was_never_scored_is_next(pool: PgPool) {
     let block = restriction(&pool, &gone, "quarantine").await;
     stage.acted(&stage.moderator, &restore(&block)).await;
     assert!(truth(&pool, "count(*) = 1 FROM fhost.media_scores").await);
+}
+
+/// An empty row (allowed, then quarantined) or one of another sampling must not wait for the
+/// next walk of everything: a later run stops at the first page with nothing due.
+#[sqlx::test]
+async fn restored_media_behind_newer_files_is_scored_by_the_queued_job(pool: PgPool) {
+    let stage = stage(&pool, &[]).await;
+    let fake = Fake::new();
+    policy(&pool, false, nsfw::Mode::Detect).await;
+    let (empty, stale) = (picture(10, 0), picture(11, 0));
+    let mut links = Vec::new();
+    for bytes in [&empty, &stale] {
+        let link = publish(&stage.site.catalog, bytes, ".png").await;
+        let subject = stage.subject(&link).await;
+        stage.acted(&stage.moderator, &allow(&[&subject])).await;
+        stage.acted(&stage.moderator, &quarantine(&subject)).await;
+        links.push(restriction(&pool, bytes, "quarantine").await);
+    }
+    sqlx::query(
+        "UPDATE fhost.media_scores SET model = $2, frame_seconds = 4, max_frames = 120,
+             score = 0.1, frames = 1, flagged_ms = '{}', scored_at = clock_timestamp()
+         WHERE digest = $1",
+    )
+    .bind(sha(&stale))
+    .bind(MODEL)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // More than a page of newer files that are not media.
+    for statement in [
+        "CREATE TABLE public.seed AS
+         SELECT sha256(n::text::bytea) AS digest, gen_random_uuid() AS generation
+         FROM generate_series(1, 1001) n",
+        "UPDATE fhost.generations SET lease_until = '2000-01-01'",
+        "INSERT INTO fhost.generations
+             (generation, storage_key, zone, state, owner_token, lease_until, digest, size)
+         SELECT generation, 'private/' || generation, 'ordinary', 'present', generation,
+             clock_timestamp(), digest, 1 FROM seed",
+        "INSERT INTO fhost.payloads (digest, subject_id, size, kind, generation)
+         SELECT digest, gen_random_uuid(), 1, 'binary', generation FROM seed",
+    ] {
+        sql(&pool, statement).await;
+    }
+    // The storage check samples stored files.
+    let keys: Vec<String> = sqlx::query_scalar("SELECT 'private/' || generation FROM public.seed")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for key in keys {
+        std::fs::write(stage.site.dir.path().join("data").join(key), b"x").unwrap();
+    }
+    // This hour's walk, moved within the hour so that the test can run across the turn of one.
+    run(fake.job(&stage.site), JobKind::Nsfw).await;
+    sql(
+        &pool,
+        "UPDATE fhost.jobs SET created_at = clock_timestamp() + interval '1 minute'",
+    )
+    .await;
+
+    for block in &links {
+        stage.acted(&stage.moderator, &restore(block)).await;
+    }
+    queued(&pool, "nsfw").await;
+    let ran = timeout(SLOW, fake.job(&stage.site).run_one()).await;
+    let ran = ran.unwrap().unwrap();
+    assert!(matches!(ran, Ran::Done(JobKind::Nsfw)), "{ran:?}");
+    for bytes in [&empty, &stale] {
+        assert!(row(&pool, "media_scores", bytes, "frame_seconds = 5").await);
+    }
+}
+
+/// The restored file waits for a malware scan, so the `nsfw` job its restore queued finds
+/// nothing: the scans job queues the next.
+#[sqlx::test]
+async fn a_clean_rescan_queues_scoring(pool: PgPool) {
+    let stage = stage(&pool, &[]).await;
+    let fake = Fake::new();
+    let daemon = Daemon::new();
+    policy(&pool, false, nsfw::Mode::Detect).await;
+    let bytes = picture(10, 0);
+    let link = publish(&stage.site.catalog, &bytes, ".png").await;
+    let subject = stage.subject(&link).await;
+    stage.acted(&stage.moderator, &quarantine(&subject)).await;
+    let block = restriction(&pool, &bytes, "quarantine").await;
+    policy(&pool, true, nsfw::Mode::Detect).await;
+    stage.acted(&stage.moderator, &restore(&block)).await;
+    run(fake.job(&stage.site), JobKind::Nsfw).await;
+    assert!(row(&pool, "media_scores", &bytes, "score IS NULL").await);
+
+    let scans = || {
+        let mut job = fake.job(&stage.site);
+        job.catalog = job
+            .catalog
+            .with_scanner(Scanner::new(daemon.socket.clone(), 4000));
+        job
+    };
+    run(scans(), JobKind::Scans).await;
+    assert_eq!(daemon.files(), 1);
+    queued(&pool, "nsfw").await;
+    let ran = timeout(SLOW, fake.job(&stage.site).run_one()).await;
+    let ran = ran.unwrap().unwrap();
+    assert!(matches!(ran, Ran::Done(JobKind::Nsfw)), "{ran:?}");
+    assert!(row(&pool, "media_scores", &bytes, "score IS NOT NULL").await);
+
+    // A pass with nothing to record queues none.
+    run(scans(), JobKind::Scans).await;
+    assert!(
+        !truth(
+            &pool,
+            "EXISTS (SELECT 1 FROM fhost.jobs WHERE kind = 'nsfw')"
+        )
+        .await
+    );
+}
+
+#[sqlx::test]
+async fn a_purge_withdraws_the_allowance(pool: PgPool) {
+    let stage = stage(&pool, &[]).await;
+    policy(&pool, false, nsfw::Mode::Detect).await;
+    let bytes = picture(10, 0);
+    let link = publish(&stage.site.catalog, &bytes, ".png").await;
+    let subject = stage.subject(&link).await;
+    stage.acted(&stage.moderator, &allow(&[&subject])).await;
+    assert!(row(&pool, "media_scores", &bytes, "allowed_at IS NOT NULL").await);
+    let purge = json!({ "type": "purge", "subjects": [subject] });
+    stage.acted(&stage.admin, &purge).await;
+    assert!(row(&pool, "media_scores", &bytes, "allowed_at IS NULL").await);
+}
+
+/// The upload the scorer is busy with may still be refused; the next one is not.
+#[sqlx::test]
+async fn allow_while_an_upload_is_scored(pool: PgPool) {
+    let fake = Fake::new();
+    let socket = fake.socket.to_str().unwrap().to_owned();
+    let stage = stage(&pool, &[("SCAN_NSFW_SCORER_SOCKET", &socket)]).await;
+    policy(&pool, false, nsfw::Mode::Detect).await;
+    let bytes = picture(250, 1);
+    let link = publish(&stage.site.catalog, &bytes, ".png").await;
+    let subject = stage.subject(&link).await;
+    policy(&pool, false, nsfw::Mode::Reject).await;
+    let public = stage.replica.public;
+
+    let sent = bytes.clone();
+    let uploading = tokio::spawn(async move { upload(public, &sent).await });
+    fake.shown().await;
+    stage.acted(&stage.moderator, &allow(&[&subject])).await;
+    fake.go.send(()).unwrap();
+    uploading.await.unwrap();
+    assert_eq!(upload(public, &bytes).await, 200);
+    assert!(blocks(&pool, &bytes).await.is_empty());
 }
 
 /// A preview of `allow` refuses what the apply would: an nsfw block beside a purge's ban.
@@ -925,7 +1076,7 @@ async fn recheck_lets_the_next_upload_be_scanned_afresh(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    scan::apply(&pool, true, 8, None).await.unwrap();
+    policies::apply(&pool, true, 8, None).await.unwrap();
     daemon.answers(EICAR);
     assert_eq!(upload(public, bytes).await, 451);
     assert_eq!(blocks(&pool, bytes).await, ["malware"]);
@@ -960,12 +1111,12 @@ async fn recheck_lets_the_next_upload_be_scanned_afresh(pool: PgPool) {
         stage.refused(&stage.moderator, &recheck(&subject)).await.0,
         403
     );
-    scan::apply(&pool, false, 8, None).await.unwrap();
+    policies::apply(&pool, false, 8, None).await.unwrap();
     assert_eq!(
         stage.refused(&stage.admin, &recheck(&subject)).await,
         (409, "no scanner is configured".to_owned())
     );
-    scan::apply(&pool, true, 8, None).await.unwrap();
+    policies::apply(&pool, true, 8, None).await.unwrap();
 
     // Any other block on the content refuses it.
     stage.acted(&stage.admin, &quarantine(&subject)).await;
@@ -1011,6 +1162,20 @@ async fn recheck_lets_the_next_upload_be_scanned_afresh(pool: PgPool) {
         "UPDATE fhost.generations SET state = 'absent' WHERE state <> 'absent'",
     )
     .await;
+    assert_eq!(blocks(&pool, bytes).await, ["malware"]);
+    assert_eq!(audited(&pool, "malware_recheck").await, 0);
+
+    let impact = previewed(stage.addr(), &stage.admin, &recheck(&subject)).await;
+    let (status, body) = apply(
+        stage.addr(),
+        &stage.moderator,
+        &recheck(&subject),
+        "abuse",
+        &impact,
+        false,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
     assert_eq!(blocks(&pool, bytes).await, ["malware"]);
     assert_eq!(audited(&pool, "malware_recheck").await, 0);
 

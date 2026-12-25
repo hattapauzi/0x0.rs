@@ -2394,9 +2394,9 @@ async fn one_late_picture_does_not_stretch_a_video() {
             "-f",
             "lavfi",
             "-i",
-            "color=c=blue:s=64x48:r=10:d=60.1,drawbox=enable='between(t,30,59.9)':color=red:t=fill",
+            "color=c=blue:s=64x48:r=10:d=60.3,drawbox=enable='between(t,30,60.15)':color=red:t=fill",
             "-vf",
-            "setpts='if(eq(N,600),36000/TB,PTS)'",
+            "setpts='if(eq(N,602),36000/TB,PTS)'",
             "-fps_mode",
             "passthrough",
             "-c:v",
@@ -2407,11 +2407,12 @@ async fn one_late_picture_does_not_stretch_a_video() {
     );
     let found = frames_of("mp4", &mp4, (5, 120), &frames_config(dir.path())).await;
     let found = found.unwrap();
-    // The one long wait counts for ten seconds: fourteen windows over seventy seconds.
-    assert!((15..=16).contains(&found.len()), "{found:?}");
+    // The one long wait counts for ten seconds: fourteen windows of five over seventy seconds,
+    // whose edges fall between pictures, the last two inside the wait. So fifteen are certain.
+    assert_eq!(found.len(), 15, "{found:?}");
     assert_eq!(found.last().unwrap().0, 36_000_000);
     let red = found.iter().filter(|f| f.1[0] > 200).count();
-    assert!(red >= 5, "{found:?}");
+    assert!(red >= 7, "{found:?}");
 }
 
 #[tokio::test]

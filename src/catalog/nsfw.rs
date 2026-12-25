@@ -152,14 +152,15 @@ pub(super) async fn passes_tx(
     .await?)
 }
 
-/// While scoring is on, puts stored media that has no score row where the next run looks
-/// first: the walk of all files reaches an old one only late. The caller holds the digest.
+/// While scoring is on, makes stored media due that has no score row, an empty one or a
+/// score of another sampling: the walk of all files reaches an old one only late. The
+/// caller holds the digest.
 pub(super) async fn note_unscored_tx(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO fhost.media_scores (digest, next_at)
+        "INSERT INTO fhost.media_scores AS s (digest, next_at)
          SELECT $1, clock_timestamp() FROM fhost.payloads p
          JOIN fhost.generations g
              ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'
@@ -168,7 +169,11 @@ pub(super) async fn note_unscored_tx(
              AND (fhost.is_media_content($1, NULL) OR EXISTS (
                  SELECT 1 FROM fhost.links WHERE digest = $1 AND state = 'active'
                      AND fhost.is_media(NULL, extension)))
-         ON CONFLICT DO NOTHING",
+         ON CONFLICT (digest) DO UPDATE SET next_at = excluded.next_at
+         WHERE s.failure IS NULL AND s.next_at IS NULL AND s.allowed_at IS NULL
+             AND (s.score IS NULL OR (s.frame_seconds, s.max_frames) <> (
+                 SELECT frame_seconds, max_frames FROM fhost.nsfw_policies
+                 ORDER BY revision DESC LIMIT 1))",
     )
     .bind(digest.as_slice())
     .execute(&mut **tx)
@@ -372,6 +377,15 @@ enum ScoreFailure {
     Unsupported,
     Limit,
     Storage,
+}
+
+/// Queues the `nsfw` job while scoring is on; the hourly schedule covers for a failure.
+pub(crate) async fn queue_if_on(pool: &PgPool) {
+    if let Ok(Some(policy)) = newest(pool).await
+        && policy.mode != Mode::Off
+    {
+        let _ = jobs::enqueue(pool, JobKind::Nsfw).await;
+    }
 }
 
 impl Catalog {
@@ -816,13 +830,7 @@ impl Catalog {
     /// caller wait. The hourly schedule covers for one that could not be queued.
     pub fn queue_scoring(&self) {
         let pool = self.pool.clone();
-        tokio::spawn(async move {
-            if let Ok(Some(policy)) = newest(&pool).await
-                && policy.mode != Mode::Off
-            {
-                let _ = jobs::enqueue(&pool, JobKind::Nsfw).await;
-            }
-        });
+        tokio::spawn(async move { queue_if_on(&pool).await });
     }
 
     /// Whether an `nsfw` job has still to read every page of the newest-first list: none

@@ -204,7 +204,15 @@ impl Maintenance {
             }
             JobKind::Reclaim => self.reclaim(&lease, started + budget).await,
             JobKind::Purges => self.purges(&lease, started + budget).await,
-            JobKind::Scans => self.scans(&lease, started + budget).await,
+            JobKind::Scans => {
+                let mut recorded = false;
+                let end = self.scans(&lease, started + budget, &mut recorded).await;
+                // What a result has just cleared may be media that waited for it.
+                if recorded {
+                    nsfw::queue_if_on(&self.pool).await;
+                }
+                end
+            }
             JobKind::Nsfw => self.scores(&lease, started + budget).await,
         };
         let failure = match end {
@@ -422,7 +430,12 @@ impl Maintenance {
     /// Scans the stored files that are due, one at a time: files never scanned first, then
     /// the oldest results, then retries. Every file taken up leaves that list, or ends the
     /// run, or is passed by the cursor, so none can hold back the others.
-    async fn scans(&self, lease: &Lease, until: Instant) -> Result<End, JobError> {
+    async fn scans(
+        &self,
+        lease: &Lease,
+        until: Instant,
+        recorded: &mut bool,
+    ) -> Result<End, JobError> {
         let unavailable = |_| JobError::Unavailable;
         let Some(policy) = self.catalog.policy().await.map_err(unavailable)? else {
             return Ok(End::Done);
@@ -447,7 +460,6 @@ impl Maintenance {
             stop: &self.stop,
         };
         let mut attempted = false;
-        let mut verdicts = false;
         let mut streak = 0;
         for phase in DuePhase::ALL {
             let mut after = None;
@@ -462,7 +474,7 @@ impl Maintenance {
                         return Ok(End::Stopped);
                     }
                     if attempted && Instant::now() >= until {
-                        if verdicts {
+                        if *recorded {
                             lease.progressed().await?;
                         }
                         return Ok(End::Again);
@@ -472,7 +484,7 @@ impl Maintenance {
                         // this needs a commit of its own.
                         Rescan::Skipped => lease.renew().await?,
                         Rescan::Recorded => {
-                            verdicts = true;
+                            *recorded = true;
                             streak = 0;
                         }
                         // Broken files that are tried again say nothing about the rest.
