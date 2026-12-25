@@ -22,7 +22,7 @@ use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::Subscriber
 use zeroize::Zeroize;
 
 use zero_host::{
-    catalog::{Policy, attribution, scan},
+    catalog::{Policy, attribution, nsfw as scoring, scan},
     csv::CsvCache,
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
@@ -381,6 +381,42 @@ async fn run_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitC
     code
 }
 
+fn describe_nsfw(policy: scoring::Policy) -> String {
+    format!(
+        "nsfw revision {}: {}, threshold {}, a frame every {} seconds, at most {} frames, \
+         files up to {} bytes\n",
+        policy.revision,
+        policy.mode.as_str(),
+        policy.threshold,
+        policy.sampling.seconds,
+        policy.sampling.max_frames,
+        policy.max_bytes,
+    )
+}
+
+/// The NSFW line of `policy status`, and whether nothing needs attention.
+fn nsfw_status(coverage: Option<scoring::Coverage>) -> (String, bool) {
+    let Some(found) = coverage else {
+        return ("nsfw=off\n".into(), true);
+    };
+    let line = format!(
+        "nsfw={} scored={} flagged={} allowed={} never_scored={} not_checkable={} failing={} \
+         blocked={}\n",
+        found.policy.mode.as_str(),
+        found.scored,
+        found.flagged,
+        found.allowed,
+        found.never_scored,
+        found.not_checkable,
+        found.failing,
+        found.blocked,
+    );
+    // Where only scored media is published, a stored file that cannot be scored needs
+    // someone to look at it.
+    let unchecked = found.policy.mode == scoring::Mode::Reject && found.not_checkable > 0;
+    (line, found.failing == 0 && !found.late && !unchecked)
+}
+
 fn describe(policy: Policy) -> String {
     format!(
         "revision {}: virus {}, rescan every {} days\n",
@@ -398,21 +434,32 @@ async fn run_policy_apply(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) ->
             return ExitCode::from(2);
         }
     };
+    let nsfw = match Settings::load_nsfw_policy(cli, &lookup) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
     let pool = match database_only(cli, lookup).await {
         Ok(pool) => pool,
         Err(code) => return code,
     };
-    let applied = scan::apply(&pool, virus, rescan_days).await;
+    let applied = scan::apply(&pool, virus, rescan_days, Some(&nsfw)).await;
     // The hourly schedule covers for a job that could not be queued now.
-    if matches!(applied, Ok(Some(_))) && jobs::enqueue(&pool, JobKind::Scans).await.is_err() {
+    if matches!(applied, Ok((Some(_), _))) && jobs::enqueue(&pool, JobKind::Scans).await.is_err() {
         eprintln!("policy: the scans job was not queued");
     }
     pool.close().await;
-    let Ok(applied) = applied else {
+    let Ok((scan, nsfw)) = applied else {
         eprintln!("policy: apply failed");
         return ExitCode::from(1);
     };
-    let line = applied.map_or_else(|| "unchanged\n".into(), describe);
+    let mut line = scan.map(describe).unwrap_or_default();
+    line += &nsfw.map(describe_nsfw).unwrap_or_default();
+    if line.is_empty() {
+        line = "unchanged\n".into();
+    }
     // Not println!: a closed stdout must not turn into a panic.
     let _ = io::Write::write_all(&mut io::stdout(), line.as_bytes());
     ExitCode::SUCCESS
@@ -439,17 +486,19 @@ async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -
         Ok(pool) => pool,
         Err(code) => return code,
     };
-    let coverage = scan::coverage(&pool).await;
+    let coverage = tokio::try_join!(scan::coverage(&pool), scoring::coverage(&pool));
     pool.close().await;
-    let Ok(coverage) = coverage else {
+    let Ok((coverage, scores)) = coverage else {
         eprintln!("policy: status failed");
         return ExitCode::from(1);
     };
+    let (nsfw_line, nsfw_healthy) = nsfw_status(scores);
     let (text, healthy) = match coverage {
         None => ("scanning was never configured\n".into(), false),
         Some(found) => (
             format!(
-                "{}clean={} never_scanned={} overdue={} too_large={} failing={} infected={}\n",
+                "{}clean={} never_scanned={} overdue={} too_large={} failing={} infected={}\n\
+                 {nsfw_line}",
                 describe(found.policy),
                 found.clean,
                 found.never_scanned,
@@ -459,7 +508,7 @@ async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -
                 found.infected,
             ),
             // Nothing is owed while scanning is off: failures from before only count.
-            !found.policy.virus || (found.failing == 0 && !found.late),
+            (!found.policy.virus || (found.failing == 0 && !found.late)) && nsfw_healthy,
         ),
     };
     // Not println!: a closed stdout must not turn into a panic.

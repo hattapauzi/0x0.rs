@@ -5,6 +5,7 @@ mod ingest;
 mod inspect;
 mod links;
 pub mod moderation;
+pub mod nsfw;
 mod publish;
 pub mod purge;
 mod read;

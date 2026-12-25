@@ -10,7 +10,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
-use zero_host::jobs::{EXPIRED_LINK_DAYS, JobKind};
+use zero_host::{
+    catalog::nsfw,
+    jobs::{EXPIRED_LINK_DAYS, JobKind},
+    media::Sampling,
+};
 
 mod access;
 mod public;
@@ -121,7 +125,7 @@ pub enum Command {
         #[command(subcommand)]
         command: MaintenanceCommand,
     },
-    /// The malware scanning rule of every server; needs only the database.
+    /// The scanning rules of every server; needs only the database.
     Policy {
         #[command(subcommand)]
         command: PolicyCommand,
@@ -245,12 +249,12 @@ pub enum MaintenanceCommand {
 
 #[derive(Subcommand)]
 pub enum PolicyCommand {
-    /// Store the rule that SCAN_VIRUS and SCAN_RESCAN_DAYS describe.
+    /// Store the rules that SCAN_VIRUS, SCAN_RESCAN_DAYS and SCAN_NSFW* describe.
     Apply,
-    /// Show the rule and what it covers of every stored file; exit 1 if scans fail or lag
-    /// by more than a day, or no rule exists.
+    /// Show the rules and what they cover of every stored file; exit 1 if scans or scores
+    /// fail or lag by more than a day, or no rule exists.
     Status,
-    /// Let the scans job try again every file that failed, those too large included.
+    /// Let every failed scan and score be tried again, those of files too large included.
     Retry,
 }
 
@@ -544,6 +548,11 @@ struct ScanFileConfig {
     rescan_days: Option<u32>,
     nsfw_score_seconds: Option<u32>,
     nsfw_decode_seconds: Option<u32>,
+    nsfw: Option<String>,
+    nsfw_threshold: Option<f32>,
+    nsfw_frame_seconds: Option<u32>,
+    nsfw_max_frames: Option<u32>,
+    nsfw_max_bytes: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -626,6 +635,67 @@ impl Settings {
             return Err(ConfigError(DAYS));
         }
         Ok((virus, days as i32))
+    }
+
+    /// The NSFW policy `policy apply` stores; its revision is assigned then.
+    pub fn load_nsfw_policy(
+        cli: &Cli,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<nsfw::Policy, ConfigError> {
+        const MODE: &str = "scan: SCAN_NSFW or [scan].nsfw must be off, detect or reject";
+        const THRESHOLD: &str =
+            "scan: SCAN_NSFW_THRESHOLD or [scan].nsfw_threshold must be between 0.01 and 1";
+        const SECONDS: &str =
+            "scan: SCAN_NSFW_FRAME_SECONDS or [scan].nsfw_frame_seconds must be between 1 and 600";
+        const FRAMES: &str =
+            "scan: SCAN_NSFW_MAX_FRAMES or [scan].nsfw_max_frames must be between 1 and 600";
+        const BYTES: &str =
+            "scan: SCAN_NSFW_MAX_BYTES or [scan].nsfw_max_bytes must be a positive integer";
+        let file = Self::read_file_config(cli)?.scan;
+        let mode = match lookup("SCAN_NSFW").or(file.nsfw).as_deref() {
+            None | Some("off") => nsfw::Mode::Off,
+            Some("detect") => nsfw::Mode::Detect,
+            Some("reject") => nsfw::Mode::Reject,
+            Some(_) => return Err(ConfigError(MODE)),
+        };
+        let threshold = match lookup("SCAN_NSFW_THRESHOLD") {
+            Some(raw) => raw.parse().map_err(|_| ConfigError(THRESHOLD))?,
+            None => file.nsfw_threshold.unwrap_or(0.8),
+        };
+        // NaN is in no range.
+        if !(0.01..=1.0).contains(&threshold) {
+            return Err(ConfigError(THRESHOLD));
+        }
+        let count = |name, file, default, guidance| {
+            let value = access::number(None, lookup(name), file, default, guidance)?;
+            if !(1..=600).contains(&value) {
+                return Err(ConfigError(guidance));
+            }
+            Ok(value)
+        };
+        let sampling = Sampling {
+            seconds: count(
+                "SCAN_NSFW_FRAME_SECONDS",
+                file.nsfw_frame_seconds,
+                5,
+                SECONDS,
+            )?,
+            max_frames: count("SCAN_NSFW_MAX_FRAMES", file.nsfw_max_frames, 120, FRAMES)?,
+        };
+        let max_bytes = match lookup("SCAN_NSFW_MAX_BYTES") {
+            Some(raw) => public::parse_u64(&raw, BYTES)?,
+            None => file.nsfw_max_bytes.unwrap_or(96 << 20),
+        };
+        if max_bytes == 0 || max_bytes > i64::MAX as u64 {
+            return Err(ConfigError(BYTES));
+        }
+        Ok(nsfw::Policy {
+            revision: 0,
+            mode,
+            threshold,
+            sampling,
+            max_bytes,
+        })
     }
 
     pub fn load(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {

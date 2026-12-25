@@ -971,7 +971,7 @@ async fn status_counts(pool: PgPool) {
     apply(&pool, &OFF).await;
     apply(&pool, &REQUIRED).await;
     let head = "revision 2: virus required, rescan every 7 days\n";
-    let counts = |line: &str| format!("{head}{line}\n");
+    let counts = |line: &str| format!("{head}{line}\nnsfw=off\n");
     assert_eq!(
         status(&pool).await,
         (
@@ -1024,14 +1024,14 @@ async fn status_counts(pool: PgPool) {
         (
             Some(0),
             "revision 3: virus off, rescan every 7 days\n\
-             clean=4 never_scanned=6 overdue=0 too_large=1 failing=0 infected=2\n"
+             clean=4 never_scanned=6 overdue=0 too_large=1 failing=0 infected=2\nnsfw=off\n"
                 .to_owned()
         )
     );
     // Failures from before do not fail the command while scanning is off; they still show.
     scanned(&pool, "outage", "failure", "'scanner'").await;
     scanned(&pool, "storage", "failure", "'storage'").await;
-    let counted = "never_scanned=4 overdue=0 too_large=1 failing=2 infected=2\n";
+    let counted = "never_scanned=4 overdue=0 too_large=1 failing=2 infected=2\nnsfw=off\n";
     let (code, stdout) = status(&pool).await;
     assert_eq!(code, Some(0), "{stdout}");
     assert!(stdout.ends_with(counted), "{stdout}");

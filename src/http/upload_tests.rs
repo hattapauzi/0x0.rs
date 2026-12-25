@@ -1042,7 +1042,7 @@ async fn a_waiting_upload_keeps_its_slot(pool: PgPool) {
         }
     });
     let scanner = zero_host::scan::Scanner::new(socket, 1024);
-    zero_host::catalog::scan::apply(&pool, true, 7)
+    zero_host::catalog::scan::apply(&pool, true, 7, None)
         .await
         .unwrap();
     let staged = state

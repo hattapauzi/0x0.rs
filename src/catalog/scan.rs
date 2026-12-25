@@ -14,7 +14,8 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    Catalog, Error, ModerationError, Pace, Staged, moderation::Verification, publish::lock_digest,
+    Catalog, Error, ModerationError, Pace, Staged, moderation::Verification, nsfw,
+    publish::lock_digest,
 };
 use crate::{
     jobs::{self, Failure, JobError, JobKind, Lease},
@@ -44,7 +45,7 @@ const INFECTED_HOLD_DAYS: i32 = 30;
 const RENEW: Duration = Duration::from_secs(5);
 /// A file that could not be scanned waits this long, twice as long after each further
 /// failure, and never more than a day.
-const FIRST_RETRY_SECONDS: f64 = 300.0;
+pub(super) const FIRST_RETRY_SECONDS: f64 = 300.0;
 
 /// Why a staged upload may not be published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +202,8 @@ fn unavailable<E>(_: E) -> ScanGate {
 }
 
 /// Held shared by whatever publishes and exclusively by [`apply`]. `fhost.require_scan`
-/// (migration 0017) takes the same number for servers that do not.
+/// (migration 0017) and `fhost.require_score` (0019) take the same number for servers that
+/// do not.
 const SCAN_POLICY_LOCK: i64 = 7_418_293_105_912_350;
 
 /// The newest row of `fhost.scan_policies`.
@@ -804,7 +806,7 @@ async fn set_lease_tx(
 /// Of the files in `list`, a query of one page of them: which to scan. `FILE` says whether
 /// the content is still stored and may be read.
 const FILE: &str = "g.generation IS NOT NULL AND NOT p.blocked AND NOT p.purge_pending";
-const STORED: &str = "LEFT JOIN fhost.generations g
+pub(super) const STORED: &str = "LEFT JOIN fhost.generations g
      ON g.generation = p.generation AND g.digest = p.digest AND g.state = 'present'";
 
 /// The page size is written into the text: a plan made without knowing it can read every
@@ -1119,8 +1121,9 @@ pub async fn retry(pool: &PgPool) -> Result<u64, Error> {
     .bind(&failed)
     .execute(&mut *tx)
     .await?;
+    let scores = nsfw::retry_tx(&mut tx).await?;
     tx.commit().await?;
-    Ok(due.rows_affected())
+    Ok(due.rows_affected() + scores)
 }
 
 /// The policy, which cannot change until this transaction ends. Take it before any digest.
@@ -1134,28 +1137,41 @@ pub(super) async fn lock_policy_tx(
     newest(&mut **tx).await
 }
 
-/// Makes this the policy of every server, or returns `None` because it already is.
-/// Waits for links being published under the one before.
-pub async fn apply(pool: &PgPool, virus: bool, rescan_days: i32) -> Result<Option<Policy>, Error> {
+/// Makes these the policies of every server, in one transaction; each comes back only if
+/// it changed. Without `nsfw` that policy stays. Waits for links being published under the
+/// ones before.
+pub async fn apply(
+    pool: &PgPool,
+    virus: bool,
+    rescan_days: i32,
+    nsfw: Option<&nsfw::Policy>,
+) -> Result<(Option<Policy>, Option<nsfw::Policy>), Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SCAN_POLICY_LOCK)
         .execute(&mut *tx)
         .await?;
     let current = newest(&mut *tx).await?;
-    if current.is_some_and(|policy| (policy.virus, policy.rescan_days) == (virus, rescan_days)) {
-        return Ok(None);
-    }
-    let policy = sqlx::query_as(
-        "INSERT INTO fhost.scan_policies (virus, rescan_days) VALUES ($1, $2)
-         RETURNING revision, virus, rescan_days",
-    )
-    .bind(virus)
-    .bind(rescan_days)
-    .fetch_one(&mut *tx)
-    .await?;
+    let unchanged =
+        current.is_some_and(|policy| (policy.virus, policy.rescan_days) == (virus, rescan_days));
+    let scan = if unchanged {
+        None
+    } else {
+        sqlx::query_as(
+            "INSERT INTO fhost.scan_policies (virus, rescan_days) VALUES ($1, $2)
+             RETURNING revision, virus, rescan_days",
+        )
+        .bind(virus)
+        .bind(rescan_days)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
+    let nsfw = match nsfw {
+        Some(rule) => nsfw::apply_tx(&mut tx, rule).await?,
+        None => None,
+    };
     tx.commit().await?;
-    Ok(Some(policy))
+    Ok((scan, nsfw))
 }
 
 /// One statement, so one snapshot and one reading of the clock. `None`: never configured.
