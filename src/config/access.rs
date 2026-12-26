@@ -1,16 +1,99 @@
-use std::{fmt, net::IpAddr, str::FromStr};
+use std::{
+    fmt,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
+use zero_host::media::sandbox::SandboxConfig;
 
 use super::{
-    Cli, ConfigError,
-    public::{HostKind, parse_bool, parse_origin},
+    Cli, ConfigError, load_socket,
+    public::{HostKind, parse_bool, parse_origin, parse_u64},
 };
 
 pub const DEFAULT_ATTRIBUTION_DAYS: u32 = 7;
 const MAX_ATTRIBUTION_DAYS: u32 = 3650;
 const MAX_LOGIN_WINDOW_MINUTES: u32 = 1440;
+const DEFAULT_PREVIEW_MAX_BYTES: u64 = 96 * 1024 * 1024;
+
+/// Staff preview concurrency, limits, and optional isolated video sidecar socket.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreviewSettings {
+    pub previews: u32,
+    pub seconds: u32,
+    pub pictures: u32,
+    pub text_bytes: u32,
+    pub max_bytes: u64,
+    pub socket: Option<PathBuf>,
+}
+
+/// The sidecar socket path stays out of diagnostics.
+impl fmt::Debug for PreviewSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewSettings")
+            .field("previews", &self.previews)
+            .field("seconds", &self.seconds)
+            .field("pictures", &self.pictures)
+            .field("text_bytes", &self.text_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .field("socket", &self.socket.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            previews: 2,
+            seconds: 120,
+            pictures: 6,
+            text_bytes: 65_536,
+            max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
+            socket: None,
+        }
+    }
+}
+
+impl PreviewSettings {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.previews > 8 {
+            return Err(ConfigError("access: previews must be between 0 and 8"));
+        }
+        if !(5..=600).contains(&self.seconds) {
+            return Err(ConfigError(
+                "access: preview_seconds must be between 5 and 600",
+            ));
+        }
+        if !(1..=12).contains(&self.pictures) {
+            return Err(ConfigError(
+                "access: preview_pictures must be between 1 and 12",
+            ));
+        }
+        if !(1024..=1_048_576).contains(&self.text_bytes) {
+            return Err(ConfigError(
+                "access: preview_text_bytes must be between 1024 and 1048576",
+            ));
+        }
+        if self.max_bytes == 0 || self.max_bytes > i64::MAX as u64 {
+            return Err(ConfigError(
+                "access: preview_max_bytes must be between 1 and 9223372036854775807",
+            ));
+        }
+        if let Some(socket) = &self.socket {
+            let raw = socket.to_str().unwrap_or("");
+            if raw.is_empty() || raw.chars().any(char::is_control) {
+                return Err(ConfigError(
+                    "access: preview_socket must be a non-empty valid path",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 const STAFF_ORIGIN_GUIDANCE: &str = "access: staff_origin must be a normalized HTTP(S) origin without path, query, fragment, userinfo, or controls";
 const PROXIES_GUIDANCE: &str = "access: trusted_proxies must list IP addresses or CIDR networks without host bits, separated by commas";
@@ -31,6 +114,7 @@ pub struct AccessSettings {
     pub costly_jobs_per_client: u32,
     pub uploads_global: u32,
     pub costly_jobs_global: u32,
+    pub preview: PreviewSettings,
 }
 
 /// Addresses and the private origin stay out of diagnostics.
@@ -50,6 +134,7 @@ impl fmt::Debug for AccessSettings {
             .field("costly_jobs_per_client", &self.costly_jobs_per_client)
             .field("uploads_global", &self.uploads_global)
             .field("costly_jobs_global", &self.costly_jobs_global)
+            .field("preview", &self.preview)
             .finish()
     }
 }
@@ -70,6 +155,7 @@ impl Default for AccessSettings {
             costly_jobs_per_client: 2,
             uploads_global: 64,
             costly_jobs_global: 8,
+            preview: PreviewSettings::default(),
         }
     }
 }
@@ -90,6 +176,12 @@ pub(super) struct AccessFileConfig {
     costly_jobs_per_client: Option<u32>,
     uploads_global: Option<u32>,
     costly_jobs_global: Option<u32>,
+    previews: Option<u32>,
+    preview_seconds: Option<u32>,
+    preview_pictures: Option<u32>,
+    preview_text_bytes: Option<u32>,
+    preview_max_bytes: Option<u64>,
+    preview_socket: Option<String>,
 }
 
 impl AccessSettings {
@@ -150,7 +242,20 @@ impl AccessSettings {
                 "access: global concurrency limits must be at least the per-client limits",
             ));
         }
+        self.preview.validate()?;
         Ok(())
+    }
+
+    /// Preview sandbox configuration, independent of NSFW scoring.
+    pub fn preview_sandbox(&self, scratch_dir: &Path) -> SandboxConfig {
+        SandboxConfig {
+            frames_timeout: Duration::from_secs(u64::from(self.preview.seconds)),
+            ..SandboxConfig::with_socket_and_scratch(
+                self.preview.socket.clone(),
+                self.preview.max_bytes,
+                scratch_dir.to_path_buf(),
+            )
+        }
     }
 
     /// One client must be able to upload at least one maximum-size file per hour.
@@ -213,6 +318,7 @@ pub(super) fn load_access(
     max_upload_size: u64,
 ) -> Result<AccessSettings, ConfigError> {
     let defaults = AccessSettings::default();
+    let preview = load_preview(cli, &file, &defaults.preview, &lookup)?;
     let attribution_days = load_attribution_days(cli, &file, lookup)?;
     let raw_proxies = cli
         .access_trusted_proxies
@@ -303,10 +409,76 @@ pub(super) fn load_access(
             defaults.costly_jobs_global,
             "access: costly_jobs_global must be a positive integer",
         )?,
+        preview,
     };
     settings.validate(public_origin)?;
     settings.validate_upload_budget(max_upload_size)?;
     Ok(settings)
+}
+
+fn load_preview(
+    cli: &Cli,
+    file: &AccessFileConfig,
+    defaults: &PreviewSettings,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<PreviewSettings, ConfigError> {
+    let previews = number(
+        cli.access_previews,
+        lookup("ACCESS_PREVIEWS"),
+        file.previews,
+        defaults.previews,
+        "access: previews must be between 0 and 8",
+    )?;
+    let seconds = number(
+        cli.access_preview_seconds,
+        lookup("ACCESS_PREVIEW_SECONDS"),
+        file.preview_seconds,
+        defaults.seconds,
+        "access: preview_seconds must be between 5 and 600",
+    )?;
+    let pictures = number(
+        cli.access_preview_pictures,
+        lookup("ACCESS_PREVIEW_PICTURES"),
+        file.preview_pictures,
+        defaults.pictures,
+        "access: preview_pictures must be between 1 and 12",
+    )?;
+    let text_bytes = number(
+        cli.access_preview_text_bytes,
+        lookup("ACCESS_PREVIEW_TEXT_BYTES"),
+        file.preview_text_bytes,
+        defaults.text_bytes,
+        "access: preview_text_bytes must be between 1024 and 1048576",
+    )?;
+    let max_bytes = match (
+        cli.access_preview_max_bytes,
+        lookup("ACCESS_PREVIEW_MAX_BYTES"),
+        file.preview_max_bytes,
+    ) {
+        (Some(value), _, _) => value,
+        (None, Some(raw), _) => parse_u64(
+            &raw,
+            "access: preview_max_bytes must be between 1 and 9223372036854775807",
+        )?,
+        (None, None, Some(value)) => value,
+        (None, None, None) => defaults.max_bytes,
+    };
+    let socket = load_socket(
+        cli.access_preview_socket.clone(),
+        lookup("ACCESS_PREVIEW_SOCKET"),
+        file.preview_socket.clone(),
+        "access: preview_socket must be a non-empty valid path",
+    )?;
+    let preview = PreviewSettings {
+        previews,
+        seconds,
+        pictures,
+        text_bytes,
+        max_bytes,
+        socket,
+    };
+    preview.validate()?;
+    Ok(preview)
 }
 
 pub(super) fn number<T: FromStr>(
@@ -661,5 +833,114 @@ mod tests {
         };
         assert!(staff("http://localhost:8082").is_ok());
         assert!(staff("http://127.0.0.1:8082").is_err());
+    }
+
+    #[test]
+    fn preview_settings_defaults_ranges_precedence_and_sandbox() {
+        let (_dir, path) = config("");
+        let defaults = load(&path, &[], &[]).unwrap();
+        let preview = &defaults.access.preview;
+        assert_eq!(preview.previews, 2);
+        assert_eq!(preview.seconds, 120);
+        assert_eq!(preview.pictures, 6);
+        assert_eq!(preview.text_bytes, 65536);
+        assert_eq!(preview.max_bytes, 96 * 1024 * 1024);
+        assert_eq!(preview.socket, None);
+
+        // Independent of scorer / SCAN_NSFW.
+        let sandbox = defaults.preview_sandbox();
+        assert!(defaults.scoring().is_none());
+        assert_eq!(sandbox.socket, None);
+        assert_eq!(sandbox.max_input_bytes, 96 * 1024 * 1024);
+        assert_eq!(sandbox.frames_timeout, std::time::Duration::from_secs(120));
+        assert_eq!(sandbox.scratch_dir, defaults.public.scratch_dir());
+
+        // TOML < env < CLI precedence.
+        let (_dir, toml_path) = config(
+            "[access]\npreviews = 4\npreview_seconds = 60\npreview_pictures = 3\npreview_text_bytes = 4096\npreview_max_bytes = 2048\npreview_socket = \"/run/toml.sock\"\n",
+        );
+        let from_toml = load(&toml_path, &[], &[]).unwrap();
+        assert_eq!(from_toml.access.preview.previews, 4);
+        assert_eq!(from_toml.access.preview.seconds, 60);
+        assert_eq!(from_toml.access.preview.pictures, 3);
+        assert_eq!(from_toml.access.preview.text_bytes, 4096);
+        assert_eq!(from_toml.access.preview.max_bytes, 2048);
+        assert_eq!(
+            from_toml.access.preview.socket.as_deref(),
+            Some(Path::new("/run/toml.sock"))
+        );
+        let shown = format!("{:?}", from_toml.access);
+        assert!(!shown.contains("/run/toml.sock"), "{shown}");
+
+        let env = [
+            ("ACCESS_PREVIEWS", "0"),
+            ("ACCESS_PREVIEW_SECONDS", "300"),
+            ("ACCESS_PREVIEW_PICTURES", "12"),
+            ("ACCESS_PREVIEW_TEXT_BYTES", "1048576"),
+            ("ACCESS_PREVIEW_MAX_BYTES", "4096"),
+            ("ACCESS_PREVIEW_SOCKET", "/run/env.sock"),
+        ];
+        let from_env = load(&toml_path, &[], &env).unwrap();
+        assert_eq!(from_env.access.preview.previews, 0);
+        assert_eq!(from_env.access.preview.seconds, 300);
+        assert_eq!(from_env.access.preview.pictures, 12);
+        assert_eq!(from_env.access.preview.text_bytes, 1048576);
+        assert_eq!(from_env.access.preview.max_bytes, 4096);
+        assert_eq!(
+            from_env.preview_sandbox().socket.as_deref(),
+            Some(Path::new("/run/env.sock"))
+        );
+        assert_eq!(from_env.preview_sandbox().max_input_bytes, 4096);
+        assert_eq!(
+            from_env.preview_sandbox().frames_timeout,
+            std::time::Duration::from_secs(300)
+        );
+
+        let from_cli = load(
+            &toml_path,
+            &[
+                "--access-previews",
+                "8",
+                "--access-preview-seconds",
+                "5",
+                "--access-preview-pictures",
+                "1",
+                "--access-preview-text-bytes",
+                "1024",
+                "--access-preview-max-bytes",
+                "1",
+                "--access-preview-socket",
+                "/run/cli.sock",
+            ],
+            &env,
+        )
+        .unwrap();
+        assert_eq!(from_cli.access.preview.previews, 8);
+        assert_eq!(from_cli.access.preview.seconds, 5);
+        assert_eq!(from_cli.access.preview.pictures, 1);
+        assert_eq!(from_cli.access.preview.text_bytes, 1024);
+        assert_eq!(from_cli.access.preview.max_bytes, 1);
+        assert_eq!(
+            from_cli.access.preview.socket.as_deref(),
+            Some(Path::new("/run/cli.sock"))
+        );
+
+        // Out-of-range and empty/invalid rejections.
+        for (key, bad) in [
+            ("ACCESS_PREVIEWS", ""),
+            ("ACCESS_PREVIEWS", "9"),
+            ("ACCESS_PREVIEW_SECONDS", "4"),
+            ("ACCESS_PREVIEW_SECONDS", "601"),
+            ("ACCESS_PREVIEW_PICTURES", "0"),
+            ("ACCESS_PREVIEW_PICTURES", "13"),
+            ("ACCESS_PREVIEW_TEXT_BYTES", "1023"),
+            ("ACCESS_PREVIEW_TEXT_BYTES", "1048577"),
+            ("ACCESS_PREVIEW_MAX_BYTES", "0"),
+            ("ACCESS_PREVIEW_MAX_BYTES", ""),
+            ("ACCESS_PREVIEW_SOCKET", ""),
+            ("ACCESS_PREVIEW_SOCKET", "/run/bad\nsock"),
+        ] {
+            assert!(load(&path, &[], &[(key, bad)]).is_err(), "{key}={bad:?}");
+        }
     }
 }

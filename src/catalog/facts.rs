@@ -77,7 +77,7 @@ pub(super) struct EncodedFacts<'a> {
     media_duration_ms: Option<i64>,
 }
 
-pub(super) struct DbFacts {
+pub(crate) struct DbFacts {
     pub revision: Option<i32>,
     pub byte_kind: Option<String>,
     pub byte_class: Option<String>,
@@ -180,7 +180,7 @@ fn parse_byte_kind(value: &str) -> Result<ByteKind, Error> {
     }
 }
 
-pub(super) fn decode_facts(coarse_kind: Option<&str>, db: DbFacts) -> Result<FileFacts, Error> {
+pub(crate) fn decode_facts(coarse_kind: Option<&str>, db: DbFacts) -> Result<FileFacts, Error> {
     let Some(revision) = db.revision else {
         let kind = parse_byte_kind(coarse_kind.ok_or(Error::Integrity)?)?;
         return Ok(FileFacts::legacy(kind));

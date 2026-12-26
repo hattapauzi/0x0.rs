@@ -7,6 +7,7 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+pub(crate) use super::facts::{DbFacts as PreviewDbFacts, decode_facts as decode_preview_facts};
 use super::{
     Catalog, Error, Link, Staged,
     facts::{DbFacts, FileFacts, decode_facts},
@@ -162,6 +163,21 @@ impl Catalog {
     pub async fn open(&self, path: &str, span: Option<Range<u64>>) -> Result<Opened, Error> {
         let current = self.resolve(path).await?;
         self.open_authorized(current, span).await
+    }
+
+    /// Stream a byte span from a known generation without resolving a public link.
+    pub async fn open_generation(
+        &self,
+        generation: Uuid,
+        span: Range<u64>,
+    ) -> Result<ByteStream, Error> {
+        if span.is_empty() {
+            return Err(Error::Unsatisfiable { size: 0 });
+        }
+        self.store
+            .range(generation, span)
+            .await
+            .map_err(map_authorized_store_error)
     }
 
     /// Stream verified bytes from an owned, still-leased staged upload.

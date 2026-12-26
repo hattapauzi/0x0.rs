@@ -20,7 +20,7 @@ use zero_host::{
 mod access;
 mod public;
 
-pub use access::AccessSettings;
+pub use access::{AccessSettings, PreviewSettings};
 pub use public::PublicSettings;
 #[cfg(test)]
 pub use public::StorageSettings;
@@ -110,6 +110,18 @@ pub struct Cli {
     access_uploads_global: Option<u32>,
     #[arg(long, global = true)]
     access_costly_jobs_global: Option<u32>,
+    #[arg(long, global = true)]
+    access_previews: Option<u32>,
+    #[arg(long, global = true)]
+    access_preview_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    access_preview_pictures: Option<u32>,
+    #[arg(long, global = true)]
+    access_preview_text_bytes: Option<u32>,
+    #[arg(long, global = true)]
+    access_preview_max_bytes: Option<u64>,
+    #[arg(long, global = true)]
+    access_preview_socket: Option<String>,
     #[arg(long, global = true)]
     maintenance_expired_link_days: Option<u32>,
     #[command(subcommand)]
@@ -553,6 +565,12 @@ impl Settings {
             )
         };
         Some((Scorer::new(socket, self.scan_nsfw_per_frame), frames))
+    }
+
+    /// Sandbox configuration for staff previews, independent of NSFW scoring.
+    #[allow(dead_code)]
+    pub fn preview_sandbox(&self) -> SandboxConfig {
+        self.access.preview_sandbox(self.public.scratch_dir())
     }
 }
 

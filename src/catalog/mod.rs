@@ -25,6 +25,7 @@ pub use publish::{ByteKind, CanonicalName, Link};
 pub use purge::{ConfirmedPurge, PurgeRecord, PurgeStatus};
 pub(crate) use purge::{Pace, Stop};
 pub use read::{Opened, Resolved};
+pub(crate) use read::{PreviewDbFacts, decode_preview_facts};
 pub(crate) use scan::{DuePhase, Rescan};
 pub use scan::{Policy, ScanGate};
 

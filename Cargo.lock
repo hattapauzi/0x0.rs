@@ -3986,6 +3986,7 @@ dependencies = [
  "argon2",
  "askama",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "crossterm",

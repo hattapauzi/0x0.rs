@@ -33,11 +33,11 @@ use zero_host::{
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
     scan::Scanner,
-    staff::Staff,
+    staff::{Staff, preview::Previews},
 };
 
 use crate::{
-    config::{AccessSettings, PublicSettings},
+    config::{AccessSettings, PreviewSettings, PublicSettings},
     db,
 };
 
@@ -249,6 +249,13 @@ pub async fn serve(
     let staff_state = match state.access.staff_origin.as_deref() {
         Some(origin) => {
             let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
+            let preview: &PreviewSettings = &state.access.preview;
+            let previews = Previews::new(
+                preview.previews as usize,
+                preview.pictures as usize,
+                preview.text_bytes as usize,
+                state.access.preview_sandbox(state.settings.scratch_dir()),
+            );
             let built = staff::StaffState::new(
                 staff_service,
                 state.catalog.clone(),
@@ -260,6 +267,7 @@ pub async fn serve(
                 trusted,
                 origin,
                 state.access.attribution_days,
+                previews,
             )
             .map_err(|_| {
                 tracing::error!("invalid staff_origin");
@@ -674,6 +682,12 @@ mod tests {
             zero_host::catalog::Limits::default(),
         )
         .unwrap();
+        let previews = Previews::new(
+            access.preview.previews as usize,
+            access.preview.pictures as usize,
+            access.preview.text_bytes as usize,
+            access.preview_sandbox(root.path()),
+        );
         let staff_state = staff::StaffState::new(
             staff_service,
             catalog,
@@ -685,6 +699,7 @@ mod tests {
             access.trusted_proxies.as_slice().into(),
             access.staff_origin.as_deref().unwrap(),
             access.attribution_days,
+            previews,
         )
         .unwrap();
 

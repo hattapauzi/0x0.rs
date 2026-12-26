@@ -14,6 +14,9 @@ dc() {
 }
 
 cleanup() {
+    if [[ -n "${proxy_pid:-}" ]]; then
+        kill "$proxy_pid" 2>/dev/null || true
+    fi
     dc down --volumes --remove-orphans >/dev/null 2>&1 || true
     if [[ -n "${TMP_CHECK:-}" && -f "$TMP_CHECK" ]]; then
         rm -f "$TMP_CHECK"
@@ -74,7 +77,7 @@ grep -qx worker <<<"$services"
 grep -qx scheduler <<<"$services"
 grep -qx clamav <<<"$services"
 grep -qx policy <<<"$services"
-for service in model nsfw frames; do
+for service in model nsfw frames previews; do
     grep -qx "$service" <<<"$services"
 done
 rc=0
@@ -109,11 +112,16 @@ rc=0
 ACCESS_LOGIN_ATTEMPTS='' dc run --rm --no-deps app check >"$TMP_CHECK" 2>&1 || rc=$?
 [[ $rc -eq 2 ]]
 grep -q login_attempts "$TMP_CHECK"
+rc=0
+ACCESS_PREVIEWS='' dc run --rm --no-deps app check >"$TMP_CHECK" 2>&1 || rc=$?
+[[ $rc -eq 2 ]]
+grep -q previews "$TMP_CHECK"
 limits=(
     ACCESS_LOGIN_ATTEMPTS=37 ACCESS_ACCOUNT_LOGIN_ATTEMPTS=38 ACCESS_LOGIN_WINDOW_MINUTES=16
     ACCESS_UPLOAD_STARTS_PER_HOUR=61 ACCESS_UPLOAD_BYTES_PER_HOUR=3221225472
     ACCESS_UPLOADS_PER_CLIENT=5 ACCESS_UPLOADS_GLOBAL=65
     ACCESS_COSTLY_JOBS_PER_CLIENT=3 ACCESS_COSTLY_JOBS_GLOBAL=9
+    ACCESS_PREVIEWS=3 ACCESS_PREVIEW_SECONDS=90 ACCESS_PREVIEW_PICTURES=4 ACCESS_PREVIEW_TEXT_BYTES=32768
     PUBLIC_MAX_BYTES=1048576
     PUBLIC_UI=false PUBLIC_RETENTION=dynamic PUBLIC_MIN_DAYS=2 PUBLIC_MAX_DAYS=9
     DATABASE_MAX_CONNECTIONS=17 SCAN_NSFW_UPLOADS=7
@@ -122,10 +130,11 @@ limits=(
 for limit in "${limits[@]}"; do
     unset "${limit%%=*}"
 done
-unset ACCESS_ATTRIBUTION_DAYS MAINTENANCE_EXPIRED_LINK_DAYS SCAN_VIRUS SCAN_RESCAN_DAYS SCAN_MAX_BYTES
+unset ACCESS_ATTRIBUTION_DAYS ACCESS_PREVIEW_MAX_BYTES ACCESS_PREVIEW_SOCKET MAINTENANCE_EXPIRED_LINK_DAYS SCAN_VIRUS SCAN_RESCAN_DAYS SCAN_MAX_BYTES
 unset SCAN_NSFW SCAN_NSFW_THRESHOLD SCAN_NSFW_FRAME_SECONDS SCAN_NSFW_MAX_FRAMES SCAN_NSFW_MAX_BYTES \
     SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS NSFW_THREADS NSFW_MEMORY \
-    NSFW_FRAMES_TMP NSFW_FRAMES_MEMORY NSFW_FRAMES_CPUS NSFW_PIDS NSFW_FRAMES_PIDS PUBLIC_FIXED_DAYS
+    NSFW_FRAMES_TMP NSFW_FRAMES_MEMORY NSFW_FRAMES_CPUS NSFW_PIDS NSFW_FRAMES_PIDS PUBLIC_FIXED_DAYS \
+    PREVIEWS_TMP PREVIEWS_MEMORY PREVIEWS_CPUS PREVIEWS_PIDS
 unset SCRATCH_SIZE MEDIA_MAX_INPUT_BYTES MEDIA_TMP MEDIA_MEMORY MEDIA_PIDS MEDIA_CPUS CLAMAV_MEMORY CLAMAV_PIDS
 # Fixed retention reaches the server: without its days it is refused, with them accepted.
 rc=0
@@ -295,7 +304,8 @@ if [[ $code == 503 ]]; then
 fi
 downloads
 # Bootstrap needs database credentials only.
-openssl rand -hex 24 | dc run --rm --no-deps -T app staff bootstrap --name admin --password-stdin >/dev/null
+admin_password=$(openssl rand -hex 24)
+printf '%s\n' "$admin_password" | dc run --rm --no-deps -T app staff bootstrap --name admin --password-stdin >/dev/null
 dc exec -T db psql -U fhost -d fhost -v ON_ERROR_STOP=1 -c 'CREATE TABLE fhost.restart_marker (id int)'
 app_id=$(dc ps -q app)
 dc stop -t 15 app
@@ -330,18 +340,19 @@ sockets_answer() {
         sleep 1
     done
     [[ $scorer_model == 3058305301432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404 ]]
-    # An operation the frames sidecar does not know is still answered, with "0X0R".
+    # An operation the frames and previews sidecars do not know is still answered, with "0X0R".
     [[ $(ask /run/0x0-frames/sandbox.sock 3058304d010900000000000000000000) == 30583052* ]]
+    [[ $(ask /run/0x0-previews/sandbox.sock 3058304d010900000000000000000000) == 30583052* ]]
 }
 sockets_answer
 # Hardened like media: unprivileged, read-only, no capabilities, nothing published.
-for service in model nsfw frames; do
+for service in model nsfw frames previews; do
     cid=$(dc ps -aq "$service")
     [[ $(docker inspect -f '{{.Config.User}} {{json .HostConfig.CapDrop}} {{json .HostConfig.SecurityOpt}} {{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.PortBindings}}' "$cid") == '10001:10001 ["ALL"] ["no-new-privileges:true"] true {}' ]]
     [[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$cid") == 64 ]]
     [[ $(docker inspect -f '{{.HostConfig.Memory}}' "$cid") -gt 0 ]]
 done
-for service in nsfw frames; do
+for service in nsfw frames previews; do
     [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(dc ps -q "$service")") == none ]]
 done
 [[ $(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$(dc ps -aq model)") == "${project}_model " ]]
@@ -351,16 +362,18 @@ limits_of() { docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}
 scratch_kib() { dc exec -T "$1" df -k --output=size /var/lib/0x0/scratch | tail -n 1 | tr -d ' '; }
 [[ $(limits_of media) == "536870912 64 1000000000" ]]
 [[ $(limits_of clamav) == "3221225472 64 0" ]]
-[[ $(scratch_kib app) == 1048576 && $(scratch_kib worker) == 1048576 ]]
+[[ $(scratch_kib app) == 1228800 && $(scratch_kib worker) == 1228800 ]]
 # Every limit is set from the shell or .env.
 SCAN_NSFW_SCORE_SECONDS=17 SCAN_NSFW_DECODE_SECONDS=90 SCAN_NSFW_DECODERS=2 SCAN_NSFW_MAX_BYTES=134217728 \
     NSFW_THREADS=1 NSFW_MEMORY=600m NSFW_FRAMES_TMP=200m NSFW_FRAMES_MEMORY=600m NSFW_FRAMES_CPUS=0.5 NSFW_PIDS=80 NSFW_FRAMES_PIDS=96 \
+    PREVIEWS_TMP=200m PREVIEWS_MEMORY=600m PREVIEWS_CPUS=0.5 PREVIEWS_PIDS=96 \
     MEDIA_MAX_INPUT_BYTES=134217728 MEDIA_TMP=200m MEDIA_MEMORY=600m MEDIA_PIDS=80 MEDIA_CPUS=0.5 \
     CLAMAV_MEMORY=3500m CLAMAV_PIDS=80 SCRATCH_SIZE=1100m \
     dc up -d --wait --wait-timeout 300
 for service in app worker; do
     [[ $(dc exec -T "$service" printenv SCAN_NSFW_SCORE_SECONDS SCAN_NSFW_DECODE_SECONDS SCAN_NSFW_DECODERS | tr '\n' ' ') == "17 90 2 " ]]
 done
+[[ $(dc exec -T app printenv ACCESS_PREVIEW_MAX_BYTES ACCESS_PREVIEW_SOCKET | tr '\n' ' ') == "134217728 /run/0x0-previews/sandbox.sock " ]]
 [[ $(dc exec -T nsfw printenv NSFW_THREADS) == 1 ]]
 [[ $(docker inspect -f '{{.HostConfig.Memory}}' "$(dc ps -q nsfw)") == 629145600 ]]
 [[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$(dc ps -q nsfw)") == 80 ]]
@@ -369,6 +382,10 @@ done
 [[ $(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$(dc ps -q frames)") == "629145600 500000000" ]]
 [[ $(docker inspect -f '{{json .Args}}' "$(dc ps -q frames)") == *'"--max-input-bytes","134217728"'* ]]
 [[ $(dc exec -T frames stat -f -c '%b %S' /tmp) == "51200 4096" ]]
+[[ $(docker inspect -f '{{.HostConfig.PidsLimit}}' "$(dc ps -q previews)") == 96 ]]
+[[ $(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$(dc ps -q previews)") == "629145600 500000000" ]]
+[[ $(docker inspect -f '{{json .Args}}' "$(dc ps -q previews)") == *'"--max-input-bytes","134217728"'* ]]
+[[ $(dc exec -T previews stat -f -c '%b %S' /tmp) == "51200 4096" ]]
 [[ $(limits_of media) == "629145600 80 500000000" ]]
 [[ $(docker inspect -f '{{json .Args}}' "$(dc ps -q media)") == *'"--max-input-bytes","134217728"'* ]]
 [[ $(dc exec -T media stat -f -c '%b %S' /tmp) == "51200 4096" ]]
@@ -399,7 +416,74 @@ SCAN_NSFW=off SCAN_VIRUS=off offline up -d --wait --wait-timeout 300 --scale cla
 rc=0
 dc exec -T nsfw test -e /models/model.onnx || rc=$?
 [[ $rc -eq 1 ]]
-[[ $(dc ps --status running --services | grep -cxE 'app|worker|nsfw|frames') == 4 ]]
+[[ $(dc ps --status running --services | grep -cxE 'app|worker|nsfw|frames|previews') == 5 ]]
+# One staff preview succeeds even when SCAN_NSFW=off.
+tls_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SECRETS_DIR/staff.key" -out "$SECRETS_DIR/staff.pem" \
+    -days 1 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
+python3 -I - "$tls_port" "$ADMIN_PORT" "$SECRETS_DIR/staff.pem" "$SECRETS_DIR/staff.key" >/dev/null 2>&1 <<'PY' &
+import http.server, ssl, sys, urllib.request
+tls_port, admin_port, cert, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n) if n else b""
+        req = urllib.request.Request(f"http://127.0.0.1:{admin_port}{self.path}", data=body, method="POST")
+        for k, v in self.headers.items():
+            if k.lower() not in ("host", "content-length", "connection"):
+                req.add_header(k, v)
+        req.add_header("Host", self.headers.get("Host", ""))
+        try:
+            with urllib.request.urlopen(req) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                for k, v in resp.headers.items():
+                    if k.lower() != "transfer-encoding":
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self.send_response(e.code)
+            for k, v in e.headers.items():
+                if k.lower() != "transfer-encoding":
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+    do_GET = do_POST
+    def log_message(self, *args): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", tls_port), Proxy)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PY
+proxy_pid=$!
+SCAN_NSFW=off SCAN_VIRUS=off ACCESS_STAFF_ORIGIN="https://localhost:$tls_port" offline up -d --wait --wait-timeout 90 app
+python3 -I - "$TMP_CHECK" <<'PY'
+import struct, sys, zlib
+def chunk(t, d):
+    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+raw = b"\x00\xff\x00\x00" * 4
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+open(sys.argv[1], "wb").write(png)
+PY
+png_link=$(curl -fsS --noproxy '*' -F "file=@$TMP_CHECK;filename=smoke.png" "http://127.0.0.1:$PUBLIC_PORT/")
+png_id=${png_link##*/}
+png_id=${png_id%%.*}
+subj=$(dc exec -T db psql -U fhost -d fhost -Atc "SELECT p.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = '$png_id'")
+staff_origin="https://localhost:$tls_port"
+csrf=$(curl -fsS --resolve "localhost:$tls_port:127.0.0.1" --cacert "$SECRETS_DIR/staff.pem" --cookie-jar "$SECRETS_DIR/cookies" \
+    -H "Origin: $staff_origin" -H "Content-Type: application/json" \
+    -d "{\"name\":\"admin\",\"password\":\"$admin_password\"}" \
+    "$staff_origin/api/v1/sessions" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+prev_json=$(curl -fsS --resolve "localhost:$tls_port:127.0.0.1" --cacert "$SECRETS_DIR/staff.pem" --cookie "$SECRETS_DIR/cookies" \
+    -H "Origin: $staff_origin" -H "Content-Type: application/json" -H "x-csrf-token: $csrf" \
+    -d '{}' "$staff_origin/api/v1/files/$subj/preview")
+python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["kind"]=="pictures" and len(d["pictures"])==1, d' "$prev_json"
+kill "$proxy_pid" 2>/dev/null || true
+wait "$proxy_pid" 2>/dev/null || true
+proxy_pid=""
 no_model
 SCAN_VIRUS=off offline up -d --scale clamav=0
 [[ $(model_exit) != 0 ]]
@@ -407,7 +491,7 @@ dc logs model | grep -q 'model: download failed'
 SCAN_VIRUS=off offline up -d --wait --wait-timeout 90 app
 upload 'no model'
 [[ $code == 200 ]]
-[[ $(dc ps --status running --services | grep -cxE 'worker|nsfw|frames') == 3 ]]
+[[ $(dc ps --status running --services | grep -cxE 'worker|nsfw|frames|previews') == 4 ]]
 rc=0
 ask /run/0x0-nsfw/scorer.sock 3058304e010100000000 >/dev/null || rc=$?
 [[ $rc -eq 1 ]]

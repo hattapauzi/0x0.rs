@@ -223,6 +223,37 @@ services:
       - frames_run:/run/0x0-media
     stop_grace_period: 10s
 
+  # Takes pictures for staff previews: a third media sidecar, so that previews never hold up
+  # uploads or NSFW scoring.
+  previews:
+    build:
+      context: .
+      target: media
+    restart: unless-stopped
+    # PREVIEWS_TMP must be more than SCAN_NSFW_MAX_BYTES plus 16 MiB, or it refuses to start.
+    command:
+      [
+        "media-sandbox",
+        "--socket",
+        "/run/0x0-media/sandbox.sock",
+        "--max-input-bytes",
+        "${SCAN_NSFW_MAX_BYTES:-100663296}",
+      ]
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${PREVIEWS_MEMORY:-512m}
+    pids_limit: ${PREVIEWS_PIDS:-64}
+    cpus: ${PREVIEWS_CPUS:-1.0}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=${PREVIEWS_TMP:-128m},uid=10001,gid=10001,mode=0700
+    volumes:
+      - previews_run:/run/0x0-media
+    stop_grace_period: 10s
+
   app:
     build:
       context: .
@@ -284,14 +315,21 @@ services:
       ACCESS_UPLOADS_GLOBAL:
       ACCESS_COSTLY_JOBS_PER_CLIENT:
       ACCESS_COSTLY_JOBS_GLOBAL:
+      ACCESS_PREVIEW_SOCKET: /run/0x0-previews/sandbox.sock
+      ACCESS_PREVIEW_MAX_BYTES: ${SCAN_NSFW_MAX_BYTES:-100663296}
+      ACCESS_PREVIEWS:
+      ACCESS_PREVIEW_SECONDS:
+      ACCESS_PREVIEW_PICTURES:
+      ACCESS_PREVIEW_TEXT_BYTES:
     volumes:
       - appdata:/var/lib/0x0/data
       - media_ipc:/run/0x0-media
       - clamav_run:/run/clamav:ro
       - nsfw_run:/run/0x0-nsfw:ro
       - frames_run:/run/0x0-frames:ro
+      - previews_run:/run/0x0-previews:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1g}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1200m}
     ports:
       - "127.0.0.1:${PUBLIC_PORT:-8081}:8080"
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
@@ -362,7 +400,7 @@ services:
       - nsfw_run:/run/0x0-nsfw:ro
       - frames_run:/run/0x0-frames:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1g}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1200m}
     secrets:
       - database_url
     # One object delete can take 30 s.
@@ -387,6 +425,11 @@ volumes:
       device: tmpfs
       o: uid=10001,gid=10001,mode=0700
   frames_run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=10001,gid=10001,mode=0700
+  previews_run:
     driver_opts:
       type: tmpfs
       device: tmpfs

@@ -3,6 +3,7 @@ pub mod actions;
 pub mod auth;
 pub mod files;
 pub mod networks;
+pub mod previews;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -26,7 +27,9 @@ use zero_host::{
     csv::CsvCache,
     limits::Limiter,
     media::PosterCache,
-    staff::{Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError},
+    staff::{
+        Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError, preview::Previews,
+    },
 };
 
 use crate::http::client::ClientIp;
@@ -64,6 +67,7 @@ pub struct StaffState {
     pub derivatives: Derivatives,
     pub trusted_proxies: Arc<[IpNet]>,
     pub attribution_days: u32,
+    pub previews: Previews,
     origin: Arc<OriginAuthority>,
 }
 
@@ -76,6 +80,7 @@ struct OriginAuthority {
 }
 
 impl StaffState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         staff: Staff,
         catalog: Catalog,
@@ -84,6 +89,7 @@ impl StaffState {
         trusted_proxies: Arc<[IpNet]>,
         staff_origin: &str,
         attribution_days: u32,
+        previews: Previews,
     ) -> Result<Self, &'static str> {
         let origin = OriginAuthority::parse(staff_origin)?;
         Ok(Self {
@@ -93,6 +99,7 @@ impl StaffState {
             derivatives,
             trusted_proxies,
             attribution_days,
+            previews,
             origin: Arc::new(origin),
         })
     }
@@ -204,6 +211,7 @@ pub fn router(state: StaffState) -> Router {
         .route("/files", get(files::list_files))
         .route("/files/{subject}", get(files::get_file))
         .route("/files/{subject}/audit", get(files::file_audit))
+        .route("/files/{subject}/preview", post(previews::preview))
         .route("/audit", get(files::list_audit))
         .route("/actions/preview", post(actions::preview))
         .route("/actions/apply", post(actions::apply))
