@@ -776,6 +776,10 @@ async fn remote_without_db(pool: PgPool) {
         true
     );
     stack.ok(&["audit", "--limit", "5"]).await;
+    let history = stack
+        .ok(&["file", "history", &subject, "--limit", "5"])
+        .await;
+    assert!(history["events"].is_array());
 
     // An API error still ends the session.
     let missing = stack

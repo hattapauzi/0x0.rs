@@ -391,6 +391,14 @@ pub enum FileCommand {
         #[command(flatten)]
         page: PageArgs,
     },
+    /// Show the audit history of a file, all its links and its restrictions.
+    History {
+        subject: Uuid,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]

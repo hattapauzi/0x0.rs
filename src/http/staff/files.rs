@@ -203,6 +203,7 @@ struct AuditView {
     occurred_at: String,
     actor_kind: String,
     actor_id: Option<String>,
+    actor_name: Option<String>,
     subject_id: String,
     action: String,
     reason: String,
@@ -215,6 +216,7 @@ impl From<&AuditEntry> for AuditView {
             occurred_at: entry.occurred_at.to_rfc3339(),
             actor_kind: entry.actor_kind.clone(),
             actor_id: entry.actor_id.map(|id| id.to_string()),
+            actor_name: entry.actor_name.clone(),
             subject_id: entry.subject_id.to_string(),
             action: entry.action.clone(),
             reason: entry.reason.clone(),
@@ -362,9 +364,38 @@ async fn handle_list_audit(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
-    let (before, subject, limit) = parse_audit_query(uri)?;
+    let (before, subject, limit) = parse_audit_query(uri, true)?;
     let principal = authenticate_session(state, headers).await?;
     let page = audit::list(state.staff.pool(), &principal, before, subject, limit).await?;
+    audit_response(&page)
+}
+
+pub async fn file_audit(
+    State(state): State<StaffState>,
+    Path(raw_subject): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    match handle_file_audit(&state, &raw_subject, &uri, &headers).await {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn handle_file_audit(
+    state: &StaffState,
+    raw_subject: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<Response, StaffHttpError> {
+    let subject = Uuid::parse_str(raw_subject).map_err(|_| StaffHttpError::BadRequest)?;
+    let (before, _, limit) = parse_audit_query(uri, false)?;
+    let principal = authenticate_session(state, headers).await?;
+    let page = audit::file_history(state.staff.pool(), &principal, subject, before, limit).await?;
+    audit_response(&page)
+}
+
+fn audit_response(page: &audit::AuditPage) -> Result<Response, StaffHttpError> {
     json_response(
         StatusCode::OK,
         &AuditListResponse {
@@ -376,7 +407,7 @@ async fn handle_list_audit(
 
 type AuditQuery = (Option<i64>, Option<Uuid>, u32);
 
-fn parse_audit_query(uri: &Uri) -> Result<AuditQuery, StaffHttpError> {
+fn parse_audit_query(uri: &Uri, allow_subject: bool) -> Result<AuditQuery, StaffHttpError> {
     let (mut before, mut subject, mut limit) = (None, None, None);
     for pair in uri.query().unwrap_or("").split('&') {
         if pair.is_empty() {
@@ -388,7 +419,7 @@ fn parse_audit_query(uri: &Uri) -> Result<AuditQuery, StaffHttpError> {
             "before" if before.is_none() && digits => {
                 before = Some(value.parse().map_err(|_| StaffHttpError::BadRequest)?);
             }
-            "subject" if subject.is_none() => {
+            "subject" if allow_subject && subject.is_none() => {
                 subject = Some(Uuid::parse_str(value).map_err(|_| StaffHttpError::BadRequest)?);
             }
             "limit" if limit.is_none() && digits => {

@@ -968,3 +968,234 @@ async fn review_action_marks_unchecked_files_and_relists_on_new_failure(pool: Pg
             .unwrap();
     assert!(!rev_exists, "blocking must delete fhost.reviews row");
 }
+
+#[sqlx::test]
+async fn file_history_includes_links_restrictions_system_and_actor_names(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+
+    let l1 = site.publish(b"history-bytes", "h1").await;
+    let l2 = site.publish(b"history-bytes", "h2").await;
+    let other = site.publish(b"other-history", "other").await;
+    let content_subject = site.content_subject(&l1).await;
+    let l1_subject = site.link_subject(&l1).await;
+    let l2_subject = site.link_subject(&l2).await;
+    let other_subject = site.content_subject(&other).await;
+
+    // 1. System audit record on content_subject (`nsfw_block`).
+    sqlx::query(
+        "INSERT INTO fhost.staff_audit (actor_kind, actor_id, subject_id, action, reason)
+         VALUES ('system', NULL, $1::uuid, 'nsfw_block', 'nsfw')",
+    )
+    .bind(&content_subject)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Moderator removes l1 (`link_remove` on l1_subject).
+    let rm_action = json!({ "type": "remove_link", "subjects": [l1_subject] });
+    let rm_imp = previewed(addr, &moderator, &rm_action).await;
+    assert_eq!(
+        apply(addr, &moderator, &rm_action, "abuse", &rm_imp, false)
+            .await
+            .0,
+        200
+    );
+
+    // 3. Admin quarantines content (`content_quarantine` on content_subject).
+    let q_action = json!({ "type": "quarantine", "subjects": [content_subject] });
+    let q_imp = preview(addr, &admin, &q_action, "policy_violation").await.1;
+    assert_eq!(
+        apply(addr, &admin, &q_action, "policy_violation", &q_imp, false)
+            .await
+            .0,
+        200
+    );
+
+    // Find the link restriction and digest restriction IDs.
+    let link_restr_id: String = sqlx::query_scalar(
+        "SELECT id::text FROM fhost.restrictions WHERE link_id = $1 AND lifted_at IS NULL",
+    )
+    .bind(&l1.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let digest_restr_id: String = sqlx::query_scalar(
+        "SELECT id::text FROM fhost.restrictions
+         WHERE digest = $1 AND scope = 'digest' AND lifted_at IS NULL",
+    )
+    .bind(sha(b"history-bytes"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // 4. Audit record keyed directly on a restriction UUID.
+    sqlx::query(
+        "INSERT INTO fhost.staff_audit (actor_kind, actor_id, subject_id, action, reason)
+         SELECT 'staff', id, $1::uuid, 'restriction_restore', 'false_positive'
+         FROM fhost.staff_accounts WHERE name = 'mod1'",
+    )
+    .bind(&digest_restr_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 5. Moderator restores the link restriction (`restriction_restore` on l1_subject).
+    let rst_action = json!({ "type": "restore", "restriction_ids": [link_restr_id] });
+    let rst_imp = preview(addr, &moderator, &rst_action, "false_positive")
+        .await
+        .1;
+    assert_eq!(
+        apply(
+            addr,
+            &moderator,
+            &rst_action,
+            "false_positive",
+            &rst_imp,
+            false
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 6. Admin-only action (`account_update`) keyed on content_subject to verify MODERATOR_ACTIONS filter,
+    //    plus an unrelated action on `other_subject`.
+    sqlx::query(
+        "INSERT INTO fhost.staff_audit (actor_kind, actor_id, subject_id, action, reason)
+         SELECT 'staff', id, $1::uuid, 'account_update', 'administration'
+         FROM fhost.staff_accounts WHERE name = 'admin'",
+    )
+    .bind(&content_subject)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let other_act = json!({ "type": "ban", "subjects": [other_subject] });
+    let other_imp = preview(addr, &admin, &other_act, "spam").await.1;
+    assert_eq!(
+        apply(addr, &admin, &other_act, "spam", &other_imp, false)
+            .await
+            .0,
+        200
+    );
+
+    // Helper to collect all pages of `/files/{subject}/audit`.
+    let collect_history = |subj: &str, session: &Session, limit: u32| {
+        let session = session.clone();
+        let subj = subj.to_owned();
+        async move {
+            let mut events = Vec::new();
+            let mut before: Option<i64> = None;
+            loop {
+                let mut path = format!("/api/v1/files/{subj}/audit?limit={limit}");
+                if let Some(b) = before {
+                    path.push_str(&format!("&before={b}"));
+                }
+                let (st, body) = get(addr, &session, &path).await;
+                assert_eq!(st, 200, "{path}: {body}");
+                let page = body["events"].as_array().unwrap();
+                events.extend(page.iter().cloned());
+                match body["next_before"].as_i64() {
+                    Some(next) => before = Some(next),
+                    None => break,
+                }
+            }
+            events
+        }
+    };
+
+    // Paginate by 2 as moderator via content_subject AND via l2_subject (another link of the same file).
+    let mod_from_content = collect_history(&content_subject, &moderator, 2).await;
+    let mod_from_link = collect_history(&l2_subject, &moderator, 2).await;
+    assert_eq!(mod_from_content, mod_from_link);
+
+    // Moderator sees: restriction_restore (l1_subject), restriction_restore (digest_restr_id),
+    // content_quarantine (content_subject), link_remove (l1_subject), nsfw_block (system).
+    // Moderator does NOT see `account_update` nor `other_subject`.
+    let mod_actions: Vec<(&str, Option<&str>)> = mod_from_content
+        .iter()
+        .map(|e| (e["action"].as_str().unwrap(), e["actor_name"].as_str()))
+        .collect();
+    assert_eq!(
+        mod_actions,
+        vec![
+            ("restriction_restore", Some("mod1")),
+            ("restriction_restore", Some("mod1")),
+            ("content_quarantine", Some("admin")),
+            ("link_remove", Some("mod1")),
+            ("nsfw_block", None),
+        ],
+        "{mod_from_content:?}"
+    );
+    // Strict descending seq order.
+    let seqs: Vec<i64> = mod_from_content
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "{seqs:?}");
+
+    // Admin sees `account_update` as well.
+    let admin_events = collect_history(&content_subject, &admin, 10).await;
+    assert_eq!(admin_events.len(), 6, "{admin_events:?}");
+    assert_eq!(admin_events[0]["action"], "account_update");
+    assert_eq!(admin_events[0]["actor_name"], "admin");
+
+    // GET /audit also carries `actor_name`.
+    let (st, global_audit) = get(addr, &moderator, "/api/v1/audit?limit=10").await;
+    assert_eq!(st, 200, "{global_audit}");
+    let first_ban = global_audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "content_ban")
+        .unwrap();
+    assert_eq!(first_ban["actor_name"], "admin");
+
+    // Error & boundary cases.
+    assert_eq!(
+        get(
+            addr,
+            &moderator,
+            &format!("/api/v1/files/{}/audit", Uuid::new_v4())
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        get(
+            addr,
+            &moderator,
+            &format!("/api/v1/files/{content_subject}/audit?subject={content_subject}")
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        get(
+            addr,
+            &moderator,
+            &format!("/api/v1/files/{content_subject}/audit?limit=0")
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        raw(
+            addr,
+            "GET",
+            &format!("/api/v1/files/{content_subject}/audit"),
+            &[("Host", HOST)],
+            ""
+        )
+        .await
+        .0,
+        401
+    );
+}

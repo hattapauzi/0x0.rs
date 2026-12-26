@@ -203,6 +203,7 @@ pub fn router(state: StaffState) -> Router {
         .route("/networks/{id}/links", get(networks::list_network_links))
         .route("/files", get(files::list_files))
         .route("/files/{subject}", get(files::get_file))
+        .route("/files/{subject}/audit", get(files::file_audit))
         .route("/audit", get(files::list_audit))
         .route("/actions/preview", post(actions::preview))
         .route("/actions/apply", post(actions::apply))

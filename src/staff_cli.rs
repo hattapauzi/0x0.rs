@@ -660,6 +660,19 @@ async fn execute(
                 subject,
                 page: args,
             } => api.get(&page(&format!("/files/{subject}"), args)).await?,
+            FileCommand::History {
+                subject,
+                before,
+                limit,
+            } => {
+                api.get(&audit_path(
+                    &format!("/files/{subject}/audit"),
+                    *before,
+                    None,
+                    *limit,
+                ))
+                .await?
+            }
         },
         StaffCommand::Action { command } => return action(api, input, command).await,
         StaffCommand::Network { command } => match command {
@@ -693,15 +706,8 @@ async fn execute(
             subject,
             limit,
         } => {
-            let query: Vec<String> = [
-                before.map(|before| format!("before={before}")),
-                subject.map(|subject| format!("subject={subject}")),
-                limit.map(|limit| format!("limit={limit}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            api.get(&format!("/audit?{}", query.join("&"))).await?
+            api.get(&audit_path("/audit", *before, *subject, *limit))
+                .await?
         }
         StaffCommand::Purge { command } => match command {
             PurgeCommand::Status { subject } => api.get(&format!("/purges/{subject}")).await?,
@@ -712,6 +718,27 @@ async fn execute(
         },
     };
     show(&value)
+}
+
+fn audit_path(
+    path: &str,
+    before: Option<i64>,
+    subject: Option<Uuid>,
+    limit: Option<u32>,
+) -> String {
+    let query: Vec<String> = [
+        before.map(|before| format!("before={before}")),
+        subject.map(|subject| format!("subject={subject}")),
+        limit.map(|limit| format!("limit={limit}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
 }
 
 fn token_may_exist(error: CliError) -> CliError {
