@@ -4071,6 +4071,21 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
     assert_eq!(waited.frames.len(), 1);
     assert_colour(picture_pixel(&waited.frames[0], 192, 192), RED);
 
+    // Pick::Sampled on video over OP_PICTURES also succeeds via the sidecar.
+    let sampled = pictures_of(
+        "mp4",
+        &short_mp4,
+        Pick::Sampled(Sampling {
+            seconds: 1,
+            max_frames: 2,
+        }),
+        &base,
+    )
+    .await
+    .unwrap();
+    assert!(sampled.complete);
+    assert!((1..=2).contains(&sampled.frames.len()));
+
     let res1 = job1.await.unwrap().unwrap();
     assert!(!res1.complete);
 

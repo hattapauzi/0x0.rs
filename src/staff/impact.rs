@@ -1115,7 +1115,7 @@ pub struct Block {
 }
 
 /// One content subject as listed to staff.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FileSummary {
     pub subject: Uuid,
     pub name: Option<String>,
@@ -1132,6 +1132,27 @@ pub struct FileSummary {
     pub nsfw_score: Option<f32>,
     pub unchecked: Vec<Unchecked>,
     pub block: Option<Block>,
+}
+
+/// Names are filenames: never in diagnostics.
+impl fmt::Debug for FileSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSummary")
+            .field("subject", &self.subject)
+            .field("name", &self.name.as_ref().map(|_| "[REDACTED]"))
+            .field("stored_since", &self.stored_since)
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .field("blocked", &self.blocked)
+            .field("stored", &self.stored)
+            .field("hold_until", &self.hold_until)
+            .field("link_count", &self.link_count)
+            .field("restriction_count", &self.restriction_count)
+            .field("nsfw_score", &self.nsfw_score)
+            .field("unchecked", &self.unchecked)
+            .field("block", &self.block)
+            .finish()
+    }
 }
 
 /// Which content subjects a list holds.
