@@ -101,6 +101,7 @@ pub enum ModerationError {
     OtherBlock,
     /// The score rule of migration 0019 refused the change.
     NotScored,
+    NotUnchecked,
     Conflict,
     Absent,
     Integrity,
@@ -129,6 +130,7 @@ impl fmt::Display for ModerationError {
             Self::CopyPending => "moderation: a copy is being uploaded or removed",
             Self::OtherBlock => "moderation: another block is on the content",
             Self::NotScored => "moderation: content has not passed NSFW scoring",
+            Self::NotUnchecked => "moderation: content is not in the unchecked list",
             Self::Conflict => "moderation: concurrent state conflict",
             Self::Absent => "moderation: backing object absent",
             Self::Integrity => "moderation: backing object integrity check failed",
@@ -406,7 +408,7 @@ pub(super) async fn insert_digest_restriction_tx(
     actor_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(Uuid, bool), ModerationError> {
-    // A block by staff withdraws an earlier allowance.
+    // A block by staff withdraws an earlier allowance and removes any review mark.
     let withdrawn = sqlx::query(
         "UPDATE fhost.media_scores SET allowed_at = NULL
          WHERE digest = $1 AND allowed_at IS NOT NULL",
@@ -416,6 +418,10 @@ pub(super) async fn insert_digest_restriction_tx(
     .await?
     .rows_affected()
         == 1;
+    sqlx::query("DELETE FROM fhost.reviews WHERE digest = $1")
+        .bind(digest.as_slice())
+        .execute(&mut **tx)
+        .await?;
     let new_id = Uuid::new_v4();
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO fhost.restrictions (
@@ -1258,6 +1264,60 @@ pub(crate) async fn recheck_tx(
         digest_blocked,
         hold_until: None,
         visible_links_remaining: false,
+    })
+}
+
+/// Marks an unchecked file as reviewed for its current check failures.
+/// The caller holds the digest, scan, score, link, and generation locks and has revalidated
+/// a moderator or admin.
+pub(crate) async fn review_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    digest: [u8; 32],
+    payload_subject_id: Uuid,
+    reason: AuditReason,
+    now: DateTime<Utc>,
+) -> Result<Outcome, ModerationError> {
+    let (scan_failure, nsfw_failure) = crate::staff::impact::unchecked_failures_tx(tx, digest)
+        .await?
+        .ok_or(ModerationError::NotUnchecked)?;
+
+    sqlx::query(
+        "INSERT INTO fhost.reviews (digest, scan_failure, nsfw_failure, reviewed_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (digest) DO UPDATE
+         SET scan_failure = excluded.scan_failure,
+             nsfw_failure = excluded.nsfw_failure,
+             reviewed_at = excluded.reviewed_at",
+    )
+    .bind(digest.as_slice())
+    .bind(scan_failure.as_deref())
+    .bind(nsfw_failure.as_deref())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let hold_until = current_hold_tx(tx, digest).await?;
+    let visible_links_remaining = visible_links_remaining_tx(tx, digest, now).await?;
+
+    audit::append(
+        tx,
+        AuditEvent::new(
+            AuditActor::Staff(actor_id),
+            payload_subject_id,
+            AuditAction::ContentReview,
+            reason,
+        ),
+    )
+    .await?;
+
+    Ok(Outcome {
+        subject_id: payload_subject_id,
+        restriction_id: None,
+        link_restricted: None,
+        digest_blocked: false,
+        hold_until,
+        visible_links_remaining,
     })
 }
 

@@ -700,3 +700,271 @@ async fn blocked_list_order_dedup_and_exclusions(pool: PgPool) {
     let link_content = site.content_subject(&l_link_only).await;
     assert!(!subjects.contains(&link_content.as_str()));
 }
+
+#[sqlx::test]
+async fn review_action_marks_unchecked_files_and_relists_on_new_failure(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+
+    let (d_scan, s_scan) = make_media(&site, b"rev-scan", "rscan").await;
+    let (d_both, s_both) = make_media(&site, b"rev-both", "rboth").await;
+    let (_d_clean, s_clean) = make_media(&site, b"rev-clean", "rclean").await;
+
+    policy(&pool, true, nsfw::Mode::Detect).await;
+
+    let retry_scan = "2026-06-15T00:00:00Z";
+    let retry_nsfw = "2026-06-16T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO fhost.scans (digest, failure, failures, next_at)
+         VALUES ($1, 'scanner', 1, $3::timestamptz),
+                ($2, 'scanner', 1, $3::timestamptz)",
+    )
+    .bind(&d_scan)
+    .bind(&d_both)
+    .bind(retry_scan)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.media_scores (digest, failure, failures, next_at)
+         VALUES ($1, 'decoder', 1, $2::timestamptz)",
+    )
+    .bind(&d_both)
+    .bind(retry_nsfw)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Non-unchecked file is refused at preview (409).
+    let (st, _) = preview(
+        addr,
+        &moderator,
+        &json!({ "type": "review", "subjects": [s_clean] }),
+        "investigation",
+    )
+    .await;
+    assert_eq!(st, 409);
+
+    // Network target and hold are refused (422).
+    assert_eq!(
+        preview(
+            addr,
+            &moderator,
+            &json!({ "type": "review", "network_id": Uuid::new_v4().to_string() }),
+            "investigation",
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        preview(
+            addr,
+            &moderator,
+            &json!({ "type": "review", "subjects": [s_scan], "hold_seconds": 60 }),
+            "investigation",
+        )
+        .await
+        .0,
+        422
+    );
+
+    // Snapshot coverage before review.
+    let scan_cov_before = zero_host::catalog::scan::coverage(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let nsfw_cov_before = zero_host::catalog::nsfw::coverage(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Stale fingerprint: failure changes between preview and apply -> 409.
+    let review_both = json!({ "type": "review", "subjects": [s_both] });
+    let stale_impact = preview(addr, &moderator, &review_both, "investigation").await;
+    assert_eq!(stale_impact.0, 200, "{}", stale_impact.1);
+    let stale_impact = stale_impact.1;
+    assert_eq!(stale_impact["reversible"], true);
+    assert_eq!(stale_impact["permanent"], false);
+    assert_eq!(stale_impact["scope"], "digest");
+    assert_eq!(stale_impact["future_uploads"], "unchanged");
+    assert_eq!(stale_impact["requires_bulk_consent"], false);
+
+    sqlx::query("UPDATE fhost.scans SET failure = 'storage' WHERE digest = $1")
+        .bind(&d_both)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (st, body) = apply(
+        addr,
+        &moderator,
+        &review_both,
+        "investigation",
+        &stale_impact,
+        false,
+    )
+    .await;
+    assert_eq!(st, 409, "{body}");
+
+    // Bulk review (moderator) on both files.
+    let bulk_review = json!({ "type": "review", "subjects": [s_scan, s_both] });
+    let (st, impact) = preview(addr, &moderator, &bulk_review, "investigation").await;
+    assert_eq!(st, 200, "{impact}");
+    assert_eq!(impact["requires_bulk_consent"], true);
+    assert_eq!(impact["reversible"], true);
+    assert_eq!(impact["permanent"], false);
+    let (st, body) = apply(
+        addr,
+        &moderator,
+        &bulk_review,
+        "investigation",
+        &impact,
+        true,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+
+    // Both files leave the unchecked list.
+    assert!(
+        all_pages(addr, &moderator, "unchecked=true", 10)
+            .await
+            .is_empty()
+    );
+
+    // Replay / reviewing an already-reviewed file is refused with 409.
+    assert_eq!(
+        preview(
+            addr,
+            &admin,
+            &json!({ "type": "review", "subjects": [s_scan] }),
+            "investigation",
+        )
+        .await
+        .0,
+        409
+    );
+
+    // Nothing else changed: restrictions, scores, next_at, coverage.
+    assert_eq!(site.blocked_payloads().await, 0);
+    assert_eq!(
+        zero_host::catalog::scan::coverage(&pool)
+            .await
+            .unwrap()
+            .unwrap(),
+        scan_cov_before
+    );
+    assert_eq!(
+        zero_host::catalog::nsfw::coverage(&pool)
+            .await
+            .unwrap()
+            .unwrap(),
+        nsfw_cov_before
+    );
+    let (scan_next, nsfw_next): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT sc.next_at, ms.next_at FROM fhost.scans sc
+         JOIN fhost.media_scores ms USING (digest) WHERE sc.digest = $1",
+    )
+    .bind(&d_both)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(scan_next, retry_scan.parse::<DateTime<Utc>>().unwrap());
+    assert_eq!(nsfw_next, retry_nsfw.parse::<DateTime<Utc>>().unwrap());
+
+    // Reviews table stores both failures.
+    let (rev_scan, rev_nsfw): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT scan_failure, nsfw_failure FROM fhost.reviews WHERE digest = $1")
+            .bind(&d_both)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rev_scan.as_deref(), Some("storage"));
+    assert_eq!(rev_nsfw.as_deref(), Some("decoder"));
+
+    // ContentReview audit records are visible to moderators.
+    let (st, audit_resp) = get(addr, &moderator, "/api/v1/audit").await;
+    assert_eq!(st, 200, "{audit_resp}");
+    let review_events: Vec<&Value> = audit_resp["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "content_review")
+        .collect();
+    assert_eq!(review_events.len(), 2, "{audit_resp}");
+
+    // Same failure again keeps it out; clearing failure keeps it out.
+    sqlx::query(
+        "UPDATE fhost.scans
+         SET failure = NULL, clean_at = clock_timestamp(), clean_revision = 1,
+             engine = '1.0', signatures = 1
+         WHERE digest = $1",
+    )
+    .bind(&d_scan)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        all_pages(addr, &moderator, "unchecked=true", 10)
+            .await
+            .is_empty()
+    );
+
+    // Same reason again on d_scan (`scanner`) still keeps it out!
+    sqlx::query("UPDATE fhost.scans SET failure = 'scanner', failures = 2 WHERE digest = $1")
+        .bind(&d_scan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        all_pages(addr, &moderator, "unchecked=true", 10)
+            .await
+            .is_empty()
+    );
+
+    // A DIFFERENT failure (`storage`) brings d_scan back!
+    sqlx::query("UPDATE fhost.scans SET failure = 'storage', failures = 3 WHERE digest = $1")
+        .bind(&d_scan)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let relisted = all_pages(addr, &moderator, "unchecked=true", 10).await;
+    assert_eq!(relisted.len(), 1);
+    assert_eq!(relisted[0]["subject"], s_scan);
+
+    // Admin can review a single file too.
+    let single_review = json!({ "type": "review", "subjects": [s_scan] });
+    let (st, impact) = preview(addr, &admin, &single_review, "operator_request").await;
+    assert_eq!(st, 200, "{impact}");
+    let (st, _) = apply(
+        addr,
+        &admin,
+        &single_review,
+        "operator_request",
+        &impact,
+        false,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        all_pages(addr, &admin, "unchecked=true", 10)
+            .await
+            .is_empty()
+    );
+
+    // Quarantine/ban (`insert_digest_restriction_tx`) deletes the fhost.reviews row.
+    let q_action = json!({ "type": "quarantine", "subjects": [s_both] });
+    let q_imp = previewed(addr, &moderator, &q_action).await;
+    let (st, _) = apply(addr, &moderator, &q_action, "abuse", &q_imp, false).await;
+    assert_eq!(st, 200);
+    let rev_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM fhost.reviews WHERE digest = $1)")
+            .bind(&d_both)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!rev_exists, "blocking must delete fhost.reviews row");
+}

@@ -693,6 +693,10 @@ pub(super) async fn block_tx(
         .bind(digest.as_slice())
         .fetch_one(&mut **tx)
         .await?;
+        sqlx::query("DELETE FROM fhost.reviews WHERE digest = $1")
+            .bind(digest.as_slice())
+            .execute(&mut **tx)
+            .await?;
         audit::append(
             tx,
             AuditEvent::new(AuditActor::System, subject, action, reason),

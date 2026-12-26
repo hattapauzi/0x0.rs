@@ -685,6 +685,77 @@ async fn remote_without_db(pool: PgPool) {
     assert_eq!(stack.ok(&allowed).await["scope"], "digest");
     assert_eq!(detail["links"][0]["canonical_name"], "remote");
 
+    // `action preview|apply review` CLI arguments.
+    let review_fail = stack
+        .cli(
+            &[
+                "action",
+                "preview",
+                "review",
+                "--reason",
+                "investigation",
+                "--subject",
+                &subject,
+            ],
+            &[PASSWORD],
+        )
+        .await;
+    assert_eq!(review_fail.status.code(), Some(1), "{}", text(&review_fail));
+    assert!(text(&review_fail).contains("409"), "{}", text(&review_fail));
+    sqlx::query("INSERT INTO fhost.scan_policies (virus, rescan_days) VALUES (true, 7)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.scans (digest, failure, failures)
+         SELECT digest, 'scanner', 1 FROM fhost.links WHERE id = $1",
+    )
+    .bind(&link.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let review_prev = stack
+        .ok(&[
+            "action",
+            "preview",
+            "review",
+            "--reason",
+            "investigation",
+            "--subject",
+            &subject,
+        ])
+        .await;
+    assert_eq!(review_prev["reversible"], true);
+    assert_eq!(review_prev["permanent"], false);
+    let review_app = stack
+        .cli(
+            &[
+                "action",
+                "apply",
+                "review",
+                "--reason",
+                "investigation",
+                "--subject",
+                &subject,
+            ],
+            &[PASSWORD, "apply"],
+        )
+        .await;
+    assert!(review_app.status.success(), "{}", text(&review_app));
+    stack.no_live_sessions().await;
+    sqlx::query("DELETE FROM fhost.reviews")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM fhost.scans")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM fhost.scan_policies")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let ban = stack
         .ok(&[
             "network",

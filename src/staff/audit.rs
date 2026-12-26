@@ -26,6 +26,7 @@ const MODERATOR_ACTIONS: &[AuditAction] = &[
     AuditAction::NsfwBlock,
     AuditAction::NsfwAllow,
     AuditAction::MalwareRecheck,
+    AuditAction::ContentReview,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub enum AuditAction {
     NsfwBlock,
     NsfwAllow,
     MalwareRecheck,
+    ContentReview,
 }
 
 impl AuditAction {
@@ -99,6 +101,7 @@ impl AuditAction {
             Self::NsfwBlock => "nsfw_block",
             Self::NsfwAllow => "nsfw_allow",
             Self::MalwareRecheck => "malware_recheck",
+            Self::ContentReview => "content_review",
         }
     }
 }

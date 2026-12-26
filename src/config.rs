@@ -416,6 +416,8 @@ pub enum ActionType {
     Allow,
     /// Forget a malware detection whose bytes are gone, so the next upload is scanned (Admin).
     Recheck,
+    /// Mark an unchecked file as reviewed so it leaves the unchecked list.
+    Review,
 }
 
 impl ActionType {
@@ -430,6 +432,7 @@ impl ActionType {
             Self::Purge => "purge",
             Self::Allow => "allow",
             Self::Recheck => "recheck",
+            Self::Review => "review",
         }
     }
 }

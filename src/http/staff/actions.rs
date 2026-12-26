@@ -137,6 +137,9 @@ impl From<ActionError> for StaffHttpError {
                 ModerationError::NotScored => {
                     Self::Conflict("content has not passed NSFW scoring; allow it first")
                 }
+                ModerationError::NotUnchecked => {
+                    Self::Conflict("content is not in the unchecked list")
+                }
                 ModerationError::Conflict => Self::Conflict("state conflict"),
                 ModerationError::Absent | ModerationError::Integrity => {
                     Self::Conflict("stored object failed verification")

@@ -60,10 +60,12 @@ pub enum ActionKind {
     Allow,
     /// Forgets that bytes which are gone were detected as malware. Admin only.
     Recheck,
+    /// Marks an unchecked file as reviewed for its current check failures.
+    Review,
 }
 
 impl ActionKind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::RemoveLink,
         Self::Quarantine,
         Self::Ban,
@@ -73,6 +75,7 @@ impl ActionKind {
         Self::Purge,
         Self::Allow,
         Self::Recheck,
+        Self::Review,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -86,6 +89,7 @@ impl ActionKind {
             Self::Purge => "purge",
             Self::Allow => "allow",
             Self::Recheck => "recheck",
+            Self::Review => "review",
         }
     }
 
@@ -104,7 +108,8 @@ impl ActionKind {
             | Self::Restore
             | Self::Purge
             | Self::Allow
-            | Self::Recheck => None,
+            | Self::Recheck
+            | Self::Review => None,
         }
     }
 
@@ -447,10 +452,10 @@ async fn lock_impact(
         moderation::lock_digest_mod(tx, *digest).await?;
     }
     let digests: Vec<Vec<u8>> = ordered.iter().map(|d| d.to_vec()).collect();
-    // These write scan rows, which come before links.
+    // These write scan rows (or fingerprint them), which come before links.
     if matches!(
         request.kind,
-        ActionKind::Restore | ActionKind::Allow | ActionKind::Recheck
+        ActionKind::Restore | ActionKind::Allow | ActionKind::Recheck | ActionKind::Review
     ) {
         sqlx::query(
             "SELECT digest FROM fhost.scans WHERE digest = ANY($1) ORDER BY digest FOR UPDATE",
@@ -505,6 +510,7 @@ async fn lock_impact(
     }
     let subjects: Vec<Uuid> = selected.targets.iter().map(|t| t.subject).collect();
     let now = clock(tx).await?;
+    let reviewing = request.kind == ActionKind::Review;
     let fingerprint: Vec<u8> = sqlx::query_scalar(
         "SELECT sha256(convert_to(COALESCE(string_agg(line, ';' ORDER BY line COLLATE \"C\"), ''), 'UTF8'))
          FROM (
@@ -531,6 +537,12 @@ async fn lock_impact(
              SELECT concat_ws('|', 'hold', generation, extract(epoch FROM hold_until))
              FROM fhost.generations
              WHERE $6 AND digest = ANY($1) AND state <> 'absent' AND hold_until IS NOT NULL
+             UNION ALL
+             SELECT concat_ws('|', 'review', p.digest,
+                              coalesce((SELECT s.failure FROM fhost.scans s WHERE s.digest = p.digest), ''),
+                              coalesce((SELECT m.failure FROM fhost.media_scores m WHERE m.digest = p.digest), ''))
+             FROM fhost.payloads p
+             WHERE $7 AND p.digest = ANY($1)
          ) AS impact",
     )
     .bind(&digests)
@@ -539,6 +551,7 @@ async fn lock_impact(
     .bind(now)
     .bind(&subjects)
     .bind(releasing)
+    .bind(reviewing)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -586,6 +599,16 @@ async fn check_preconditions(
     if request.kind == ActionKind::Recheck {
         for digest in digests {
             moderation::check_recheckable_tx(tx, digest_of(digest.clone())?).await?;
+        }
+    }
+    if request.kind == ActionKind::Review {
+        for digest in digests {
+            if unchecked_failures_tx(tx, digest_of(digest.clone())?)
+                .await?
+                .is_none()
+            {
+                return Err(ModerationError::NotUnchecked.into());
+            }
         }
     }
     if let (Selection::Ids(ids), ActionKind::Restore) = (&request.selection, request.kind) {
@@ -857,6 +880,7 @@ pub async fn preview(
                 ],
                 "scanned_again",
             ),
+            ActionKind::Review => ("digest", true, false, false, vec![], "unchanged"),
         };
 
     Ok(Impact {
@@ -959,7 +983,8 @@ pub async fn apply(
                     | ModerationError::NoPresentGeneration
                     | ModerationError::NoActiveHold
                     | ModerationError::PurgePending
-                    | ModerationError::Protected,
+                    | ModerationError::Protected
+                    | ModerationError::NotUnchecked,
                 ),
             ) => return Err(ActionError::Stale),
             other => other?,
@@ -1032,6 +1057,9 @@ pub async fn apply(
                 }
                 ActionKind::Recheck => {
                     moderation::recheck_tx(&mut tx, actor, digest, subject, reason, now).await?
+                }
+                ActionKind::Review => {
+                    moderation::review_tx(&mut tx, actor, digest, subject, reason, now).await?
                 }
             };
             outcomes.push(outcome);
@@ -1235,6 +1263,46 @@ macro_rules! nsfw_unchecked_cond {
             " AND (rv.digest IS NULL OR ms.failure IS DISTINCT FROM rv.nsfw_failure)"
         )
     };
+}
+
+type UncheckedFailureRow = (
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+);
+
+/// Active unchecked check failures for `digest` if it is currently in the unchecked list.
+pub(crate) async fn unchecked_failures_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    digest: [u8; 32],
+) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
+    let row: Option<UncheckedFailureRow> = sqlx::query_as(&format!(
+        "SELECT CASE WHEN {scan_active} THEN sc.failure END,
+                CASE WHEN {nsfw_active} THEN ms.failure END,
+                rv.digest IS NOT NULL,
+                rv.scan_failure,
+                rv.nsfw_failure
+         FROM fhost.payloads p
+         LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+              AND g.state = 'present' AND g.zone = 'ordinary'
+         LEFT JOIN fhost.scans sc ON sc.digest = p.digest
+         LEFT JOIN fhost.media_scores ms ON ms.digest = p.digest
+         LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+         WHERE p.digest = $1",
+        scan_active = scan_active_failure!(),
+        nsfw_active = nsfw_active_failure!(),
+    ))
+    .bind(digest.as_slice())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((scan_fail, nsfw_fail, has_review, rev_scan, rev_nsfw)) = row else {
+        return Ok(None);
+    };
+    let is_unchecked = (scan_fail.is_some() && (!has_review || scan_fail != rev_scan))
+        || (nsfw_fail.is_some() && (!has_review || nsfw_fail != rev_nsfw));
+    Ok(is_unchecked.then_some((scan_fail, nsfw_fail)))
 }
 
 /// The one definition of "in the unchecked list": digests of stored, unblocked files
