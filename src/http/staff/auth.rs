@@ -37,6 +37,7 @@ struct MeResponse {
     name: String,
     role: &'static str,
     csrf_token: String,
+    version: &'static str,
 }
 
 #[derive(Serialize)]
@@ -170,6 +171,7 @@ async fn handle_me(
         name: principal.name().to_owned(),
         role: principal.role().as_str(),
         csrf_token: principal.csrf_token().to_owned(),
+        version: env!("CARGO_PKG_VERSION"),
     };
     json_response(StatusCode::OK, &body)
 }

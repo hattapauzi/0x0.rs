@@ -4,6 +4,7 @@ pub mod auth;
 pub mod files;
 pub mod networks;
 pub mod previews;
+pub mod status;
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -29,6 +30,7 @@ use zero_host::{
     media::PosterCache,
     staff::{
         Credential, Principal, SESSION_COOKIE_NAME, Secret, Staff, StaffError, preview::Previews,
+        status::StatusMonitor,
     },
 };
 
@@ -68,6 +70,7 @@ pub struct StaffState {
     pub trusted_proxies: Arc<[IpNet]>,
     pub attribution_days: u32,
     pub previews: Previews,
+    pub status: Arc<StatusMonitor>,
     origin: Arc<OriginAuthority>,
 }
 
@@ -92,6 +95,7 @@ impl StaffState {
         previews: Previews,
     ) -> Result<Self, &'static str> {
         let origin = OriginAuthority::parse(staff_origin)?;
+        let status = Arc::new(StatusMonitor::for_catalog(catalog.clone()));
         Ok(Self {
             staff,
             catalog,
@@ -100,8 +104,14 @@ impl StaffState {
             trusted_proxies,
             attribution_days,
             previews,
+            status,
             origin: Arc::new(origin),
         })
+    }
+
+    pub fn with_status(mut self, status: StatusMonitor) -> Self {
+        self.status = Arc::new(status);
+        self
     }
 }
 
@@ -217,6 +227,7 @@ pub fn router(state: StaffState) -> Router {
         .route("/actions/apply", post(actions::apply))
         .route("/purges/{subject}", get(actions::purge_status))
         .route("/purges/{subject}/retry", post(actions::retry_purge))
+        .route("/status", get(status::get_status))
         .fallback(staff_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),

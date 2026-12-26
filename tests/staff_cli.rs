@@ -781,6 +781,13 @@ async fn remote_without_db(pool: PgPool) {
         .await;
     assert!(history["events"].is_array());
 
+    let status = stack.ok(&["status"]).await;
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(status["components"].is_array());
+    assert!(status["jobs"].is_array());
+    let bad_status = stack.cli(&["status", "--extra"], &[PASSWORD]).await;
+    assert_eq!(bad_status.status.code(), Some(2), "{}", text(&bad_status));
+
     // An API error still ends the session.
     let missing = stack
         .cli(

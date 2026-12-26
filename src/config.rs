@@ -15,6 +15,7 @@ use zero_host::{
     jobs::{EXPIRED_LINK_DAYS, JobKind},
     media::{Sampling, sandbox::SandboxConfig},
     nsfw::Scorer,
+    staff::status::ServerSettings,
 };
 
 mod access;
@@ -122,6 +123,8 @@ pub struct Cli {
     access_preview_max_bytes: Option<u64>,
     #[arg(long, global = true)]
     access_preview_socket: Option<String>,
+    #[arg(long, global = true)]
+    access_status_seconds: Option<u32>,
     #[arg(long, global = true)]
     maintenance_expired_link_days: Option<u32>,
     #[command(subcommand)]
@@ -334,6 +337,8 @@ pub enum StaffCommand {
         #[command(subcommand)]
         command: PurgeCommand,
     },
+    /// Show server health, coverage counts, jobs, components and settings.
+    Status,
 }
 
 #[derive(Args)]
@@ -568,9 +573,46 @@ impl Settings {
     }
 
     /// Sandbox configuration for staff previews, independent of NSFW scoring.
-    #[allow(dead_code)]
     pub fn preview_sandbox(&self) -> SandboxConfig {
         self.access.preview_sandbox(self.public.scratch_dir())
+    }
+
+    /// Non-secret server settings allow-listed for `GET /status`.
+    pub fn server_status_settings(&self) -> ServerSettings {
+        let storage_backend = match self.public.storage {
+            public::StorageSettings::Local { .. } => "local",
+            public::StorageSettings::S3 { .. } => "s3",
+        };
+        ServerSettings {
+            database_max_connections: self.database_max_connections,
+            public_origin: self.public.origin.clone(),
+            public_ui: self.public.ui,
+            public_max_bytes: self.public.max_bytes,
+            retention: self.public.retention,
+            storage_backend,
+            access_development: self.access.development,
+            access_attribution_days: self.access.attribution_days,
+            access_login_attempts: self.access.login_attempts,
+            access_login_window_minutes: self.access.login_window_minutes,
+            access_account_login_attempts: self.access.account_login_attempts,
+            access_upload_starts_per_hour: self.access.upload_starts_per_hour,
+            access_upload_bytes_per_hour: self.access.upload_bytes_per_hour,
+            access_uploads_per_client: self.access.uploads_per_client,
+            access_costly_jobs_per_client: self.access.costly_jobs_per_client,
+            access_uploads_global: self.access.uploads_global,
+            access_costly_jobs_global: self.access.costly_jobs_global,
+            access_previews: self.access.preview.previews,
+            access_preview_seconds: self.access.preview.seconds,
+            access_preview_pictures: self.access.preview.pictures,
+            access_preview_text_bytes: self.access.preview.text_bytes,
+            access_preview_max_bytes: self.access.preview.max_bytes,
+            access_status_seconds: self.access.status_seconds,
+            scan_max_bytes: self.scan_max_bytes,
+            scan_nsfw_score_seconds: self.scan_nsfw_per_frame.as_secs(),
+            scan_nsfw_decode_seconds: self.scan_nsfw_decode.as_secs(),
+            scan_nsfw_decoders: self.scan_nsfw_decoders,
+            scan_nsfw_uploads: self.scan_nsfw_uploads,
+        }
     }
 }
 

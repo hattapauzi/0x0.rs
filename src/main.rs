@@ -29,7 +29,10 @@ use zero_host::{
     media::{self, sandbox::SandboxConfig},
     nsfw,
     scan::Scanner,
-    staff::{MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name},
+    staff::{
+        MAX_PASSWORD_BYTES, Secret, Staff, StaffError, normalize_name,
+        status::{self, StatusSockets},
+    },
 };
 
 fn main() -> ExitCode {
@@ -404,12 +407,12 @@ fn describe_nsfw(policy: scoring::Policy) -> String {
     )
 }
 
-/// The NSFW line of `policy status`, and whether nothing needs attention.
-fn nsfw_status(coverage: Option<scoring::Coverage>) -> (String, bool) {
+/// The NSFW line of `policy status`.
+fn nsfw_status(coverage: Option<scoring::Coverage>) -> String {
     let Some(found) = coverage else {
-        return ("nsfw=off\n".into(), true);
+        return "nsfw=off\n".into();
     };
-    let line = format!(
+    format!(
         "nsfw={} scored={} flagged={} allowed={} never_scored={} not_checkable={} failing={} \
          blocked={}\n",
         found.policy.mode.as_str(),
@@ -420,10 +423,7 @@ fn nsfw_status(coverage: Option<scoring::Coverage>) -> (String, bool) {
         found.not_checkable,
         found.failing,
         found.blocked,
-    );
-    // Anyone can upload a file that cannot be checked: only the host's own failures are
-    // something to act on.
-    (line, found.failing_here == 0 && !found.late)
+    )
 }
 
 fn describe(policy: Policy) -> String {
@@ -514,23 +514,20 @@ async fn run_policy_status(cli: &Cli, lookup: impl Fn(&str) -> Option<String>) -
         eprintln!("policy: status failed");
         return ExitCode::from(1);
     };
-    let (nsfw_line, nsfw_healthy) = nsfw_status(scores);
-    let (text, healthy) = match coverage {
-        None => ("scanning was never configured\n".into(), false),
-        Some(found) => (
-            format!(
-                "{}clean={} never_scanned={} overdue={} too_large={} failing={} infected={}\n\
-                 {nsfw_line}",
-                describe(found.policy),
-                found.clean,
-                found.never_scanned,
-                found.overdue,
-                found.too_large,
-                found.failing,
-                found.infected,
-            ),
-            // Nothing is owed while scanning is off: failures from before only count.
-            (!found.policy.virus || (found.failing == 0 && !found.late)) && nsfw_healthy,
+    let healthy = status::healthy(coverage.as_ref(), scores.as_ref());
+    let nsfw_line = nsfw_status(scores);
+    let text = match coverage {
+        None => "scanning was never configured\n".into(),
+        Some(found) => format!(
+            "{}clean={} never_scanned={} overdue={} too_large={} failing={} infected={}\n\
+             {nsfw_line}",
+            describe(found.policy),
+            found.clean,
+            found.never_scanned,
+            found.overdue,
+            found.too_large,
+            found.failing,
+            found.infected,
         ),
     };
     // Not println!: a closed stdout must not turn into a panic.
@@ -769,6 +766,12 @@ fn read_password_stdin() -> Result<Secret, &'static str> {
 }
 
 async fn run_serve(settings: Settings) -> Result<(), &'static str> {
+    let status_settings = settings.server_status_settings();
+    let status_sockets = StatusSockets {
+        media: settings.media_sandbox_socket.clone(),
+        frames: settings.scan_nsfw_frames_socket.clone(),
+        previews: settings.access.preview.socket.clone(),
+    };
     let scoring = settings.scoring();
     let pool = db::connect_with_max(settings.database, settings.database_max_connections)
         .await
@@ -801,6 +804,8 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         poster_cache: media::PosterCache::default(),
         limiter,
         scanner,
+        status_settings,
+        status_sockets,
     };
     http::serve(
         settings.public_bind,

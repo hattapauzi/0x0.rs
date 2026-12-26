@@ -16,9 +16,12 @@ use super::{
 };
 
 pub const DEFAULT_ATTRIBUTION_DAYS: u32 = 7;
+pub const DEFAULT_STATUS_SECONDS: u32 = 60;
 const MAX_ATTRIBUTION_DAYS: u32 = 3650;
 const MAX_LOGIN_WINDOW_MINUTES: u32 = 1440;
 const DEFAULT_PREVIEW_MAX_BYTES: u64 = 96 * 1024 * 1024;
+const MIN_STATUS_SECONDS: u32 = 10;
+const MAX_STATUS_SECONDS: u32 = 3600;
 
 /// Staff preview concurrency, limits, and optional isolated video sidecar socket.
 #[derive(Clone, PartialEq, Eq)]
@@ -115,6 +118,7 @@ pub struct AccessSettings {
     pub uploads_global: u32,
     pub costly_jobs_global: u32,
     pub preview: PreviewSettings,
+    pub status_seconds: u32,
 }
 
 /// Addresses and the private origin stay out of diagnostics.
@@ -135,6 +139,7 @@ impl fmt::Debug for AccessSettings {
             .field("uploads_global", &self.uploads_global)
             .field("costly_jobs_global", &self.costly_jobs_global)
             .field("preview", &self.preview)
+            .field("status_seconds", &self.status_seconds)
             .finish()
     }
 }
@@ -156,6 +161,7 @@ impl Default for AccessSettings {
             uploads_global: 64,
             costly_jobs_global: 8,
             preview: PreviewSettings::default(),
+            status_seconds: DEFAULT_STATUS_SECONDS,
         }
     }
 }
@@ -182,6 +188,7 @@ pub(super) struct AccessFileConfig {
     preview_text_bytes: Option<u32>,
     preview_max_bytes: Option<u64>,
     preview_socket: Option<String>,
+    status_seconds: Option<u32>,
 }
 
 impl AccessSettings {
@@ -243,6 +250,11 @@ impl AccessSettings {
             ));
         }
         self.preview.validate()?;
+        if !(MIN_STATUS_SECONDS..=MAX_STATUS_SECONDS).contains(&self.status_seconds) {
+            return Err(ConfigError(
+                "access: status_seconds must be between 10 and 3600",
+            ));
+        }
         Ok(())
     }
 
@@ -410,6 +422,13 @@ pub(super) fn load_access(
             "access: costly_jobs_global must be a positive integer",
         )?,
         preview,
+        status_seconds: number(
+            cli.access_status_seconds,
+            lookup("ACCESS_STATUS_SECONDS"),
+            file.status_seconds,
+            defaults.status_seconds,
+            "access: status_seconds must be between 10 and 3600",
+        )?,
     };
     settings.validate(public_origin)?;
     settings.validate_upload_budget(max_upload_size)?;
@@ -589,6 +608,7 @@ mod tests {
         assert_eq!(access.costly_jobs_per_client, 2);
         assert_eq!(access.uploads_global, 64);
         assert_eq!(access.costly_jobs_global, 8);
+        assert_eq!(access.status_seconds, 60);
     }
 
     #[test]
@@ -794,6 +814,36 @@ mod tests {
         assert!(valid(|a| a.attribution_days = 0).is_ok());
         assert!(valid(|a| a.attribution_days = 3650).is_ok());
         assert!(valid(|a| a.attribution_days = 3651).is_err());
+        assert!(valid(|a| a.status_seconds = 9).is_err());
+        assert!(valid(|a| a.status_seconds = 10).is_ok());
+        assert!(valid(|a| a.status_seconds = 3600).is_ok());
+        assert!(valid(|a| a.status_seconds = 3601).is_err());
+    }
+
+    #[test]
+    fn status_seconds_precedence() {
+        let (_dir, path) = config("[access]\nstatus_seconds = 120\n");
+        assert_eq!(load(&path, &[], &[]).unwrap().access.status_seconds, 120);
+        assert_eq!(
+            load(&path, &[], &[("ACCESS_STATUS_SECONDS", "30")])
+                .unwrap()
+                .access
+                .status_seconds,
+            30
+        );
+        assert_eq!(
+            load(
+                &path,
+                &["--access-status-seconds", "45"],
+                &[("ACCESS_STATUS_SECONDS", "30")]
+            )
+            .unwrap()
+            .access
+            .status_seconds,
+            45
+        );
+        assert!(load(&path, &[], &[("ACCESS_STATUS_SECONDS", "9")]).is_err());
+        assert!(load(&path, &[], &[("ACCESS_STATUS_SECONDS", "3601")]).is_err());
     }
 
     #[test]

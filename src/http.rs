@@ -33,7 +33,11 @@ use zero_host::{
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
     scan::Scanner,
-    staff::{Staff, preview::Previews},
+    staff::{
+        Staff,
+        preview::Previews,
+        status::{ServerSettings, StatusMonitor, StatusSockets},
+    },
 };
 
 use crate::{
@@ -57,6 +61,8 @@ pub struct PublicState {
     pub poster_cache: PosterCache,
     pub limiter: Limiter,
     pub scanner: Option<Scanner>,
+    pub status_settings: ServerSettings,
+    pub status_sockets: StatusSockets,
 }
 
 #[cfg(test)]
@@ -77,6 +83,8 @@ impl PublicState {
             poster_cache: PosterCache::default(),
             limiter,
             scanner: None,
+            status_settings: ServerSettings::default(),
+            status_sockets: StatusSockets::default(),
         }
     }
 }
@@ -256,6 +264,11 @@ pub async fn serve(
                 preview.text_bytes as usize,
                 state.access.preview_sandbox(state.settings.scratch_dir()),
             );
+            let status_monitor = StatusMonitor::new(
+                state.catalog.clone(),
+                state.status_sockets.clone(),
+                state.status_settings.clone(),
+            );
             let built = staff::StaffState::new(
                 staff_service,
                 state.catalog.clone(),
@@ -272,7 +285,8 @@ pub async fn serve(
             .map_err(|_| {
                 tracing::error!("invalid staff_origin");
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
-            })?;
+            })?
+            .with_status(status_monitor);
             Some(built)
         }
         None => None,

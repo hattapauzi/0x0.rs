@@ -36,8 +36,8 @@ const RECORD_PAUSE: Duration = Duration::from_secs(1);
 // shortcut: files that are slow to scan can fill every slot, and a `limit` result is not
 // reused; only the upload rate bounds one client. Cap running scans per client if it bites.
 pub(super) const SCAN_SLOTS: usize = 4;
-const MAX_SIGNATURE_AGE: Duration = Duration::from_secs(48 * 3600);
-const MAX_CLOCK_SKEW: Duration = Duration::from_secs(10 * 60);
+pub(crate) const MAX_SIGNATURE_AGE: Duration = Duration::from_secs(48 * 3600);
+pub(crate) const MAX_CLOCK_SKEW: Duration = Duration::from_secs(10 * 60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long content that had a link is kept after a detection.
 const INFECTED_HOLD_DAYS: i32 = 30;
@@ -231,7 +231,7 @@ pub struct Coverage {
     pub late: bool,
 }
 
-async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
+pub(crate) async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
     Ok(sqlx::query_as(
         "SELECT revision, virus, rescan_days FROM fhost.scan_policies
          ORDER BY revision DESC LIMIT 1",
@@ -1199,6 +1199,10 @@ pub async fn apply(
 
 /// One statement, so one snapshot and one reading of the clock. `None`: never configured.
 pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
+    coverage_on(pool).await
+}
+
+pub(crate) async fn coverage_on(executor: impl PgExecutor<'_>) -> Result<Option<Coverage>, Error> {
     Ok(sqlx::query_as(
         "WITH clock AS (SELECT clock_timestamp() AS at),
          policy AS (
@@ -1261,7 +1265,7 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              FROM judged)
          SELECT revision, virus, rescan_days, counts.* FROM policy CROSS JOIN counts",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?)
 }
 

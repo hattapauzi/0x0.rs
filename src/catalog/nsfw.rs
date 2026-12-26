@@ -112,7 +112,7 @@ impl sqlx::FromRow<'_, PgRow> for Policy {
 
 const COLUMNS: &str = "revision, mode, threshold, frame_seconds, max_frames, max_bytes";
 
-async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
+pub(crate) async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1"
     ))
@@ -298,6 +298,10 @@ pub struct Coverage {
 /// One statement, so one snapshot and one reading of the clock. `None`: scoring is off.
 /// Which model is current is not known here, so a score of any model counts.
 pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
+    coverage_on(pool).await
+}
+
+pub(crate) async fn coverage_on(executor: impl PgExecutor<'_>) -> Result<Option<Coverage>, Error> {
     Ok(sqlx::query_as(&format!(
         "WITH clock AS (SELECT clock_timestamp() AS at),
          policy AS (
@@ -364,7 +368,7 @@ pub async fn coverage(pool: &PgPool) -> Result<Option<Coverage>, Error> {
              FROM files CROSS JOIN clock)
          SELECT {COLUMNS}, counts.* FROM policy CROSS JOIN counts"
     ))
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?)
 }
 

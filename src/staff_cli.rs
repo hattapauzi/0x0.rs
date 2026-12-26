@@ -716,6 +716,7 @@ async fn execute(
                 api.post(Method::POST, &path, &json!({})).await?
             }
         },
+        StaffCommand::Status => api.get("/status").await?,
     };
     show(&value)
 }

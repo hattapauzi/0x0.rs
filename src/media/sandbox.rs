@@ -2140,6 +2140,22 @@ async fn read_bounded_truncate<R: AsyncRead + Unpin>(
     Ok(out)
 }
 
+/// Whether a media sidecar answers within 5 seconds. Sends an unknown operation, which
+/// the sidecar rejects with `STATUS_INVALID` before taking its job lock.
+pub async fn answers(socket: &Path) -> bool {
+    const PING_TIMEOUT: Duration = Duration::from_secs(5);
+    let work = async {
+        let mut stream = UnixStream::connect(socket).await.ok()?;
+        stream
+            .write_all(&request_header(0, VideoFormat::Mp4, 0))
+            .await
+            .ok()?;
+        let (status, _) = read_reply_header(&mut stream).await.ok()?;
+        Some(status == STATUS_INVALID)
+    };
+    matches!(timeout(PING_TIMEOUT, work).await, Ok(Some(true)))
+}
+
 async fn call_sidecar(
     socket: &Path,
     op: u8,

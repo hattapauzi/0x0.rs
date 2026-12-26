@@ -3,6 +3,7 @@ pub mod audit;
 pub mod impact;
 pub mod preview;
 pub mod sessions;
+pub mod status;
 pub mod tokens;
 
 use std::{fmt, net::IpAddr, sync::Arc};
