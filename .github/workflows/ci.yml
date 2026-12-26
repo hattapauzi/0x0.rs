@@ -235,3 +235,91 @@ jobs:
             '
             docker image rm -f "0x0-ci-check:$target" >/dev/null
           done
+
+  arm64:
+    name: ARM64 format, lint, Rust suite, media sandbox, NSFW model and Compose
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fhost
+          POSTGRES_DB: fhost
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U fhost -d fhost"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: v0-rust-${{ runner.arch }}
+
+      - name: Install media sandbox and client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
+          command -v bwrap ffmpeg ffprobe psql curl python3 openssl
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint offline without database URL
+        run: env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build offline without database URL
+        run: env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
+
+      - name: Run unit and PostgreSQL integration tests
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: cargo test --locked
+
+      - name: Run media sandbox verification (host bwrap and Compose sidecar)
+        run: bash tests/media-sandbox.sh
+
+      - name: Cache the NSFW model
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: nsfw-model-${{ runner.arch }}
+          shared-key: 432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404
+          cache-directories: ${{ runner.temp }}/nsfw
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+
+      - name: Run the NSFW model test (real model)
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/nsfw/model.onnx"
+          if [[ -f $model ]]; then
+            NSFW_MODEL_FILE=$model bash tests/nsfw-model.sh
+          else
+            mkdir -p "$RUNNER_TEMP/nsfw"
+            part="$RUNNER_TEMP/model.onnx.part"
+            curl -fsSL --proto '=https' --retry 3 --retry-max-time 600 --max-time 600 -o "$part" \
+              https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx
+            echo "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404  $part" | sha256sum -c -
+            mv -- "$part" "$model"
+            bash tests/nsfw-model.sh
+          fi
+
+      - name: Run Compose smoke test
+        env:
+          NSFW_MODEL_FILE: ${{ runner.temp }}/nsfw/model.onnx
+        run: bash tests/compose.sh
