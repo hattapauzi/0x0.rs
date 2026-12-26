@@ -30,8 +30,8 @@ use tokio::{
 };
 
 use super::{
-    MAX_MEDIA_DIMENSION, MAX_POSTER_BYTES, MAX_PROBE_BYTES, MediaError, RASTER_DEADLINE, Sampled,
-    Sampling, choose, mp4, random,
+    Background, MAX_MEDIA_DIMENSION, MAX_PICTURES_AT, MAX_POSTER_BYTES, MAX_PROBE_BYTES,
+    MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, choose, mp4, random,
 };
 use crate::{
     nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
@@ -44,8 +44,11 @@ const PROTO_VERSION: u8 = 1;
 const OP_PROBE: u8 = 1;
 const OP_POSTER: u8 = 2;
 const OP_FRAMES: u8 = 3;
+const OP_PICTURES: u8 = 4;
 /// A frame on the wire: its time in ms, big-endian, and its pixels.
 const FRAME_RECORD: usize = 8 + FRAME_BYTES;
+/// A picture on the wire: its time in ms, background tag (0/1/2), and its pixels.
+const PICTURE_RECORD: usize = 8 + 1 + FRAME_BYTES;
 /// The longest a frames job may ask the sidecar for, and its scratch space beyond the input.
 const MAX_FRAMES_TIMEOUT: Duration = Duration::from_secs(600);
 const SCRATCH_HEADROOM: u64 = 16 * 1024 * 1024;
@@ -879,6 +882,78 @@ pub(super) async fn run_raster_frames(
     Ok(output.stdout)
 }
 
+/// The raster worker's pictures mode: no validation or frame slots taken, partial output
+/// kept on timeout.
+pub(super) async fn run_raster_pictures(
+    input: &mut Scratch,
+    format_token: &str,
+    pick: Pick,
+    config: &SandboxConfig,
+) -> Result<Pictures, MediaError> {
+    let decode_bin = match &config.decode_bin {
+        Some(path) => path.clone(),
+        None => env::current_exe().map_err(|_| MediaError::SandboxUnavailable)?,
+    };
+    let (_dir, input_path) = copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes)
+        .await
+        .map_err(|error| match error {
+            MediaError::Unavailable => MediaError::SandboxUnavailable,
+            error => error,
+        })?;
+    let ruleset = build_job_ruleset(&input_path, None, Some(&decode_bin))
+        .map_err(|_| MediaError::SandboxUnavailable)?;
+
+    let mut cmd = Command::new(&decode_bin);
+    cmd.arg("decode-raster")
+        .arg("--format")
+        .arg(format_token)
+        .arg("--input")
+        .arg(&input_path)
+        .arg("--pictures");
+    match &pick {
+        Pick::Sampled(sampling) => {
+            cmd.arg("--frame-seconds")
+                .arg(sampling.seconds.to_string())
+                .arg("--max-frames")
+                .arg(sampling.max_frames.to_string());
+        }
+        Pick::At(times) => {
+            for at in times {
+                cmd.arg("--at").arg(at.to_string());
+            }
+        }
+    }
+
+    let limits = SpawnLimits {
+        cpu_secs: SpawnLimits::media(config.frames_timeout).cpu_secs,
+        ..SpawnLimits::raster()
+    };
+    let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let max_records = pick.max_records();
+    let res = spawn_and_collect_inner(
+        cmd,
+        |out| read_picture_records(out, max_records, Arc::clone(&collected)),
+        config.frames_timeout,
+        limits,
+        false,
+        Some(ruleset),
+    )
+    .await;
+    let frames = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
+    match res {
+        Ok(_) if frames.is_empty() => Err(MediaError::Invalid),
+        Ok(_) => Ok(Pictures {
+            frames,
+            complete: true,
+        }),
+        Err(SpawnError::Media(MediaError::Timeout)) if !frames.is_empty() => Ok(Pictures {
+            frames,
+            complete: false,
+        }),
+        Err(err) => Err(raster_error(err)),
+    }
+}
+
 /// One frame record.
 async fn read_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Sampled> {
     let mut at_ms = [0u8; 8];
@@ -914,6 +989,51 @@ async fn read_records<R: AsyncRead + Unpin>(
         frames.push(frame);
     }
     Ok(frames)
+}
+
+/// One picture record: timestamp, background tag, and pixels.
+async fn read_picture_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Picture> {
+    let mut header = [0u8; 9];
+    reader.read_exact(&mut header).await?;
+    let at_ms = u64::from_be_bytes(header[..8].try_into().unwrap());
+    let background = Background::from_wire(header[8])
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid background"))?;
+    let mut rgb = vec![0; FRAME_BYTES];
+    reader.read_exact(&mut rgb).await?;
+    Ok(Picture {
+        at_ms,
+        background,
+        frame: Frame::new(rgb).ok_or(ErrorKind::InvalidData)?,
+    })
+}
+
+/// Reads picture records incrementally into `collected` so partial frames survive a timeout.
+async fn read_picture_records<R: AsyncRead + Unpin>(
+    reader: R,
+    max: usize,
+    collected: Arc<std::sync::Mutex<Vec<Picture>>>,
+) -> Result<(), MediaError> {
+    let mut reader = tokio::io::BufReader::new(reader);
+    loop {
+        if reader
+            .fill_buf()
+            .await
+            .map_err(|_| MediaError::Unavailable)?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        if collected.lock().unwrap_or_else(|e| e.into_inner()).len() >= max {
+            return Err(MediaError::TooLarge);
+        }
+        let picture = read_picture_record(&mut reader)
+            .await
+            .map_err(|_| MediaError::Invalid)?;
+        collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(picture);
+    }
 }
 
 /// One frames job on a video, in whichever sandbox this process uses.
@@ -976,7 +1096,7 @@ impl FrameJob<'_> {
 
     /// Every picture of the video stream, as the file holds them or, with `edits`, as its
     /// edit list shows them.
-    async fn pictures(&self, edits: bool) -> Result<Vec<Picture>, MediaError> {
+    async fn pictures(&self, edits: bool) -> Result<Vec<ListedPicture>, MediaError> {
         let mut args = vec!["-v", "error"];
         args.extend(frames_input_args(self.format, edits));
         args.extend([
@@ -1039,7 +1159,7 @@ impl FrameJob<'_> {
     /// Which of `pictures` to decode, ascending.
     async fn choose_pictures(
         &self,
-        pictures: &[Picture],
+        pictures: &[ListedPicture],
         sampling: Sampling,
     ) -> Result<Vec<usize>, MediaError> {
         let gap = u64::from(sampling.seconds) * 1_000_000;
@@ -1076,15 +1196,32 @@ impl FrameJob<'_> {
         choose(&since_first(pictures), gap, max, random)
     }
 
-    /// Sends every frame that `sampling` asks for, or fails.
-    ///
-    /// Lengths, indexes and keyframe marks are the uploader's word, so nothing is seeked:
-    /// the pictures are listed, and one pass from the start decodes the chosen ones.
-    async fn frames(
+    async fn pick_indices(
         &self,
-        sampling: Sampling,
-        to: mpsc::Sender<(u64, Vec<u8>)>,
-    ) -> Result<(), MediaError> {
+        pictures: &[ListedPicture],
+        since_start: &[u64],
+        pick: &Pick,
+    ) -> Result<Vec<usize>, MediaError> {
+        match pick {
+            Pick::Sampled(sampling) => self.choose_pictures(pictures, *sampling).await,
+            Pick::At(wanted_ms) => {
+                if self.format == VideoFormat::Mp4 && self.pictures(true).await?.is_empty() {
+                    return Err(MediaError::Invalid);
+                }
+                let mut chosen = Vec::with_capacity(wanted_ms.len());
+                for &t in wanted_ms {
+                    let idx = since_start.partition_point(|&us| us / 1000 < t);
+                    if since_start.get(idx).is_none_or(|&us| us / 1000 != t) {
+                        return Err(MediaError::Invalid);
+                    }
+                    chosen.push(idx);
+                }
+                Ok(chosen)
+            }
+        }
+    }
+
+    async fn prepare(&self) -> Result<(Vec<ListedPicture>, Vec<u64>), MediaError> {
         let input = self.input_arg()?;
         let mut args = vec!["-v", "error"];
         args.extend(frames_input_args(self.format, false));
@@ -1111,8 +1248,18 @@ impl FrameJob<'_> {
         if since_start.is_empty() {
             return Err(MediaError::Invalid);
         }
-        let chosen = self.choose_pictures(&pictures, sampling).await?;
+        Ok((pictures, since_start))
+    }
 
+    async fn decode_chosen(
+        &self,
+        pictures: &[ListedPicture],
+        since_start: &[u64],
+        chosen: &[usize],
+        stop_early: bool,
+        to: mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<(), MediaError> {
+        let input = self.input_arg()?;
         // Each chosen picture is asked for by its own time, to within ffprobe's rounding.
         let terms: Vec<String> = chosen
             .iter()
@@ -1123,8 +1270,14 @@ impl FrameJob<'_> {
             })
             .collect();
         let filter = format!("select='{}',{}", any_of(&terms), scale_filter());
-        // One more than chosen shows that two pictures answered to one time.
-        let limit = (chosen.len() + 1).to_string();
+        // `frames` allows one extra to catch two pictures answering one time; `pictures` stops
+        // as soon as the last wanted picture has been decoded.
+        let limit = if stop_early {
+            chosen.len()
+        } else {
+            chosen.len() + 1
+        }
+        .to_string();
         let mut args = vec!["-v", "error", "-nostdin"];
         args.extend(frames_input_args(self.format, false));
         args.extend([
@@ -1179,6 +1332,33 @@ impl FrameJob<'_> {
             return Err(MediaError::Invalid);
         }
         Ok(())
+    }
+
+    /// Sends every frame that `sampling` asks for, or fails.
+    ///
+    /// Lengths, indexes and keyframe marks are the uploader's word, so nothing is seeked:
+    /// the pictures are listed, and one pass from the start decodes the chosen ones.
+    async fn frames(
+        &self,
+        sampling: Sampling,
+        to: mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<(), MediaError> {
+        let (pictures, since_start) = self.prepare().await?;
+        let chosen = self.choose_pictures(&pictures, sampling).await?;
+        self.decode_chosen(&pictures, &since_start, &chosen, false, to)
+            .await
+    }
+
+    /// Sends every picture that `pick` asks for, stopping after the last wanted picture.
+    async fn run_pick(
+        &self,
+        pick: &Pick,
+        to: mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<(), MediaError> {
+        let (pictures, since_start) = self.prepare().await?;
+        let chosen = self.pick_indices(&pictures, &since_start, pick).await?;
+        self.decode_chosen(&pictures, &since_start, &chosen, true, to)
+            .await
     }
 }
 
@@ -1277,7 +1457,7 @@ async fn read_packets<R: AsyncRead + Unpin>(
 }
 
 /// A listed picture: when it is shown, in µs, and where in the file it is.
-struct Picture {
+struct ListedPicture {
     at: i64,
     pos: u64,
 }
@@ -1288,8 +1468,8 @@ async fn read_pictures<R: AsyncRead + Unpin>(
     reader: R,
     edits: bool,
     reorder: usize,
-) -> Result<Vec<Picture>, MediaError> {
-    let mut pictures: Vec<Picture> = Vec::new();
+) -> Result<Vec<ListedPicture>, MediaError> {
+    let mut pictures: Vec<ListedPicture> = Vec::new();
     // The latest time among the pictures too far back to be out of order with the next.
     let mut settled = i64::MIN;
     read_packets(reader, |pts, rest| {
@@ -1324,7 +1504,7 @@ async fn read_pictures<R: AsyncRead + Unpin>(
         if !edits && at < settled {
             return Err(MediaError::Invalid);
         }
-        pictures.push(Picture {
+        pictures.push(ListedPicture {
             at,
             pos: pos.unwrap_or(u64::MAX),
         });
@@ -1337,7 +1517,7 @@ async fn read_pictures<R: AsyncRead + Unpin>(
 }
 
 /// Each picture's time counted from the first.
-fn since_first(pictures: &[Picture]) -> Vec<u64> {
+fn since_first(pictures: &[ListedPicture]) -> Vec<u64> {
     let first = pictures.first().map_or(0, |picture| picture.at);
     pictures.iter().map(|p| p.at.abs_diff(first)).collect()
 }
@@ -1408,6 +1588,53 @@ pub(super) async fn video_frames(
     let (done, frames) = tokio::join!(job.frames(sampling, to), collect);
     done?;
     frames
+}
+
+pub(super) async fn video_pictures(
+    input: &mut Scratch,
+    format: VideoFormat,
+    pick: Pick,
+    config: &SandboxConfig,
+) -> Result<Pictures, MediaError> {
+    if let Some(socket) = &config.socket {
+        return sidecar_pictures(socket, format, &pick, input, config).await;
+    }
+    let (_dir, input_path, out_dir) =
+        copy_to_job_paths(input, &config.scratch_dir, config.max_input_bytes).await?;
+    let job = FrameJob {
+        config,
+        input: &input_path,
+        out_dir: &out_dir,
+        bwrap: true,
+        format,
+        deadline: Instant::now() + config.frames_timeout,
+    };
+    let (to, mut from) = mpsc::channel(1);
+    let collect = async {
+        let mut frames = Vec::new();
+        while let Some((at_ms, rgb)) = from.recv().await {
+            let frame = Frame::new(rgb).ok_or(MediaError::Unavailable)?;
+            frames.push(Picture {
+                at_ms,
+                background: None,
+                frame,
+            });
+        }
+        Ok::<_, MediaError>(frames)
+    };
+    let (done, collected) = tokio::join!(job.run_pick(&pick, to), collect);
+    let frames = collected?;
+    match done {
+        Ok(()) => Ok(Pictures {
+            frames,
+            complete: true,
+        }),
+        Err(MediaError::Timeout) if !frames.is_empty() => Ok(Pictures {
+            frames,
+            complete: false,
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
@@ -1604,7 +1831,7 @@ async fn copy_to_job_input(
         .await
         .map_err(|_| MediaError::Unavailable)?;
     let mut copied = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = src
             .read(&mut buf)
@@ -1931,7 +2158,14 @@ async fn call_sidecar(
             .write_all(&request_header(op, format, size))
             .await
             .map_err(|_| MediaError::SandboxUnavailable)?;
-        send_input(&mut stream, input, size).await?;
+        if let Err(err) = send_input(&mut stream, input, size).await {
+            if err == MediaError::SandboxUnavailable
+                && let Ok((status, 0)) = read_reply_header(&mut stream).await
+            {
+                return Err(status_error(status));
+            }
+            return Err(err);
+        }
 
         let (status, payload_len) = read_reply_header(&mut stream).await?;
         if payload_len > max_resp {
@@ -2016,6 +2250,92 @@ async fn sidecar_frames(
     match timeout(deadline, work).await {
         Ok(Err(MediaError::SandboxUnavailable)) => Err(MediaError::Invalid),
         Ok(done) => done,
+        Err(_) => Err(MediaError::Timeout),
+    }
+}
+
+/// Requests `OP_PICTURES = 4` from the sidecar; returns partial frames with `complete: false`
+/// on timeout when at least one picture has arrived.
+async fn sidecar_pictures(
+    socket: &Path,
+    format: VideoFormat,
+    pick: &Pick,
+    input: &mut Scratch,
+    config: &SandboxConfig,
+) -> Result<Pictures, MediaError> {
+    let size = input_size(input, config.max_input_bytes).await?;
+    let asked_at = Instant::now();
+    let accept_deadline = config.frames_timeout.saturating_add(config.timeout);
+    let accepted = async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| MediaError::SandboxUnavailable)?;
+        let millis = u32::try_from(config.frames_timeout.as_millis()).unwrap_or(u32::MAX);
+        let mut request = request_header(OP_PICTURES, format, size).to_vec();
+        request.extend_from_slice(&millis.to_be_bytes());
+        match pick {
+            Pick::Sampled(sampling) => {
+                request.extend_from_slice(&[0, 0, 0, 0]);
+                request.extend_from_slice(&sampling.seconds.to_be_bytes());
+                request.extend_from_slice(&sampling.max_frames.to_be_bytes());
+            }
+            Pick::At(times) => {
+                request.extend_from_slice(&[1, 0, 0, 0]);
+                request.extend_from_slice(&(times.len() as u32).to_be_bytes());
+                request.extend_from_slice(&0u32.to_be_bytes());
+                for &at in times {
+                    request.extend_from_slice(&at.to_be_bytes());
+                }
+            }
+        }
+        stream
+            .write_all(&request)
+            .await
+            .map_err(|_| MediaError::SandboxUnavailable)?;
+        match read_reply_header(&mut stream).await? {
+            (STATUS_OK, 0) => Ok(stream),
+            // A sidecar from before this operation calls it invalid.
+            (STATUS_INVALID, _) => Err(MediaError::SandboxUnavailable),
+            (status, _) => Err(status_error(status)),
+        }
+    };
+    let mut stream = timeout(accept_deadline, accepted)
+        .await
+        .unwrap_or(Err(MediaError::SandboxUnavailable))?;
+
+    let remaining = config
+        .frames_timeout
+        .saturating_sub(asked_at.elapsed())
+        .saturating_add(config.timeout);
+    let max_records = pick.max_records();
+    let mut frames = Vec::new();
+    let work = async {
+        send_input(&mut stream, input, size).await?;
+
+        loop {
+            match read_reply_header(&mut stream).await? {
+                (STATUS_OK, 0) if !frames.is_empty() => return Ok(true),
+                (STATUS_TIMEOUT, 0) if !frames.is_empty() => return Ok(false),
+                (STATUS_OK, PICTURE_RECORD) if frames.len() < max_records => {
+                    let picture = read_picture_record(&mut stream)
+                        .await
+                        .map_err(|_| MediaError::SandboxUnavailable)?;
+                    frames.push(picture);
+                }
+                (STATUS_OK, _) => return Err(MediaError::SandboxUnavailable),
+                (status, _) => return Err(status_error(status)),
+            }
+        }
+    };
+
+    match timeout(remaining, work).await {
+        Ok(Ok(complete)) => Ok(Pictures { frames, complete }),
+        Ok(Err(MediaError::SandboxUnavailable)) => Err(MediaError::Invalid),
+        Ok(Err(err)) => Err(err),
+        Err(_) if !frames.is_empty() => Ok(Pictures {
+            frames,
+            complete: false,
+        }),
         Err(_) => Err(MediaError::Timeout),
     }
 }
@@ -2136,22 +2456,32 @@ async fn hung_up(client: RawFd) {
     }
 }
 
-/// The sidecar's side of a frames job, with the video already in `input`.
-async fn answer_frames(
+/// Streams decoded frames or pictures back to the client while watching for hang-up.
+async fn answer_stream_job(
     stream: &mut UnixStream,
-    job: FrameJob<'_>,
-    sampling: Sampling,
+    deadline: Instant,
+    io_timeout: Duration,
+    with_bg: bool,
+    run: impl Future<Output = Result<(), MediaError>>,
+    mut from: mpsc::Receiver<(u64, Vec<u8>)>,
 ) -> io::Result<()> {
     // Writing has no limit of its own, so a client that stops reading is cut off here.
-    let cutoff = job.deadline + job.config.timeout;
-    let (to, mut from) = mpsc::channel::<(u64, Vec<u8>)>(1);
+    let cutoff = deadline + io_timeout;
     let client = stream.as_raw_fd();
     let out = &mut *stream;
+    let record_len = if with_bg {
+        PICTURE_RECORD
+    } else {
+        FRAME_RECORD
+    };
     // A failed write drops the receiver, which ends the job at its next frame.
     let write = async move {
         while let Some((at_ms, rgb)) = from.recv().await {
-            write_reply_header(out, STATUS_OK, FRAME_RECORD).await?;
+            write_reply_header(out, STATUS_OK, record_len).await?;
             out.write_all(&at_ms.to_be_bytes()).await?;
+            if with_bg {
+                out.write_all(&[0u8]).await?;
+            }
             out.write_all(&rgb).await?;
         }
         Ok::<_, io::Error>(())
@@ -2159,7 +2489,7 @@ async fn answer_frames(
     // Dropping the job kills its processes.
     let work = async {
         tokio::select! {
-            done = async { tokio::join!(job.frames(sampling, to), write) } => Some(done),
+            done = async { tokio::join!(run, write) } => Some(done),
             () = hung_up(client) => None,
         }
     };
@@ -2169,6 +2499,42 @@ async fn answer_frames(
     written?;
     let status = done.map_or_else(error_status, |()| STATUS_OK);
     write_sidecar_response(stream, status, &[]).await
+}
+
+/// The sidecar's side of a frames job, with the video already in `input`.
+async fn answer_frames(
+    stream: &mut UnixStream,
+    job: FrameJob<'_>,
+    sampling: Sampling,
+) -> io::Result<()> {
+    let (to, from) = mpsc::channel::<(u64, Vec<u8>)>(1);
+    answer_stream_job(
+        stream,
+        job.deadline,
+        job.config.timeout,
+        false,
+        job.frames(sampling, to),
+        from,
+    )
+    .await
+}
+
+/// The sidecar's side of a pictures job, with the video already in `input`.
+async fn answer_pictures(
+    stream: &mut UnixStream,
+    job: FrameJob<'_>,
+    pick: &Pick,
+) -> io::Result<()> {
+    let (to, from) = mpsc::channel::<(u64, Vec<u8>)>(1);
+    answer_stream_job(
+        stream,
+        job.deadline,
+        job.config.timeout,
+        true,
+        job.run_pick(pick, to),
+        from,
+    )
+    .await
 }
 
 /// Mandatory runtime containment self-check executed by `0x0 media-sandbox`
@@ -2301,10 +2667,22 @@ pub async fn run_sidecar(socket_path: &Path, config: &SandboxConfig) -> Result<(
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
         .map_err(|_| "media-sandbox: failed to set socket permissions".to_owned())?;
 
-    let job_lock = Arc::new(Mutex::new(()));
-    let cfg = Arc::new(config.clone());
-
     let shutdown = sidecar_shutdown_signal()?;
+    serve_sidecar_listener(listener, config.clone(), shutdown).await;
+
+    let _ = fs::remove_file(socket_path);
+    Ok(())
+}
+
+/// Serve an already-bound sidecar socket listener until `shutdown` resolves.
+/// Production callers must enter via [`run_sidecar`] so containment and scratch checks run first.
+pub async fn serve_sidecar_listener(
+    listener: UnixListener,
+    config: SandboxConfig,
+    shutdown: impl Future<Output = ()>,
+) {
+    let job_lock = Arc::new(Mutex::new(()));
+    let cfg = Arc::new(config);
     tokio::pin!(shutdown);
 
     loop {
@@ -2317,15 +2695,12 @@ pub async fn run_sidecar(socket_path: &Path, config: &SandboxConfig) -> Result<(
                 };
                 let lock = Arc::clone(&job_lock);
                 let cfg = Arc::clone(&cfg);
-                tokio::spawn(async move {
+                tokio::spawn(Box::pin(async move {
                     let _ = handle_sidecar_conn(stream, lock, cfg).await;
-                });
+                }));
             }
         }
     }
-
-    let _ = fs::remove_file(socket_path);
-    Ok(())
 }
 
 fn sidecar_shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String> {
@@ -2362,11 +2737,71 @@ async fn write_sidecar_response(
     stream.flush().await
 }
 
+enum StreamJob {
+    Frames(Sampling, Duration),
+    Pictures(Pick, Instant),
+}
+
+async fn read_pictures_params(
+    stream: &mut UnixStream,
+    asked_at: Instant,
+) -> Result<(Pick, Instant), u8> {
+    let mut fields = [0u8; 16];
+    if timeout(Duration::from_secs(5), stream.read_exact(&mut fields))
+        .await
+        .is_err()
+    {
+        return Err(STATUS_INVALID);
+    }
+    let millis = u32::from_be_bytes([fields[0], fields[1], fields[2], fields[3]]);
+    let mode = fields[4];
+    if fields[5..8] != [0, 0, 0] {
+        return Err(STATUS_INVALID);
+    }
+    let a = u32::from_be_bytes([fields[8], fields[9], fields[10], fields[11]]);
+    let b = u32::from_be_bytes([fields[12], fields[13], fields[14], fields[15]]);
+    let limit = Duration::from_millis(millis.into());
+    if limit > MAX_FRAMES_TIMEOUT {
+        return Err(STATUS_INVALID);
+    }
+    let pick = match mode {
+        0 => Pick::Sampled(Sampling {
+            seconds: a,
+            max_frames: b,
+        }),
+        1 => {
+            let count = a as usize;
+            if !(1..=MAX_PICTURES_AT).contains(&count) || b != 0 {
+                return Err(STATUS_INVALID);
+            }
+            let mut raw = [0u8; MAX_PICTURES_AT * 8];
+            let slice = &mut raw[..count * 8];
+            if timeout(Duration::from_secs(5), stream.read_exact(slice))
+                .await
+                .is_err()
+            {
+                return Err(STATUS_INVALID);
+            }
+            let times: Vec<u64> = slice
+                .chunks_exact(8)
+                .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+            Pick::At(times)
+        }
+        _ => return Err(STATUS_INVALID),
+    };
+    if !pick.valid() {
+        return Err(STATUS_INVALID);
+    }
+    Ok((pick, asked_at + limit))
+}
+
 async fn handle_sidecar_conn(
     mut stream: UnixStream,
     job_lock: Arc<Mutex<()>>,
     config: Arc<SandboxConfig>,
 ) -> io::Result<()> {
+    let asked_at = Instant::now();
     let mut hdr = [0u8; 16];
     if timeout(Duration::from_secs(5), stream.read_exact(&mut hdr))
         .await
@@ -2378,7 +2813,7 @@ async fn handle_sidecar_conn(
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let op = hdr[5];
-    if !matches!(op, OP_PROBE | OP_POSTER | OP_FRAMES) {
+    if !matches!(op, OP_PROBE | OP_POSTER | OP_FRAMES | OP_PICTURES) {
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let Some(format) = VideoFormat::from_u8(hdr[6]) else {
@@ -2394,39 +2829,54 @@ async fn handle_sidecar_conn(
         return write_sidecar_response(&mut stream, STATUS_TOO_LARGE, &[]).await;
     }
 
-    // Frames: what to take and for how long, within this sidecar's own limits.
-    let frames = if op == OP_FRAMES {
-        let mut fields = [0u8; 12];
-        let read = timeout(Duration::from_secs(5), stream.read_exact(&mut fields)).await;
-        if !matches!(read, Ok(Ok(_))) {
-            return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+    // Frames / pictures: what to take and for how long, within this sidecar's own limits.
+    let stream_job = match op {
+        OP_FRAMES => {
+            let mut fields = [0u8; 12];
+            let read = timeout(Duration::from_secs(5), stream.read_exact(&mut fields)).await;
+            if !matches!(read, Ok(Ok(_))) {
+                return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+            }
+            let [seconds, max_frames, millis] = [0, 4, 8].map(|at| {
+                u32::from_be_bytes([fields[at], fields[at + 1], fields[at + 2], fields[at + 3]])
+            });
+            let sampling = Sampling {
+                seconds,
+                max_frames,
+            };
+            let limit = Duration::from_millis(millis.into());
+            if !sampling.valid() || limit > MAX_FRAMES_TIMEOUT {
+                return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
+            }
+            Some(StreamJob::Frames(sampling, limit))
         }
-        let [seconds, max_frames, millis] = [0, 4, 8].map(|at| {
-            u32::from_be_bytes([fields[at], fields[at + 1], fields[at + 2], fields[at + 3]])
-        });
-        let sampling = Sampling {
-            seconds,
-            max_frames,
-        };
-        let limit = Duration::from_millis(millis.into());
-        if !sampling.valid() || limit > MAX_FRAMES_TIMEOUT {
-            return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
-        }
-        Some((sampling, limit))
-    } else {
-        None
+        OP_PICTURES => match read_pictures_params(&mut stream, asked_at).await {
+            Ok((pick, deadline)) => Some(StreamJob::Pictures(pick, deadline)),
+            Err(status) => return write_sidecar_response(&mut stream, status, &[]).await,
+        },
+        _ => None,
     };
 
-    let _permit = if op != OP_PROBE {
-        match job_lock.try_lock_owned() {
+    let _permit = match &stream_job {
+        Some(StreamJob::Pictures(_, deadline)) => {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let client = stream.as_raw_fd();
+            tokio::select! {
+                res = timeout(wait, job_lock.lock_owned()) => match res {
+                    Ok(guard) => guard,
+                    Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
+                },
+                () = hung_up(client) => return Ok(()),
+            }
+        }
+        _ if op != OP_PROBE => match job_lock.try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
-        }
-    } else {
-        match timeout(Duration::from_secs(5), job_lock.lock_owned()).await {
+        },
+        _ => match timeout(Duration::from_secs(5), job_lock.lock_owned()).await {
             Ok(guard) => guard,
             Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
-        }
+        },
     };
 
     // Single isolated 0o700 tempdir under /tmp removed immediately on drop.
@@ -2456,13 +2906,13 @@ async fn handle_sidecar_conn(
     };
 
     // The client sends the video only once the request is accepted.
-    if frames.is_some() {
+    if stream_job.is_some() {
         write_sidecar_response(&mut stream, STATUS_OK, &[]).await?;
     }
 
     let receive = async {
         let mut remaining = input_len;
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
             let n = stream.read(&mut buf[..want]).await?;
@@ -2484,7 +2934,7 @@ async fn handle_sidecar_conn(
         }
         _ => {
             // A video that does not arrive says nothing about the file, only about this job.
-            let status = if frames.is_some() {
+            let status = if stream_job.is_some() {
                 STATUS_UNAVAILABLE
             } else {
                 STATUS_INVALID
@@ -2493,16 +2943,27 @@ async fn handle_sidecar_conn(
         }
     }
 
-    if let Some((sampling, limit)) = frames {
+    if let Some(stream_job) = stream_job {
+        let deadline = match &stream_job {
+            StreamJob::Frames(_, limit) => Instant::now() + *limit,
+            StreamJob::Pictures(_, deadline) => *deadline,
+        };
         let job = FrameJob {
             config: &config,
             input: &input_path,
             out_dir: &out_dir,
             bwrap: false,
             format,
-            deadline: Instant::now() + limit,
+            deadline,
         };
-        return answer_frames(&mut stream, job, sampling).await;
+        return match stream_job {
+            StreamJob::Frames(sampling, _) => {
+                Box::pin(answer_frames(&mut stream, job, sampling)).await
+            }
+            StreamJob::Pictures(pick, _) => {
+                Box::pin(answer_pictures(&mut stream, job, &pick)).await
+            }
+        };
     }
 
     let input_str = match input_path.to_str() {

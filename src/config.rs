@@ -193,6 +193,12 @@ pub enum Command {
         frame_seconds: Option<u32>,
         #[arg(long, requires = "frame_seconds", value_parser = clap::value_parser!(u32).range(1..=600))]
         max_frames: Option<u32>,
+        /// Write picture records (with background byte) instead of frame records.
+        #[arg(long)]
+        pictures: bool,
+        /// Specific timestamps in milliseconds to extract (1 to 12, ascending, distinct).
+        #[arg(long, conflicts_with_all = ["frame_seconds", "max_frames"])]
+        at: Vec<u64>,
     },
     /// Internal diagnostic probe verifying per-job Landlock ruleset enforcement.
     #[command(hide = true)]

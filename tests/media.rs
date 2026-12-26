@@ -20,7 +20,7 @@ use tokio::{
 use zero_host::{
     catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     media::{
-        self, MediaError, PosterCache, Sampled, Sampling,
+        self, Background, MediaError, Pick, Picture, Pictures, PosterCache, Sampled, Sampling,
         sandbox::{self, SandboxConfig, VideoFormat},
     },
     retention::Retention,
@@ -3592,4 +3592,565 @@ async fn frames_from_a_running_sidecar() {
             started.elapsed()
         );
     }
+}
+
+// --- Pictures at given times ---
+
+const GREEN: [u8; 3] = [0, 255, 0];
+
+fn picture_pixel(picture: &Picture, x: usize, y: usize) -> [u8; 3] {
+    let at = (y * 384 + x) * 3;
+    picture.frame.rgb()[at..at + 3].try_into().unwrap()
+}
+
+async fn pictures_of(
+    token: &str,
+    bytes: &[u8],
+    pick: Pick,
+    config: &SandboxConfig,
+) -> Result<Pictures, MediaError> {
+    let mut scratch = scratch_from(bytes, &config.scratch_dir).await;
+    media::pictures(&mut scratch, &format_facts(token), pick, config).await
+}
+
+fn green_with_red_middle(name: &str, rate: &str, codec: &[&str]) -> Vec<u8> {
+    let source = format!(
+        "color=c=0x00ff00:s=64x48:r={rate}:d=5,drawbox=enable='between(t,2,2.95)':color=red:t=fill"
+    );
+    encode(name, &[&["-f", "lavfi", "-i", &source], codec].concat())
+}
+
+fn long_slow_video(dir: &Path) -> Vec<u8> {
+    let part = dir.join("part.mp4");
+    let long = dir.join("long.mp4");
+    let ffmpeg = |args: &[&str]| {
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1920x1080:r=30:d=2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "42",
+        "-pix_fmt",
+        "yuv420p",
+        part.to_str().unwrap(),
+    ]);
+    ffmpeg(&[
+        "-stream_loop",
+        "79",
+        "-i",
+        part.to_str().unwrap(),
+        "-c",
+        "copy",
+        long.to_str().unwrap(),
+    ]);
+    fs::read(long).unwrap()
+}
+
+fn test_sidecar(dir: &Path, config: SandboxConfig) -> PathBuf {
+    let socket = dir.join("sidecar.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        sandbox::serve_sidecar_listener(listener, config, std::future::pending()).await;
+    });
+    socket
+}
+
+#[tokio::test]
+async fn pictures_at_given_times_for_videos_and_animations() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+
+    // Green except for one red second in the middle (t = 2000..3000 ms).
+    let gif = gif_of(
+        16,
+        &[
+            (1000, GREEN),
+            (1000, GREEN),
+            (1000, RED),
+            (1000, GREEN),
+            (1000, GREEN),
+        ],
+    );
+    let apng = green_with_red_middle("g.apng", "1", &["-f", "apng"]);
+    // Distinct ends around the green/red frames so libwebp_anim keeps frames at 2000ms and 3000ms.
+    let webp = green_with_red_middle("g.webp", "1", &["-c:v", "libwebp_anim", "-lossless", "1"]);
+    let mp4 = green_with_red_middle("g.mp4", "10", MP4);
+    let webm = green_with_red_middle("g.webm", "10", WEBM);
+
+    for (token, bytes) in [
+        ("gif", &gif),
+        ("png", &apng),
+        ("webp", &webp),
+        ("mp4", &mp4),
+        ("webm", &webm),
+    ] {
+        let got = pictures_of(token, bytes, Pick::At(vec![2000]), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: {e}"));
+        assert!(got.complete, "{token}");
+        assert_eq!(got.frames.len(), 1, "{token}");
+        assert_eq!(got.frames[0].at_ms, 2000, "{token}");
+        assert_eq!(got.frames[0].background, None, "{token}");
+        assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+
+        // Multiple ascending times, including the first and middle.
+        let both = pictures_of(token, bytes, Pick::At(vec![0, 2000]), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token} both: {e}"));
+        assert!(both.complete, "{token}");
+        assert_eq!(both.frames.len(), 2, "{token}");
+        assert_eq!(both.frames[0].at_ms, 0, "{token}");
+        assert_colour(picture_pixel(&both.frames[0], 192, 192), GREEN);
+        assert_eq!(both.frames[1].at_ms, 2000, "{token}");
+        assert_colour(picture_pixel(&both.frames[1], 192, 192), RED);
+
+        // A time with no picture -> Invalid.
+        assert_eq!(
+            pictures_of(token, bytes, Pick::At(vec![2050]), &config)
+                .await
+                .err(),
+            Some(MediaError::Invalid),
+            "{token} missing middle time"
+        );
+        assert_eq!(
+            pictures_of(token, bytes, Pick::At(vec![99_000]), &config)
+                .await
+                .err(),
+            Some(MediaError::Invalid),
+            "{token} past end"
+        );
+    }
+
+    // Still image: 0 succeeds, any other time is Invalid.
+    let still_png = still(
+        ImageFormat::Png,
+        RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255])),
+    );
+    let still_pic = pictures_of("png", &still_png, Pick::At(vec![0]), &config)
+        .await
+        .unwrap();
+    assert!(still_pic.complete);
+    assert_eq!(still_pic.frames.len(), 1);
+    assert_eq!(still_pic.frames[0].at_ms, 0);
+    assert_eq!(still_pic.frames[0].background, None);
+    assert_colour(picture_pixel(&still_pic.frames[0], 192, 192), RED);
+    assert_eq!(
+        pictures_of("png", &still_png, Pick::At(vec![100]), &config)
+            .await
+            .err(),
+        Some(MediaError::Invalid)
+    );
+
+    // Invalid Pick variants: 0 times, 13 times, duplicate, descending, invalid sampling.
+    for bad in [
+        Pick::At(vec![]),
+        Pick::At((0..13).collect()),
+        Pick::At(vec![1000, 1000]),
+        Pick::At(vec![2000, 1000]),
+        Pick::Sampled(Sampling {
+            seconds: 0,
+            max_frames: 1,
+        }),
+        Pick::Sampled(Sampling {
+            seconds: 5,
+            max_frames: 0,
+        }),
+        Pick::Sampled(Sampling {
+            seconds: 5,
+            max_frames: 601,
+        }),
+    ] {
+        assert_eq!(
+            pictures_of("mp4", &mp4, bad, &config).await.err(),
+            Some(MediaError::Unsupported)
+        );
+    }
+}
+
+#[tokio::test]
+async fn pictures_finds_real_flagged_ms_from_frames_including_non_round_fps() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+
+    // 30 fps produces fractional millisecond pts (33, 66, 100, 133, ...).
+    let mp4_30 = green_with_red_middle("g30.mp4", "30", MP4);
+    let webm_30 = green_with_red_middle("g30.webm", "30", WEBM);
+    let gif = gif_of(8, &[(100, GREEN), (100, GREEN), (2000, RED), (100, GREEN)]);
+    let apng = green_with_red_middle("g30.apng", "10", &["-f", "apng"]);
+    let webp = green_with_red_middle(
+        "g30.webp",
+        "10",
+        &["-c:v", "libwebp_anim", "-lossless", "1"],
+    );
+
+    for (token, bytes) in [
+        ("mp4", &mp4_30),
+        ("webm", &webm_30),
+        ("gif", &gif),
+        ("png", &apng),
+        ("webp", &webp),
+    ] {
+        let mut scratch = scratch_from(bytes, dir.path()).await;
+        let sampling = Sampling {
+            seconds: 1,
+            max_frames: 120,
+        };
+        let sampled = media::frames(&mut scratch, &format_facts(token), sampling, &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token} frames: {e}"));
+        let flagged: Vec<u64> = sampled
+            .iter()
+            .filter(|s| pixel(s, 192, 192)[0] > 200)
+            .map(|s| s.at_ms)
+            .collect();
+        assert!(!flagged.is_empty(), "{token}: no red frame flagged");
+        let chosen = flagged[0];
+        let got = pictures_of(token, bytes, Pick::At(vec![chosen]), &config)
+            .await
+            .unwrap_or_else(|e| panic!("{token} pictures at {chosen}: {e}"));
+        assert!(got.complete, "{token}");
+        assert_eq!(got.frames.len(), 1, "{token}");
+        assert_eq!(got.frames[0].at_ms, chosen, "{token}");
+        assert_eq!(got.frames[0].background, None, "{token}");
+        assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+    }
+}
+
+#[tokio::test]
+async fn pictures_apng_hidden_default_and_transparency_backgrounds() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = frames_config(dir.path());
+
+    // 1. Opaque hidden default (RED) + opaque animation frame (BLUE), both at 0 ms.
+    let apng = apng_with_a_hidden_default();
+    let got = pictures_of("png", &apng, Pick::At(vec![0]), &config)
+        .await
+        .unwrap();
+    assert!(got.complete);
+    assert_eq!(got.frames.len(), 2);
+    assert_eq!(got.frames[0].at_ms, 0);
+    assert_eq!(got.frames[0].background, None);
+    assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+    assert_eq!(got.frames[1].at_ms, 0);
+    assert_eq!(got.frames[1].background, None);
+    assert_colour(picture_pixel(&got.frames[1], 192, 192), BLUE);
+
+    // 2. Transparent hidden default + opaque animation frame -> 3 entries at 0 ms,
+    // proving background comes from the decoder's record, not by comparing times.
+    let apng_clear = apng_with_a_hidden_default_of([255, 255, 255, 0], [255, 255, 255, 255]);
+    let got = pictures_of("png", &apng_clear, Pick::At(vec![0]), &config)
+        .await
+        .unwrap();
+    assert!(got.complete);
+    assert_eq!(got.frames.len(), 3);
+    assert_eq!(got.frames[0].at_ms, 0);
+    assert_eq!(got.frames[0].background, Some(Background::White));
+    assert_colour(picture_pixel(&got.frames[0], 192, 192), [255, 255, 255]);
+    assert_eq!(got.frames[1].at_ms, 0);
+    assert_eq!(got.frames[1].background, Some(Background::Black));
+    assert_colour(picture_pixel(&got.frames[1], 192, 192), [0, 0, 0]);
+    assert_eq!(got.frames[2].at_ms, 0);
+    assert_eq!(got.frames[2].background, None);
+    assert_colour(picture_pixel(&got.frames[2], 192, 192), [255, 255, 255]);
+
+    // 3. Transparent still PNG and WebP -> White then Black for one time, even with max_frames=1.
+    for (token, format) in [("png", ImageFormat::Png), ("webp", ImageFormat::WebP)] {
+        for pick in [
+            Pick::At(vec![0]),
+            Pick::Sampled(Sampling {
+                seconds: 5,
+                max_frames: 1,
+            }),
+        ] {
+            let got = pictures_of(token, &half_clear(format), pick, &config)
+                .await
+                .unwrap_or_else(|e| panic!("{token}: {e}"));
+            assert!(got.complete, "{token}");
+            assert_eq!(got.frames.len(), 2, "{token}");
+            assert_eq!(got.frames[0].at_ms, 0, "{token}");
+            assert_eq!(got.frames[0].background, Some(Background::White), "{token}");
+            assert_colour(picture_pixel(&got.frames[0], 192, 373), [255, 255, 255]);
+            assert_eq!(got.frames[1].at_ms, 0, "{token}");
+            assert_eq!(got.frames[1].background, Some(Background::Black), "{token}");
+            assert_colour(picture_pixel(&got.frames[1], 192, 373), [0, 0, 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let long = long_slow_video(dir.path());
+    let local_base = frames_config(dir.path());
+    let socket = test_sidecar(dir.path(), SandboxConfig::default());
+    let sidecar_base = SandboxConfig {
+        socket: Some(socket),
+        ..local_base.clone()
+    };
+
+    for (kind, base) in [("local", &local_base), ("sidecar", &sidecar_base)] {
+        // Frame 0 flushes as soon as frame 1000 arrives (~0.3s), while 150s takes ~4s to reach:
+        // timeout at 1600ms yields partial frames with complete: false.
+        let partial_cfg = SandboxConfig {
+            frames_timeout: Duration::from_millis(1600),
+            ..base.clone()
+        };
+        let partial = pictures_of("mp4", &long, Pick::At(vec![0, 1000, 150_000]), &partial_cfg)
+            .await
+            .unwrap_or_else(|e| panic!("{kind} partial: {e}"));
+        assert!(!partial.complete, "{kind}");
+        assert!(
+            !partial.frames.is_empty() && partial.frames.len() < 3,
+            "{kind}: {}",
+            partial.frames.len()
+        );
+        assert_eq!(partial.frames[0].at_ms, 0, "{kind}");
+
+        // Ask only for 150s with short timeout: 0 frames so far -> Timeout.
+        let none_cfg = SandboxConfig {
+            frames_timeout: Duration::from_millis(200),
+            ..base.clone()
+        };
+        assert_eq!(
+            pictures_of("mp4", &long, Pick::At(vec![150_000]), &none_cfg)
+                .await
+                .err(),
+            Some(MediaError::Timeout),
+            "{kind} none so far"
+        );
+
+        // `frames` still returns only Timeout, never partial results.
+        assert_eq!(
+            frames_of("mp4", &long, (60, 120), &partial_cfg).await.err(),
+            Some(MediaError::Timeout),
+            "{kind} frames"
+        );
+    }
+
+    // Decoder stops after last wanted picture: asking At([0]) on 100s video finishes fast.
+    let started = Instant::now();
+    let early = pictures_of("mp4", &long, Pick::At(vec![0]), &sidecar_base)
+        .await
+        .unwrap();
+    assert!(early.complete);
+    assert_eq!(early.frames.len(), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "decoder did not stop after last wanted picture ({:?})",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn pictures_does_not_take_frame_permit_or_raster_slots() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let png = make_raster_bytes(ImageFormat::Png, 8, 8);
+    let slow_frames = SandboxConfig {
+        decode_bin: Some(script(dir.path(), "slow-frames.sh", "sleep 2")),
+        ..frames_config(dir.path())
+    };
+    let slow_validate = SandboxConfig {
+        decode_bin: Some(script(
+            dir.path(),
+            "slow-val.sh",
+            "sleep 2; printf '8x8\\n'",
+        )),
+        ..frames_config(dir.path())
+    };
+
+    // Occupy the frame_permit and all MAX_CONCURRENT_RASTER_DECODERS slots.
+    let frame_job = {
+        let (png, cfg) = (png.clone(), slow_frames);
+        tokio::spawn(async move { frames_of("png", &png, (5, 1), &cfg).await })
+    };
+    let mut val_jobs = Vec::new();
+    for _ in 0..media::MAX_CONCURRENT_RASTER_DECODERS {
+        let (png, cfg) = (png.clone(), slow_validate.clone());
+        val_jobs.push(tokio::spawn(async move {
+            let mut scratch = scratch_from(&png, &cfg.scratch_dir).await;
+            media::validate_with(&mut scratch, &format_facts("png"), &cfg).await
+        }));
+    }
+    sleep(Duration::from_millis(150)).await;
+
+    // `pictures` uses the real binary and still succeeds immediately without waiting for either pool.
+    let got = pictures_of("png", &png, Pick::At(vec![0]), &frames_config(dir.path()))
+        .await
+        .unwrap();
+    assert!(got.complete);
+    assert_eq!(got.frames.len(), 1);
+
+    let _ = frame_job.await;
+    for j in val_jobs {
+        let _ = j.await;
+    }
+}
+
+#[tokio::test]
+async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = long_slow_video(dir.path());
+    let short_mp4 = green_with_red_middle("short.mp4", "10", MP4);
+    let socket = test_sidecar(dir.path(), SandboxConfig::default());
+    let base = SandboxConfig {
+        socket: Some(socket.clone()),
+        scratch_dir: dir.path().to_path_buf(),
+        ..SandboxConfig::default()
+    };
+
+    // Job 1 holds the sidecar for ~1.8s (times out at 1800ms after decoding frame 0).
+    let job1_cfg = SandboxConfig {
+        frames_timeout: Duration::from_millis(1800),
+        ..base.clone()
+    };
+    let job1 = {
+        let (long, cfg) = (long.clone(), job1_cfg);
+        tokio::spawn(async move {
+            pictures_of("mp4", &long, Pick::At(vec![0, 1000, 150_000]), &cfg).await
+        })
+    };
+    sleep(Duration::from_millis(200)).await;
+
+    // OP_FRAMES answers Busy immediately.
+    let t0 = Instant::now();
+    assert_eq!(
+        frames_of("mp4", &short_mp4, (1, 10), &base).await.err(),
+        Some(MediaError::Busy)
+    );
+    assert!(t0.elapsed() < Duration::from_millis(400));
+
+    // OP_POSTER answers Busy immediately.
+    let t0 = Instant::now();
+    let mut poster_scratch = scratch_from(&short_mp4, dir.path()).await;
+    assert_eq!(
+        sandbox::extract_poster(&mut poster_scratch, VideoFormat::Mp4, &base)
+            .await
+            .err(),
+        Some(MediaError::Busy)
+    );
+    assert!(t0.elapsed() < Duration::from_millis(400));
+
+    // Second OP_PICTURES job with short time limit (300ms < remaining ~2300ms) -> Busy.
+    let short_wait = SandboxConfig {
+        frames_timeout: Duration::from_millis(300),
+        ..base.clone()
+    };
+    assert_eq!(
+        pictures_of("mp4", &short_mp4, Pick::At(vec![2000]), &short_wait)
+            .await
+            .err(),
+        Some(MediaError::Busy)
+    );
+
+    // Third OP_PICTURES job with enough time limit (10s) waits for Job 1 and succeeds.
+    let long_wait = SandboxConfig {
+        frames_timeout: Duration::from_secs(10),
+        ..base.clone()
+    };
+    let waited = pictures_of("mp4", &short_mp4, Pick::At(vec![2000]), &long_wait)
+        .await
+        .unwrap();
+    assert!(waited.complete);
+    assert_eq!(waited.frames.len(), 1);
+    assert_colour(picture_pixel(&waited.frames[0], 192, 192), RED);
+
+    let res1 = job1.await.unwrap().unwrap();
+    assert!(!res1.complete);
+
+    // Old sidecar answering STATUS_INVALID maps to SandboxUnavailable.
+    let old_sock = dir.path().join("old.sock");
+    let listener = tokio::net::UnixListener::bind(&old_sock).unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut hdr = [0u8; 16];
+        let _ = stream.read_exact(&mut hdr).await;
+        let _ = stream.write_all(b"0X0R\x01\0\0\0\0").await;
+    });
+    let old_cfg = SandboxConfig {
+        socket: Some(old_sock),
+        ..base
+    };
+    assert_eq!(
+        pictures_of("mp4", &short_mp4, Pick::At(vec![0]), &old_cfg)
+            .await
+            .err(),
+        Some(MediaError::SandboxUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn abandoned_op_pictures_client_frees_sidecar_within_two_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = long_slow_video(dir.path());
+    let short_mp4 = green_with_red_middle("short.mp4", "10", MP4);
+    let socket = test_sidecar(dir.path(), SandboxConfig::default());
+    let cfg = SandboxConfig {
+        socket: Some(socket),
+        scratch_dir: dir.path().to_path_buf(),
+        frames_timeout: Duration::from_secs(30),
+        ..SandboxConfig::default()
+    };
+
+    let mut scratch = scratch_from(&long, dir.path()).await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(800),
+        media::pictures(
+            &mut scratch,
+            &format_facts("mp4"),
+            Pick::At(vec![90_000]),
+            &cfg,
+        ),
+    )
+    .await;
+    assert!(abandoned.is_err(), "job finished too fast to abandon");
+
+    // Within 2 seconds, a new job must succeed (proving sidecar freed the lock).
+    let follow = SandboxConfig {
+        frames_timeout: Duration::from_secs(2),
+        ..cfg
+    };
+    let started = Instant::now();
+    let got = pictures_of("mp4", &short_mp4, Pick::At(vec![2000]), &follow)
+        .await
+        .expect("sidecar was not freed within 2 seconds");
+    assert!(got.complete);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// `tests/media-sandbox.sh` runs this against the real container.
+#[tokio::test]
+#[ignore = "needs MEDIA_FRAMES_SOCKET"]
+async fn pictures_from_a_running_sidecar() {
+    let socket = std::env::var_os("MEDIA_FRAMES_SOCKET").expect("MEDIA_FRAMES_SOCKET");
+    let dir = tempfile::tempdir().unwrap();
+    let config = SandboxConfig {
+        socket: Some(socket.into()),
+        ..frames_config(dir.path())
+    };
+    let video = green_with_red_middle("sidecar.mp4", "10", MP4);
+    let got = pictures_of("mp4", &video, Pick::At(vec![2000]), &config)
+        .await
+        .unwrap();
+    assert!(got.complete);
+    assert_eq!(got.frames.len(), 1);
+    assert_eq!(got.frames[0].at_ms, 2000);
+    assert_eq!(got.frames[0].background, None);
+    assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
 }

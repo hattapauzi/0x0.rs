@@ -270,6 +270,8 @@ for _ in $(seq 50); do
 done
 MEDIA_FRAMES_SOCKET="$tmp/frames/frames.sock" \
     cargo test --locked --test media frames_from_a_running_sidecar -- --ignored --nocapture
+MEDIA_FRAMES_SOCKET="$tmp/frames/frames.sock" \
+    cargo test --locked --test media pictures_from_a_running_sidecar -- --ignored --nocapture
 echo "frames sidecar memory peak: $(docker exec "$project-frames" cat /sys/fs/cgroup/memory.peak) bytes"
 [[ $(docker inspect -f '{{.State.OOMKilled}}' "$project-frames") == false ]]
 docker rm -f "$project-frames" >/dev/null

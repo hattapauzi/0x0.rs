@@ -304,6 +304,85 @@ fn random() -> Result<u64, MediaError> {
     getrandom::u64().map_err(|_| MediaError::Unavailable)
 }
 
+/// Maximum number of explicit timestamps in [`Pick::At`].
+pub const MAX_PICTURES_AT: usize = 12;
+
+/// Which pictures to decode from a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Sampled(Sampling),
+    At(Vec<u64>),
+}
+
+impl Pick {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Sampled(sampling) => sampling.valid(),
+            Self::At(times) => {
+                (1..=MAX_PICTURES_AT).contains(&times.len()) && times.is_sorted_by(|a, b| a < b)
+            }
+        }
+    }
+
+    pub(crate) fn max_records(&self) -> usize {
+        // Each moment can produce white+black (2), plus up to 2 for an APNG hidden default.
+        let moments = match self {
+            Self::Sampled(sampling) => sampling.max_frames as usize,
+            Self::At(times) => times.len(),
+        };
+        moments * 2 + 2
+    }
+}
+
+/// Backdrop onto which a picture with transparency was blended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    White,
+    Black,
+}
+
+impl Background {
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::White => 1,
+            Self::Black => 2,
+        }
+    }
+
+    pub(crate) fn from_wire(byte: u8) -> Option<Option<Self>> {
+        match byte {
+            0 => Some(None),
+            1 => Some(Some(Self::White)),
+            2 => Some(Some(Self::Black)),
+            _ => None,
+        }
+    }
+}
+
+/// A decoded picture with its timestamp and optional transparency backdrop.
+#[derive(Clone)]
+pub struct Picture {
+    pub at_ms: u64,
+    pub background: Option<Background>,
+    pub frame: Frame,
+}
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Picture")
+            .field("at_ms", &self.at_ms)
+            .field("background", &self.background)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Decoded pictures from [`pictures`].
+#[derive(Debug)]
+pub struct Pictures {
+    pub frames: Vec<Picture>,
+    pub complete: bool,
+}
+
 /// A frame and when it is on screen.
 pub struct Sampled {
     pub at_ms: u64,
@@ -342,6 +421,31 @@ pub async fn frames(
     }
 }
 
+/// Decode pictures from `input` as requested by `pick` within `config.frames_timeout`.
+/// Callers control concurrency themselves; this never takes `frame_permit` or a raster slot.
+pub async fn pictures(
+    input: &mut Scratch,
+    facts: &FileFacts,
+    pick: Pick,
+    config: &SandboxConfig,
+) -> Result<Pictures, MediaError> {
+    let ByteClass::Format(token) = &facts.class else {
+        return Err(MediaError::Unsupported);
+    };
+    if !pick.valid() {
+        return Err(MediaError::Unsupported);
+    }
+    match token.as_str() {
+        "jpeg" | "png" | "gif" | "webp" => {
+            Box::pin(sandbox::run_raster_pictures(input, token, pick, config)).await
+        }
+        _ => {
+            let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
+            Box::pin(sandbox::video_pictures(input, format, pick, config)).await
+        }
+    }
+}
+
 /// Frame jobs are long, so they never take the slots that upload validation needs.
 /// The first call sets how many there are.
 fn frame_permit(config: &SandboxConfig) -> Result<SemaphorePermit<'static>, MediaError> {
@@ -369,25 +473,17 @@ async fn validate_raster(
     Ok(MediaFacts::Image { width, height })
 }
 
-/// Entrypoint for the isolated `0x0 decode-raster` worker subcommand.
-/// Returns a distinct exit code so the parent maps exact `MediaError` variants:
-/// `0` = valid (prints `{width}x{height}\n` to stdout), `10` = Invalid,
-/// `11` = TooLarge, `12` = Unsupported, `13` = Unavailable.
-/// With `sampling`, stdout holds frames instead: each a big-endian time in ms and the pixels.
-pub fn run_decode_raster(format_token: &str, input_path: &Path, sampling: Option<Sampling>) -> u8 {
-    let format = match format_token {
-        "jpeg" => ImageFormat::Jpeg,
-        "png" => ImageFormat::Png,
-        "gif" => ImageFormat::Gif,
-        "webp" => ImageFormat::WebP,
-        _ => return 12,
-    };
-    let done = match sampling {
-        Some(sampling) => write_frames(format, input_path, sampling),
-        None => decode_raster_file(format, input_path).map(|(width, height)| {
-            println!("{width}x{height}");
-        }),
-    };
+fn raster_format(format_token: &str) -> Option<ImageFormat> {
+    match format_token {
+        "jpeg" => Some(ImageFormat::Jpeg),
+        "png" => Some(ImageFormat::Png),
+        "gif" => Some(ImageFormat::Gif),
+        "webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
+}
+
+fn raster_exit_code(done: Result<(), MediaError>) -> u8 {
     match done {
         Ok(()) => 0,
         Err(MediaError::Invalid) => 10,
@@ -395,6 +491,35 @@ pub fn run_decode_raster(format_token: &str, input_path: &Path, sampling: Option
         Err(MediaError::Unsupported) => 12,
         Err(_) => 13,
     }
+}
+
+/// Entrypoint for the isolated `0x0 decode-raster` worker subcommand.
+/// Returns a distinct exit code so the parent maps exact `MediaError` variants:
+/// `0` = valid (prints `{width}x{height}\n` to stdout), `10` = Invalid,
+/// `11` = TooLarge, `12` = Unsupported, `13` = Unavailable.
+/// With `sampling`, stdout holds frames instead: each a big-endian time in ms and the pixels.
+pub fn run_decode_raster(format_token: &str, input_path: &Path, sampling: Option<Sampling>) -> u8 {
+    let Some(format) = raster_format(format_token) else {
+        return 12;
+    };
+    let done = match sampling {
+        Some(sampling) => write_raster(format, input_path, DecodeMode::Frames(sampling)),
+        None => decode_raster_file(format, input_path).map(|(width, height)| {
+            println!("{width}x{height}");
+        }),
+    };
+    raster_exit_code(done)
+}
+
+/// Entrypoint for `0x0 decode-raster --pictures`, writing picture records (with background byte).
+pub fn run_decode_raster_pictures(format_token: &str, input_path: &Path, pick: Pick) -> u8 {
+    if !pick.valid() {
+        return 12;
+    }
+    let Some(format) = raster_format(format_token) else {
+        return 12;
+    };
+    raster_exit_code(write_raster(format, input_path, DecodeMode::Pictures(pick)))
 }
 
 fn raster_limits() -> ImageLimits {
@@ -482,10 +607,15 @@ fn delay_ms(frame: &image::Frame) -> u64 {
     if delay <= 10 { 100 } else { delay }
 }
 
-fn write_frames(
+enum DecodeMode {
+    Frames(Sampling),
+    Pictures(Pick),
+}
+
+fn write_raster(
     format: ImageFormat,
     input_path: &Path,
-    sampling: Sampling,
+    mode: DecodeMode,
 ) -> Result<(), MediaError> {
     raster_dimensions(format, input_path)?;
     if format == ImageFormat::Gif {
@@ -493,8 +623,13 @@ fn write_frames(
     }
     let mut out = io::stdout().lock();
     if let Some(frames) = animation(format, input_path)? {
-        write_animation(&mut out, frames, format, input_path, sampling)?;
+        write_animation(&mut out, frames, format, input_path, mode)?;
     } else {
+        if let DecodeMode::Pictures(Pick::At(ref times)) = mode
+            && times.as_slice() != [0]
+        {
+            return Err(MediaError::Invalid);
+        }
         if format == ImageFormat::Jpeg {
             whole_jpeg(input_path)?;
         }
@@ -502,7 +637,8 @@ fn write_frames(
         let orientation = decoder.orientation().map_err(map_image_error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
         image.apply_orientation(orientation);
-        write_frame(&mut out, 0, &square(image.into_rgba8()))?;
+        let with_bg = matches!(mode, DecodeMode::Pictures(_));
+        write_squares(&mut out, 0, &square_frames(image.into_rgba8()), with_bg)?;
     }
     out.flush().map_err(|_| MediaError::Unavailable)
 }
@@ -605,9 +741,8 @@ fn write_animation(
     frames: Frames<'_>,
     format: ImageFormat,
     input_path: &Path,
-    sampling: Sampling,
+    mode: DecodeMode,
 ) -> Result<(), MediaError> {
-    let gap = u64::from(sampling.seconds) * 1000;
     // The first pass lists when each frame appears.
     let mut times = Vec::new();
     let mut at = 0u64;
@@ -618,7 +753,7 @@ fn write_animation(
         let delay = delay_ms(&frame);
         alpha = alpha || frame.buffer().pixels().any(|pixel| pixel[3] < 255);
         if times.is_empty() && format == ImageFormat::Png {
-            first = Some(square(frame.into_buffer()));
+            first = Some(square_frames(frame.into_buffer()));
         }
         times.push(at);
         at = at.saturating_add(delay);
@@ -626,22 +761,60 @@ fn write_animation(
     if times.is_empty() {
         return Err(MediaError::Invalid);
     }
-    let mut max = sampling.max_frames as usize;
-    // An APNG's default picture need not be part of its animation, and some viewers show it.
-    if let Some(first) = first {
-        let image = DynamicImage::from_decoder(still_decoder(format, input_path)?)
-            .map_err(map_image_error)?;
-        let hidden = square(image.into_rgba8());
-        if hidden != first {
-            write_frame(out, 0, &hidden)?;
-            max = max.saturating_sub(hidden.len());
+
+    let with_bg = matches!(mode, DecodeMode::Pictures(_));
+    let apng_hidden = |first: Option<&Vec<(Option<Background>, Vec<u8>)>>| {
+        first
+            .map(|first| {
+                let image = DynamicImage::from_decoder(still_decoder(format, input_path)?)
+                    .map_err(map_image_error)?;
+                let hidden = square_frames(image.into_rgba8());
+                Ok::<_, MediaError>((&hidden != first).then_some(hidden))
+            })
+            .transpose()
+            .map(Option::flatten)
+    };
+
+    let chosen = match mode {
+        DecodeMode::Frames(sampling) => {
+            let mut max = sampling.max_frames as usize;
+            // An APNG's default picture need not be part of its animation, and some viewers show it.
+            if let Some(hidden) = apng_hidden(first.as_ref())? {
+                write_squares(out, 0, &hidden, false)?;
+                max = max.saturating_sub(hidden.len());
+            }
+            // Each picture with alpha makes two records, within the same limit.
+            if alpha {
+                max /= 2;
+            }
+            let gap = u64::from(sampling.seconds) * 1000;
+            choose(&times, gap, max, random)?
         }
-    }
-    // Each picture with alpha makes two records, within the same limit.
-    if alpha {
-        max /= 2;
-    }
-    let mut chosen = choose(&times, gap, max, random)?.into_iter().peekable();
+        DecodeMode::Pictures(Pick::Sampled(sampling)) => {
+            let mut max = sampling.max_frames as usize;
+            if let Some(hidden) = apng_hidden(first.as_ref())? {
+                write_squares(out, 0, &hidden, true)?;
+                max = max.saturating_sub(1);
+            }
+            let gap = u64::from(sampling.seconds) * 1000;
+            choose(&times, gap, max, random)?
+        }
+        DecodeMode::Pictures(Pick::At(wanted)) => {
+            let mut indices = Vec::with_capacity(wanted.len());
+            for &t in &wanted {
+                let idx = times.binary_search(&t).map_err(|_| MediaError::Invalid)?;
+                indices.push(idx);
+            }
+            if wanted.first() == Some(&0)
+                && let Some(hidden) = apng_hidden(first.as_ref())?
+            {
+                write_squares(out, 0, &hidden, true)?;
+            }
+            indices
+        }
+    };
+
+    let mut chosen = chosen.into_iter().peekable();
     let again = animation(format, input_path)?.ok_or(MediaError::Invalid)?;
     for (index, frame) in again.enumerate() {
         if chosen.peek().is_none() {
@@ -650,7 +823,7 @@ fn write_animation(
         let frame = frame.map_err(map_image_error)?;
         if chosen.next_if_eq(&index).is_some() {
             let at = *times.get(index).ok_or(MediaError::Invalid)?;
-            write_frame(out, at, &square(frame.into_buffer()))?;
+            write_squares(out, at, &square_frames(frame.into_buffer()), with_bg)?;
         }
     }
     if chosen.peek().is_some() {
@@ -661,7 +834,7 @@ fn write_animation(
 
 /// The model's input: stretched to the square, bilinear, and blended on white. A picture
 /// with alpha is blended on black as well, as what it shows depends on what is behind it.
-fn square(mut image: RgbaImage) -> Vec<Vec<u8>> {
+fn square_frames(mut image: RgbaImage) -> Vec<(Option<Background>, Vec<u8>)> {
     let mut clear = false;
     // On black first: the other follows from it and the alpha.
     for pixel in image.pixels_mut() {
@@ -675,23 +848,36 @@ fn square(mut image: RgbaImage) -> Vec<Vec<u8>> {
     let square = imageops::resize(&image, side, side, FilterType::Triangle);
     let on_black: Vec<u8> = square.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
     if !clear {
-        return vec![on_black];
+        return vec![(None, on_black)];
     }
     let on_white = square
         .pixels()
         .flat_map(|p| [p[0], p[1], p[2]].map(|channel| channel.saturating_add(255 - p[3])))
         .collect();
-    vec![on_white, on_black]
+    vec![
+        (Some(Background::White), on_white),
+        (Some(Background::Black), on_black),
+    ]
 }
 
 /// One record per square.
-fn write_frame(out: &mut impl Write, at_ms: u64, squares: &[Vec<u8>]) -> Result<(), MediaError> {
-    for rgb in squares {
+fn write_squares(
+    out: &mut impl Write,
+    at_ms: u64,
+    squares: &[(Option<Background>, Vec<u8>)],
+    with_bg: bool,
+) -> Result<(), MediaError> {
+    for (bg, rgb) in squares {
         out.write_all(&at_ms.to_be_bytes())
-            .and_then(|()| out.write_all(rgb))
+            .and_then(|()| {
+                if with_bg {
+                    out.write_all(&[bg.map_or(0, Background::as_u8)])?;
+                }
+                out.write_all(rgb)
+            })
             .map_err(|_| MediaError::Unavailable)?;
     }
-    Ok(())
+    out.flush().map_err(|_| MediaError::Unavailable)
 }
 
 fn map_image_error(err: image::ImageError) -> MediaError {

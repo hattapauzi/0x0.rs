@@ -43,6 +43,8 @@ fn main() -> ExitCode {
             input,
             frame_seconds,
             max_frames,
+            pictures,
+            at,
         } => {
             let sampling =
                 frame_seconds
@@ -51,6 +53,14 @@ fn main() -> ExitCode {
                         seconds,
                         max_frames,
                     });
+            if pictures || !at.is_empty() {
+                let pick = match (sampling, at.is_empty()) {
+                    (Some(sampling), true) => media::Pick::Sampled(sampling),
+                    (None, false) => media::Pick::At(at),
+                    _ => return ExitCode::from(12),
+                };
+                return ExitCode::from(media::run_decode_raster_pictures(&format, &input, pick));
+            }
             return ExitCode::from(media::run_decode_raster(&format, &input, sampling));
         }
         Command::MediaLandlockProbe { input, out, deny } => {
