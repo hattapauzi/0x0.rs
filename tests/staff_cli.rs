@@ -1119,3 +1119,52 @@ async fn credential_boundary(pool: PgPool) {
     assert_eq!(stack.ok(&["token", "revoke", &id]).await["revoked"], true);
     stack.no_live_sessions().await;
 }
+
+#[tokio::test]
+async fn staff_tui_refuses_password_stdin_and_missing_terminal_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd_stdin = Command::new(env!("CARGO_BIN_EXE_0x0"));
+    cmd_stdin
+        .current_dir(dir.path())
+        .args([
+            "staff",
+            "--endpoint",
+            "https://staff.example",
+            "--login",
+            "admin",
+            "--password-stdin",
+            "tui",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_stdin = cmd_stdin.output().unwrap();
+    assert_eq!(out_stdin.status.code(), Some(2));
+    assert!(
+        text(&out_stdin).contains("--password-stdin"),
+        "{}",
+        text(&out_stdin)
+    );
+
+    let mut cmd_notty = Command::new(env!("CARGO_BIN_EXE_0x0"));
+    cmd_notty
+        .current_dir(dir.path())
+        .args([
+            "staff",
+            "--endpoint",
+            "https://staff.example",
+            "--login",
+            "admin",
+            "tui",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_notty = cmd_notty.output().unwrap();
+    assert_eq!(out_notty.status.code(), Some(2));
+    assert!(
+        text(&out_notty).contains("terminal"),
+        "{}",
+        text(&out_notty)
+    );
+}

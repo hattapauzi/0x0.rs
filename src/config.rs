@@ -339,6 +339,8 @@ pub enum StaffCommand {
     },
     /// Show server health, coverage counts, jobs, components and settings.
     Status,
+    /// Open the full-screen terminal interface.
+    Tui,
 }
 
 #[derive(Args)]

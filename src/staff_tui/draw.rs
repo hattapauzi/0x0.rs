@@ -1,0 +1,918 @@
+//! Terminal interface rendering using Ratatui. Every server-supplied string enters only as
+//! `Safe`.
+
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph},
+};
+
+use super::{
+    app::{App, FileRow, FileViewState, ListState, PreviewState, ReviewTab, Role, Screen},
+    picture,
+    safe::{self, Safe},
+};
+
+pub fn draw(app: &App, frame: &mut Frame) {
+    let area = frame.area();
+    if area.width < 80 || area.height < 24 {
+        draw_too_small(area, frame);
+        return;
+    }
+
+    let has_notice = app.notice.is_some() || app.search.is_some();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(if has_notice {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(0),
+                Constraint::Length(1),
+            ]
+        })
+        .split(area);
+
+    draw_top_bar(app, chunks[0], frame);
+
+    match app.screen {
+        Screen::Review => draw_review(app, chunks[1], frame),
+        Screen::Files => draw_files(app, chunks[1], frame),
+        Screen::File => draw_file(app, chunks[1], frame),
+        Screen::Networks => draw_placeholder("Networks", chunks[1], frame),
+        Screen::Audit => draw_placeholder("Audit", chunks[1], frame),
+        Screen::Status => draw_placeholder("Status", chunks[1], frame),
+        Screen::Accounts => draw_placeholder("Accounts", chunks[1], frame),
+        Screen::Tokens => draw_placeholder("Tokens", chunks[1], frame),
+    }
+
+    if has_notice {
+        draw_notice_or_search(app, chunks[2], frame);
+    }
+    draw_footer(app, chunks[3], frame);
+
+    if app.show_help {
+        draw_help(area, frame);
+    }
+    if let Some(reauth) = &app.reauth {
+        draw_reauth(reauth, area, frame);
+    }
+}
+
+fn draw_too_small(area: Rect, frame: &mut Frame) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let y = area.y + area.height / 2;
+    let msg = format!(
+        "Terminal too small ({}x{}, need at least 80x24)",
+        area.width, area.height
+    );
+    let line_area = Rect {
+        x: area.x,
+        y,
+        width: area.width,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(msg).alignment(Alignment::Center), line_area);
+}
+
+fn draw_top_bar(app: &App, area: Rect, frame: &mut Frame) {
+    let mut tabs: Vec<(u8, &str, Screen)> = vec![
+        (1, "Review", Screen::Review),
+        (2, "Files", Screen::Files),
+        (3, "Networks", Screen::Networks),
+        (4, "Audit", Screen::Audit),
+        (5, "Status", Screen::Status),
+    ];
+    if app.me.role == Role::Admin {
+        tabs.push((6, "Accounts", Screen::Accounts));
+        tabs.push((7, "Tokens", Screen::Tokens));
+    }
+
+    let mut spans = vec![Span::styled(
+        " 0x0 staff ",
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    for (num, label, scr) in tabs {
+        let active = app.screen == scr;
+        let text = if active {
+            format!(" [{num}]{label}")
+        } else {
+            format!(" {num} {label}")
+        };
+        let style = if active {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(text, style));
+    }
+    if app.old_data {
+        spans.push(Span::styled(
+            " [OLD]",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_review(app: &App, area: Rect, frame: &mut Frame) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    let count_str = |v: Option<i64>| v.map_or_else(|| "?".to_owned(), |n| n.to_string());
+    let tab_label = |tab: ReviewTab, name: &str, count: Option<i64>| -> Span<'static> {
+        let text = format!("{name} {}", count_str(count));
+        if app.review_tab == tab {
+            Span::styled(
+                format!("[{text}]"),
+                Style::default().add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(text)
+        }
+    };
+
+    let mut header_spans = vec![
+        Span::raw(" "),
+        tab_label(ReviewTab::Flagged, "Flagged", app.counts.flagged),
+        Span::raw(" | "),
+        tab_label(ReviewTab::Unchecked, "Not checked", app.counts.unchecked),
+        Span::raw(" | "),
+        tab_label(ReviewTab::Blocked, "Blocked", app.counts.blocked),
+    ];
+    if app.counts.old {
+        header_spans.push(Span::raw(" (old)"));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), layout[0]);
+
+    let list = match app.review_tab {
+        ReviewTab::Flagged => &app.flagged,
+        ReviewTab::Unchecked => &app.unchecked,
+        ReviewTab::Blocked => &app.blocked,
+    };
+    draw_file_list(list, layout[1], frame);
+}
+
+fn draw_files(app: &App, area: Rect, frame: &mut Frame) {
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+    frame.render_widget(Paragraph::new(" Files (newest stored first)"), layout[0]);
+    draw_file_list(&app.newest, layout[1], frame);
+}
+
+fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
+    if !list.loaded {
+        frame.render_widget(Paragraph::new(" Loading..."), area);
+        return;
+    }
+    if list.rows.is_empty() {
+        frame.render_widget(Paragraph::new(" (empty)"), area);
+        return;
+    }
+
+    let height = area.height as usize;
+    let start = if list.cursor >= height {
+        list.cursor + 1 - height
+    } else {
+        0
+    };
+    let width = area.width as usize;
+    let kind_col = 12usize;
+    let size_col = 8usize;
+    let detail_col = 24usize;
+    // prefix(3) + name + sep(2) + kind(12) + sep(2) + size(8) + sep(2) + detail(24)
+    let fixed = 3 + 2 + kind_col + 2 + size_col + 2 + detail_col;
+    let name_col = width.saturating_sub(fixed).max(12);
+
+    let mut lines = Vec::with_capacity(height);
+    for (idx, row) in list.rows.iter().enumerate().skip(start).take(height) {
+        let selected = idx == list.cursor;
+        let marker = if selected { " > " } else { "   " };
+        let name = row
+            .name
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| safe::line(&row.subject.to_string()));
+        let name_cell = pad_safe(&name, name_col);
+        let kind_cell = pad_safe(row.kind.as_ref().unwrap_or(&safe::line("-")), kind_col);
+        let size_text = format_size(row.size);
+        let detail = row_summary(row).shorten(detail_col);
+        let line_str =
+            format!("{marker}{name_cell}  {kind_cell}  {size_text:>size_col$}  {detail}");
+        let style = if selected {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(line_str, style));
+    }
+    if list.loading_more && lines.len() < height {
+        lines.push(Line::raw(" Loading next page..."));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn pad_safe(text: &Safe, columns: usize) -> String {
+    let short = text.shorten(columns);
+    let pad = columns.saturating_sub(short.width());
+    format!("{short}{}", " ".repeat(pad))
+}
+
+fn row_summary(row: &FileRow) -> Safe {
+    if let Some(block) = &row.block {
+        return safe::line(&format!("blocked: {} ({})", block.kind, block.source));
+    }
+    if let Some(first) = row.unchecked.first() {
+        return safe::line(&format!("not checked: {} {}", first.check, first.failure));
+    }
+    if let Some(score) = row.nsfw_score {
+        return safe::line(&format!("score {score:.2}"));
+    }
+    if let Some(hold) = &row.hold_until {
+        return safe::line(&format!("hold {hold}"));
+    }
+    if row.blocked {
+        return safe::line("blocked");
+    }
+    if row.stored {
+        return safe::line("stored");
+    }
+    safe::line("not stored")
+}
+
+fn format_size(size: Option<i64>) -> String {
+    let Some(bytes) = size else {
+        return "-".to_owned();
+    };
+    if bytes < 0 {
+        return "-".to_owned();
+    }
+    let b = bytes as f64;
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", b / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", b / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", b / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn draw_file(app: &App, area: Rect, frame: &mut Frame) {
+    let Some(file_state) = &app.file else {
+        frame.render_widget(Paragraph::new(" No file selected"), area);
+        return;
+    };
+
+    let show_preview = !matches!(file_state.preview, PreviewState::Idle);
+    if show_preview {
+        let panes = Layout::default()
+            .direction(if area.width >= 120 {
+                Direction::Horizontal
+            } else {
+                Direction::Vertical
+            })
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(area);
+        draw_file_details(file_state, panes[0], frame);
+        draw_preview_pane(file_state, app.colours, panes[1], frame);
+    } else {
+        draw_file_details(file_state, area, frame);
+    }
+}
+
+fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::styled(
+        format!(" File {}", state.subject),
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+
+    if !state.detail_loaded {
+        lines.push(Line::raw(" Loading details..."));
+    } else if let Some(row) = &state.file {
+        let name = row
+            .name
+            .as_ref()
+            .map_or_else(|| safe::line("(none)"), |n| n.clone());
+        let kind = row
+            .kind
+            .as_ref()
+            .map_or_else(|| safe::line("-"), |k| k.clone());
+        lines.push(Line::raw(format!(" Name: {name}")));
+        lines.push(Line::raw(format!(
+            " Type: {kind}   Size: {}   Stored: {}",
+            format_size(row.size),
+            if row.stored { "yes" } else { "no" }
+        )));
+        if let Some(since) = &row.stored_since {
+            lines.push(Line::raw(format!(" Stored since: {since}")));
+        }
+        if let Some(hold) = &row.hold_until {
+            lines.push(Line::raw(format!(" Hold until: {hold}")));
+        }
+        if !row.unchecked.is_empty() {
+            for u in &row.unchecked {
+                let retry = u
+                    .retry_at
+                    .as_ref()
+                    .map_or_else(String::new, |r| format!(" (retry {r})"));
+                lines.push(Line::raw(format!(
+                    " Unchecked ({}): {}{retry}",
+                    u.check, u.failure
+                )));
+            }
+            lines.push(Line::raw(
+                " Note: files that could not be checked rarely have a preview, because the same decoder refused them.",
+            ));
+        }
+        if let Some(m) = &state.malware {
+            lines.push(Line::raw(format!(
+                " Malware: {} (detected {})",
+                m.detection, m.detected_at
+            )));
+        }
+        if let Some(sf) = &state.scan_failure {
+            lines.push(Line::raw(format!(" Scan failure: {}", sf.failure)));
+        }
+        if let Some(n) = &state.nsfw {
+            let score = n
+                .score
+                .map_or_else(|| "-".to_owned(), |s| format!("{s:.2}"));
+            let thresh = n
+                .threshold
+                .map_or_else(|| "-".to_owned(), |t| format!("{t:.2}"));
+            lines.push(Line::raw(format!(
+                " NSFW score: {score} (threshold {thresh})"
+            )));
+            if let Some(failure) = &n.failure {
+                lines.push(Line::raw(format!(" NSFW failure: {failure}")));
+            }
+        }
+        if !state.restrictions.is_empty() {
+            lines.push(Line::raw(" Restrictions:"));
+            for r in &state.restrictions {
+                lines.push(Line::raw(format!(
+                    "   - {} / {} / {}: {}",
+                    r.scope, r.source, r.kind, r.reason
+                )));
+            }
+        }
+        if !state.links.is_empty() {
+            lines.push(Line::raw(" Links:"));
+            for l in &state.links {
+                let exp = l
+                    .expires_at
+                    .as_ref()
+                    .map_or_else(|| "permanent".to_owned(), ToString::to_string);
+                lines.push(Line::raw(format!(
+                    "   - {}{} ({}, {}, {})",
+                    l.id, l.extension, l.canonical_name, l.state, exp
+                )));
+                if let Some(attr) = &l.attribution {
+                    lines.push(Line::raw(format!(
+                        "     uploader: {} (until {})",
+                        attr.client_ip, attr.disclosure_until
+                    )));
+                }
+            }
+        }
+    }
+
+    if state.history_loaded && !state.history.is_empty() {
+        lines.push(Line::raw(" History:"));
+        for h in &state.history {
+            let actor = h
+                .actor_name
+                .as_ref()
+                .map_or_else(|| h.actor_kind.to_string(), ToString::to_string);
+            lines.push(Line::raw(format!(
+                "   - {}  {}  {}  {}",
+                h.occurred_at, h.action, actor, h.reason
+            )));
+        }
+    }
+
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).collect();
+    frame.render_widget(Paragraph::new(visible), area);
+}
+
+fn draw_preview_pane(
+    state: &FileViewState,
+    colours: picture::Colours,
+    area: Rect,
+    frame: &mut Frame,
+) {
+    let block = Block::default().borders(Borders::ALL).title("Preview");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    match &state.preview {
+        PreviewState::Idle => {}
+        PreviewState::Loading => {
+            frame.render_widget(Paragraph::new("Loading preview..."), inner);
+        }
+        PreviewState::Pictures {
+            complete,
+            frames,
+            index,
+        } => {
+            let Some(pic) = frames.get(*index) else {
+                frame.render_widget(Paragraph::new("No pictures returned."), inner);
+                return;
+            };
+            let bg = pic
+                .background
+                .as_ref()
+                .map_or_else(String::new, |b| format!("  bg:{b}"));
+            let inc = if *complete { "" } else { "  [incomplete]" };
+            let header = format!(
+                "{}/{}  {} ms  {}x{}{}{}",
+                index + 1,
+                frames.len(),
+                pic.at_ms,
+                pic.width,
+                pic.height,
+                bg,
+                inc
+            );
+            let header_area = Rect { height: 1, ..inner };
+            frame.render_widget(Paragraph::new(header), header_area);
+
+            let pic_rows = inner.height.saturating_sub(1);
+            if pic_rows > 0 {
+                let grid = picture::cells(&pic.rgb, inner.width, pic_rows, colours);
+                let buf = frame.buffer_mut();
+                for (dy, row) in grid.iter().enumerate() {
+                    let y = inner.y + 1 + dy as u16;
+                    if y >= inner.y + inner.height {
+                        break;
+                    }
+                    for (dx, cell) in row.iter().enumerate() {
+                        let x = inner.x + dx as u16;
+                        if x >= inner.x + inner.width {
+                            break;
+                        }
+                        let dst = &mut buf[(x, y)];
+                        let mut tmp = [0u8; 4];
+                        dst.set_symbol(cell.ch.encode_utf8(&mut tmp));
+                        dst.set_fg(cell.fg);
+                        dst.set_bg(cell.bg);
+                    }
+                }
+            }
+        }
+        PreviewState::Text {
+            truncated,
+            lines,
+            scroll,
+        } => {
+            let title = if *truncated {
+                "Text preview [truncated]"
+            } else {
+                "Text preview"
+            };
+            let header_area = Rect { height: 1, ..inner };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    title,
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                header_area,
+            );
+            if inner.height > 1 {
+                let text_area = Rect {
+                    y: inner.y + 1,
+                    height: inner.height - 1,
+                    ..inner
+                };
+                let visible: Vec<Line<'static>> = lines
+                    .iter()
+                    .skip(*scroll)
+                    .take(text_area.height as usize)
+                    .map(|l| Line::raw(l.as_str().to_owned()))
+                    .collect();
+                frame.render_widget(Paragraph::new(visible), text_area);
+            }
+        }
+        PreviewState::Refused { reason, sentence } => {
+            let lines = vec![Line::raw(*sentence), Line::raw(format!("Reason: {reason}"))];
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        PreviewState::Failed(msg) => {
+            frame.render_widget(Paragraph::new(format!("Preview failed: {msg}")), inner);
+        }
+    }
+}
+
+fn draw_placeholder(title: &str, area: Rect, frame: &mut Frame) {
+    frame.render_widget(Paragraph::new(format!(" {title}")), area);
+}
+
+fn draw_notice_or_search(app: &App, area: Rect, frame: &mut Frame) {
+    if let Some(search) = &app.search {
+        let safe_input = safe::line(&search.input);
+        let msg = if let Some(err) = &search.error {
+            format!(" / {safe_input}   [{err}]")
+        } else if search.searching {
+            format!(" / {safe_input}   (searching...)")
+        } else {
+            format!(" / {safe_input}_")
+        };
+        frame.render_widget(Paragraph::new(msg), area);
+    } else if let Some(notice) = &app.notice {
+        frame.render_widget(Paragraph::new(format!(" {notice}")), area);
+    }
+}
+
+fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
+    let text = match app.screen {
+        Screen::Review => {
+            " Enter open   Tab switch list   / find link   r reload   ? help   q quit"
+        }
+        Screen::Files => " Enter open   / find link   r reload   ? help   q quit",
+        Screen::File => {
+            " v preview   Left/Right picture   Up/Down scroll   Esc back   / find link   q quit"
+        }
+        _ => " 1..7 screen   / find link   r reload   ? help   q quit",
+    };
+    frame.render_widget(Paragraph::new(text), area);
+}
+
+fn draw_help(area: Rect, frame: &mut Frame) {
+    let popup = centered_rect(64, 14, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default().borders(Borders::ALL).title("Help");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let lines = vec![
+        Line::raw("1..7     Switch screen (Accounts/Tokens: admin only)"),
+        Line::raw("Tab      Switch Review list (Flagged/Unchecked/Blocked)"),
+        Line::raw("Up/Down  Move cursor or scroll"),
+        Line::raw("PageDown Next page"),
+        Line::raw("Enter    Open selected file"),
+        Line::raw("v        Load safe preview of file"),
+        Line::raw("Left/Right Next/previous preview picture"),
+        Line::raw("/        Find file by public link or <id><ext>"),
+        Line::raw("r        Reload current screen"),
+        Line::raw("Esc      Back / close"),
+        Line::raw("q        Quit"),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_reauth(reauth: &super::app::ReauthState, area: Rect, frame: &mut Frame) {
+    let popup = centered_rect(56, 9, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("Session expired — sign in again");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let stars = "*".repeat(reauth.password.chars().count());
+    let mut lines = vec![
+        Line::raw(format!("Account:  {}", reauth.name)),
+        Line::raw(format!("Password: {stars}")),
+        Line::raw(if reauth.submitting {
+            "Signing in..."
+        } else {
+            "Press Enter to sign in (Ctrl+C to quit)"
+        }),
+    ];
+    if let Some(err) = &reauth.error {
+        lines.push(Line::raw(format!("Error: {err}")));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::staff_tui::app::{Event, KeyCode, KeyEvent, KeyModifiers, Me, Role};
+    use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::json;
+    fn find_col(backend: &TestBackend, y: u16, needle: &str) -> Option<u16> {
+        let buf = backend.buffer();
+        let w = buf.area.width;
+        let chars: Vec<char> = needle.chars().collect();
+        'outer: for x in 0..w {
+            if x as usize + chars.len() > w as usize {
+                break;
+            }
+            for (i, ch) in chars.iter().enumerate() {
+                if !buf[(x + i as u16, y)].symbol().starts_with(*ch) {
+                    continue 'outer;
+                }
+            }
+            return Some(x);
+        }
+        None
+    }
+    use uuid::Uuid;
+
+    fn buffer_text(backend: &TestBackend) -> String {
+        let buf = backend.buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn admin_me() -> Me {
+        Me {
+            account_id: Uuid::new_v4().to_string(),
+            name: "alice".to_owned(),
+            role: Role::Admin,
+            version: Some("0.7.0".to_owned()),
+        }
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn draws_review_at_80x24_and_200x60() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({
+                "files": [{
+                    "subject": subject.to_string(),
+                    "name": "holiday.jpg",
+                    "stored_since": "2026-12-26T10:00:00Z",
+                    "size": 2_200_000,
+                    "kind": "image/jpeg",
+                    "blocked": false,
+                    "stored": true,
+                    "hold_until": null,
+                    "link_count": 1,
+                    "restriction_count": 0,
+                    "nsfw_score": 0.94,
+                    "unchecked": [],
+                    "block": null
+                }],
+                "next_after": null
+            })),
+        );
+        let _ = app.answer(
+            reqs[1].clone(),
+            Ok(json!({ "files": [], "next_after": null })),
+        );
+        let status_reqs = app.answer(
+            reqs[2].clone(),
+            Ok(json!({ "files": [], "next_after": null })),
+        );
+        let _ = app.answer(
+            status_reqs[0].clone(),
+            Ok(json!({ "lists": { "flagged": 12, "unchecked": 40, "blocked": 7 } })),
+        );
+
+        for (w, h) in [(80, 24), (200, 60)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(&app, f)).unwrap();
+            let text = buffer_text(terminal.backend());
+            assert!(text.contains("0x0 staff"), "{text}");
+            assert!(text.contains("[1]Review"), "{text}");
+            assert!(text.contains("Flagged 12"), "{text}");
+            assert!(text.contains("Not checked 40"), "{text}");
+            assert!(text.contains("Blocked 7"), "{text}");
+            assert!(text.contains("holiday.jpg"), "{text}");
+            assert!(text.contains("0.94"), "{text}");
+            assert!(text.contains("q quit"), "{text}");
+        }
+    }
+
+    #[test]
+    fn hostile_names_leave_no_control_chars_and_keep_columns() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let hostile = format!(
+            "\x1b[31m\u{202e}\u{e0001}evil\u{0085}{}name.jpg",
+            "中".repeat(40)
+        );
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({
+                "files": [{
+                    "subject": subject.to_string(),
+                    "name": hostile,
+                    "stored_since": "2026-12-26T10:00:00Z",
+                    "size": 1024,
+                    "kind": "image/jpeg\x1b[2J",
+                    "blocked": false,
+                    "stored": true,
+                    "hold_until": null,
+                    "link_count": 1,
+                    "restriction_count": 0,
+                    "nsfw_score": 0.91,
+                    "unchecked": [],
+                    "block": null
+                }, {
+                    "subject": Uuid::new_v4().to_string(),
+                    "name": "plain.jpg",
+                    "stored_since": "2026-12-26T10:00:00Z",
+                    "size": 1024,
+                    "kind": "image/jpeg",
+                    "blocked": false,
+                    "stored": true,
+                    "hold_until": null,
+                    "link_count": 1,
+                    "restriction_count": 0,
+                    "nsfw_score": 0.55,
+                    "unchecked": [{ "check": "nsfw", "failure": "decoder\x1b[0m", "retry_at": null }],
+                    "block": null
+                }],
+                "next_after": null
+            })),
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && (c.is_control() || matches!(c, '\u{202e}' | '\u{e0001}'))),
+            "control/dangerous char in buffer: {text:?}"
+        );
+        let col_hostile = find_col(terminal.backend(), 2, "1.0 KB").expect("row 1 size");
+        let col_plain = find_col(terminal.backend(), 3, "1.0 KB").expect("row 2 size");
+        assert_eq!(col_hostile, col_plain, "columns shifted:\n{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[2].contains("score 0.91"), "{text}");
+        assert!(lines[3].contains("not checked:"), "{text}");
+
+        // Also check File screen + text preview with hostile text
+        let open_reqs = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            open_reqs[0].clone(),
+            Ok(json!({
+                "subject": subject.to_string(),
+                "name": hostile,
+                "stored_since": "2026-12-26T10:00:00Z",
+                "size": 1024,
+                "kind": "text/plain\x1b[31m",
+                "blocked": false,
+                "stored": true,
+                "hold_until": null,
+                "link_count": 1,
+                "restriction_count": 1,
+                "nsfw_score": null,
+                "unchecked": [],
+                "block": null,
+                "links": [{
+                    "subject": Uuid::new_v4().to_string(),
+                    "content_subject": subject.to_string(),
+                    "id": "a".repeat(64),
+                    "extension": ".txt",
+                    "canonical_name": hostile,
+                    "state": "active",
+                    "restricted": false,
+                    "expires_at": null,
+                    "attribution": null
+                }],
+                "restrictions": [{
+                    "id": Uuid::new_v4().to_string(),
+                    "scope": "digest",
+                    "source": "staff",
+                    "kind": "quarantine",
+                    "link_subject": null,
+                    "reason": "evil\x1b[2J\u{202e}reason",
+                    "created_at": "2026-12-26T10:00:00Z"
+                }],
+                "malware": {
+                    "detection": "Eicar\x1b[31mTest",
+                    "detected_at": "2026-12-26T10:00:00Z",
+                    "deletes_at": null
+                },
+                "scan_failure": null,
+                "nsfw": null,
+                "next_after": null
+            })),
+        );
+        let pv = app.event(key(KeyCode::Char('v')));
+        let _ = app.answer(
+            pv[0].clone(),
+            Ok(json!({
+                "kind": "text",
+                "truncated": true,
+                "text": "line1\x1b[31m\tcol2\n\u{202e}line2\u{e0001}"
+            })),
+        );
+        let mut wide = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        wide.draw(|f| draw(&app, f)).unwrap();
+        let file_text = buffer_text(wide.backend());
+        assert!(
+            !file_text
+                .chars()
+                .any(|c| c != '\n' && (c.is_control() || matches!(c, '\u{202e}' | '\u{e0001}'))),
+            "control/dangerous char in file view: {file_text:?}"
+        );
+        assert!(file_text.contains("truncated"), "{file_text}");
+    }
+
+    #[test]
+    fn too_small_terminal_79x23_and_1x1_and_back_preserves_state() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({
+                "files": [{
+                    "subject": subject.to_string(),
+                    "name": "keepme.jpg",
+                    "stored_since": null,
+                    "size": 512,
+                    "kind": "image/jpeg",
+                    "blocked": false,
+                    "stored": true,
+                    "hold_until": null,
+                    "link_count": 1,
+                    "restriction_count": 0,
+                    "nsfw_score": 0.88,
+                    "unchecked": [],
+                    "block": null
+                }],
+                "next_after": null
+            })),
+        );
+        let open_reqs = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            open_reqs[0].clone(),
+            Ok(json!({
+                "subject": subject.to_string(),
+                "name": "keepme.jpg",
+                "stored_since": null,
+                "size": 512,
+                "kind": "image/jpeg",
+                "blocked": false,
+                "stored": true,
+                "hold_until": null,
+                "link_count": 1,
+                "restriction_count": 0,
+                "nsfw_score": 0.88,
+                "unchecked": [],
+                "block": null,
+                "links": [],
+                "restrictions": [],
+                "malware": null,
+                "scan_failure": null,
+                "nsfw": null,
+                "next_after": null
+            })),
+        );
+
+        // 79x23 shows too small
+        let mut small = Terminal::new(TestBackend::new(79, 23)).unwrap();
+        small.draw(|f| draw(&app, f)).unwrap();
+        let text_small = buffer_text(small.backend());
+        assert!(text_small.contains("too small"), "{text_small}");
+
+        // 1x1 does not panic
+        let mut tiny = Terminal::new(TestBackend::new(1, 1)).unwrap();
+        tiny.draw(|f| draw(&app, f)).unwrap();
+
+        // Back to 80x24 preserves open file
+        let mut normal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        normal.draw(|f| draw(&app, f)).unwrap();
+        let text_normal = buffer_text(normal.backend());
+        assert!(text_normal.contains("keepme.jpg"), "{text_normal}");
+    }
+}

@@ -218,6 +218,7 @@ async fn execute(
 ) -> Result<(), CliError> {
     let value = match command {
         StaffCommand::Bootstrap { .. } => return Err(usage("bootstrap is a database command")),
+        StaffCommand::Tui => return Err(usage("use the `tui` command directly")),
         StaffCommand::Account { command } => match command {
             AccountCommand::List(args) => api.get(&page("/accounts", args)).await?,
             AccountCommand::Create { username, role } => {

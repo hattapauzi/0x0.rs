@@ -3,6 +3,7 @@ mod db;
 mod http;
 mod staff_cli;
 mod staff_client;
+mod staff_tui;
 
 use std::{
     env,
@@ -659,7 +660,11 @@ async fn run_staff(cli: Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCod
         login: login.or_else(|| lookup("STAFF_LOGIN")),
         password_stdin,
     };
-    match staff_cli::run(command, endpoint).await {
+    let result = match command {
+        StaffCommand::Tui => staff_tui::run(endpoint).await,
+        other => staff_cli::run(other, endpoint).await,
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Not eprintln!: a closed stderr must not turn into a panic.

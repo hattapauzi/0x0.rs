@@ -219,11 +219,31 @@ impl Input {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Api {
     client: Client,
     origin: String,
     cookie: Option<header::HeaderValue>,
     csrf: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExchangeError {
+    Connect,
+    Timeout,
+    TooLarge,
+    Transport,
+}
+
+impl ExchangeError {
+    pub(crate) fn into_cli(self) -> CliError {
+        failed(match self {
+            Self::Timeout => "request timed out",
+            Self::Connect => "connection failed (check the endpoint and its TLS certificate)",
+            Self::TooLarge => "response is too large",
+            Self::Transport => "request failed",
+        })
+    }
 }
 
 impl Api {
@@ -282,6 +302,20 @@ impl Api {
         body: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), CliError> {
+        self.exchange_raw(method, path, body, limit, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(ExchangeError::into_cli)
+    }
+
+    /// Sends one request with an explicit timeout and response size ceiling.
+    pub(crate) async fn exchange_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        limit: Duration,
+        max_bytes: usize,
+    ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), ExchangeError> {
         let mut request = self
             .client
             .request(method.clone(), format!("{}/api/v1{path}", self.origin))
@@ -299,21 +333,21 @@ impl Api {
             request = request.body(body);
         }
         let transport = |error: reqwest::Error| {
-            failed(if error.is_timeout() {
-                "request timed out"
+            if error.is_timeout() {
+                ExchangeError::Timeout
             } else if error.is_connect() {
-                "connection failed (check the endpoint and its TLS certificate)"
+                ExchangeError::Connect
             } else {
-                "request failed"
-            })
+                ExchangeError::Transport
+            }
         };
         let mut response = request.send().await.map_err(transport)?;
         let status = response.status();
         let headers = response.headers().clone();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(failed("response is too large"));
+            if bytes.len() + chunk.len() > max_bytes {
+                return Err(ExchangeError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -336,6 +370,11 @@ impl Api {
 
     pub(crate) async fn delete(&self, path: &str) -> Result<Value, CliError> {
         Ok(self.send(Method::DELETE, path, None).await?.1)
+    }
+
+    pub(crate) fn set_session(&mut self, cookie: header::HeaderValue, csrf: String) {
+        self.cookie = Some(cookie);
+        self.csrf = csrf;
     }
 
     pub(crate) async fn login(&mut self, name: &str, password: &str) -> Result<(), CliError> {
