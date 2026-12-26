@@ -1,5 +1,6 @@
 //! Full-screen terminal interface for staff (`0x0 staff tui`).
 
+pub mod action;
 pub mod app;
 pub mod draw;
 pub mod picture;
@@ -27,12 +28,12 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
 };
-use zero_host::staff::SESSION_COOKIE_NAME;
+use zero_host::staff::{SESSION_COOKIE_NAME, impact::ActionKind};
 use zeroize::Zeroizing;
 
 use crate::staff_client::{
     Api, CliError, ExchangeError, Input, Interrupts, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT,
-    StaffEndpoint, failed, usage,
+    RESTORE_TIMEOUT, StaffEndpoint, failed, usage,
 };
 use app::{App, Failure, ListFilter, Me, Request, RequestKind};
 
@@ -202,6 +203,8 @@ async fn run_loop(
     spawn_requests(api, &tx, initial_reqs);
 
     let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     terminal
         .draw(|f| draw::draw(app, f))
         .map_err(|_| failed("cannot draw terminal"))?;
@@ -232,6 +235,9 @@ async fn run_loop(
                     Some(Err(_)) | None => return Ok(()),
                 }
             }
+            _ = tick.tick(), if app.needs_tick() => {
+                app.tick();
+            }
         }
 
         terminal
@@ -255,9 +261,17 @@ fn spawn_requests(
     }
 }
 
+pub(crate) fn apply_timeout(kind: ActionKind) -> Duration {
+    match kind {
+        ActionKind::Restore | ActionKind::Allow => RESTORE_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 pub(crate) fn request_limits(kind: &RequestKind) -> (Duration, usize) {
     match kind {
         RequestKind::Preview { .. } => (PREVIEW_TIMEOUT, PREVIEW_MAX_BYTES),
+        RequestKind::ActionApply { kind, .. } => (apply_timeout(*kind), MAX_RESPONSE_BYTES),
         _ => (REQUEST_TIMEOUT, MAX_RESPONSE_BYTES),
     }
 }
@@ -339,6 +353,22 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
             Some(b"{}".to_vec()),
         ),
         RequestKind::Me => (Method::GET, "/me".to_owned(), None),
+        RequestKind::ActionPreview { body } => (
+            Method::POST,
+            "/actions/preview".to_owned(),
+            Some(
+                serde_json::to_vec(body)
+                    .map_err(|_| Failure::Other("invalid request".to_owned()))?,
+            ),
+        ),
+        RequestKind::ActionApply { body, .. } => (
+            Method::POST,
+            "/actions/apply".to_owned(),
+            Some(
+                serde_json::to_vec(body)
+                    .map_err(|_| Failure::Other("invalid request".to_owned()))?,
+            ),
+        ),
         RequestKind::Login { .. } => unreachable!(),
     };
 
@@ -421,6 +451,24 @@ mod tests {
         let (std_timeout, std_max) = request_limits(&RequestKind::Status);
         assert_eq!(std_timeout, Duration::from_secs(120));
         assert_eq!(std_max, 4 * 1024 * 1024);
+
+        let (restore_timeout, _) = request_limits(&RequestKind::ActionApply {
+            kind: ActionKind::Restore,
+            body: json!({}),
+        });
+        assert_eq!(restore_timeout, Duration::from_secs(360));
+
+        let (allow_timeout, _) = request_limits(&RequestKind::ActionApply {
+            kind: ActionKind::Allow,
+            body: json!({}),
+        });
+        assert_eq!(allow_timeout, Duration::from_secs(360));
+
+        let (purge_timeout, _) = request_limits(&RequestKind::ActionApply {
+            kind: ActionKind::Purge,
+            body: json!({}),
+        });
+        assert_eq!(purge_timeout, Duration::from_secs(120));
     }
 
     #[test]

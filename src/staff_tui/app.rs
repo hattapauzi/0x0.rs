@@ -1,15 +1,20 @@
 //! Pure terminal interface state machine: no I/O, no clock reading.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use image::{ImageFormat, RgbImage};
 use serde_json::Value;
 use uuid::Uuid;
+use zero_host::staff::impact::{ActionKind, MAX_SELECTION};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
+    action,
     picture::Colours,
     safe::{self, Safe},
 };
@@ -102,6 +107,13 @@ pub enum RequestKind {
     Preview {
         subject: Uuid,
     },
+    ActionPreview {
+        body: Value,
+    },
+    ActionApply {
+        kind: ActionKind,
+        body: Value,
+    },
     Me,
     Login {
         name: String,
@@ -184,6 +196,7 @@ pub struct ListState {
     pub rows: Vec<FileRow>,
     pub next_after: Option<Uuid>,
     pub cursor: usize,
+    pub selected: BTreeSet<Uuid>,
     pub loaded: bool,
     pub loading_more: bool,
 }
@@ -344,6 +357,7 @@ pub struct App {
     pub counts: ListCounts,
     pub file: Option<FileViewState>,
     pub search: Option<SearchState>,
+    pub action: Option<action::Flow>,
     pub reauth: Option<ReauthState>,
     pub notice: Option<Safe>,
     pub old_data: bool,
@@ -372,6 +386,7 @@ impl App {
             counts: ListCounts::default(),
             file: None,
             search: None,
+            action: None,
             reauth: None,
             notice: None,
             old_data: false,
@@ -395,6 +410,30 @@ impl App {
 
     pub fn should_quit(&self) -> bool {
         self.quit || self.fatal_error.is_some()
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        matches!(
+            self.action.as_ref().map(|f| &f.state),
+            Some(action::State::Running)
+        )
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if let Some(flow) = self.action.as_mut()
+            && flow.state == action::State::Running
+        {
+            flow.elapsed_seconds = flow.elapsed_seconds.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn clear_selections(&mut self) {
+        self.flagged.selected.clear();
+        self.unchecked.selected.clear();
+        self.blocked.selected.clear();
+        self.newest.selected.clear();
     }
 
     pub fn active_list(&self) -> Option<&ListState> {
@@ -480,6 +519,7 @@ impl App {
         }
         self.show_help = false;
         self.notice = None;
+        self.clear_selections();
         if self.screen != target {
             self.screen_epoch += 1;
             self.reset_list_loading();
@@ -504,6 +544,7 @@ impl App {
         }
         self.screen_epoch += 1;
         self.reset_list_loading();
+        self.clear_selections();
         self.screen = Screen::File;
         self.show_help = false;
         self.notice = None;
@@ -598,6 +639,31 @@ impl App {
             return Vec::new();
         }
 
+        if let Some(flow) = self.action.as_mut() {
+            let step = flow.handle_key(key);
+            match step {
+                action::Step::Continue => {}
+                action::Step::Close => {
+                    self.action = None;
+                }
+                action::Step::SendPreview(body) => {
+                    let req = self.issue(RequestKind::ActionPreview { body });
+                    if let Some(flow) = self.action.as_mut() {
+                        flow.request_id = Some(req.id);
+                    }
+                    return vec![req];
+                }
+                action::Step::SendApply { kind, body } => {
+                    let req = self.issue(RequestKind::ActionApply { kind, body });
+                    if let Some(flow) = self.action.as_mut() {
+                        flow.request_id = Some(req.id);
+                    }
+                    return vec![req];
+                }
+            }
+            return Vec::new();
+        }
+
         if let Some(search) = self.search.as_mut() {
             if search.searching {
                 if key.code == KeyCode::Esc {
@@ -681,6 +747,7 @@ impl App {
             KeyCode::Char('7') => self.switch_screen(Screen::Tokens),
             KeyCode::Char('r') => {
                 self.notice = None;
+                self.clear_selections();
                 self.screen_epoch += 1;
                 if let Some(file) = self.file.as_mut() {
                     file.preview = PreviewState::Idle;
@@ -688,6 +755,7 @@ impl App {
                 self.load_current_screen()
             }
             KeyCode::Tab if self.screen == Screen::Review => {
+                self.clear_selections();
                 self.review_tab = match self.review_tab {
                     ReviewTab::Flagged => ReviewTab::Unchecked,
                     ReviewTab::Unchecked => ReviewTab::Blocked,
@@ -696,11 +764,61 @@ impl App {
                 Vec::new()
             }
             KeyCode::BackTab if self.screen == Screen::Review => {
+                self.clear_selections();
                 self.review_tab = match self.review_tab {
                     ReviewTab::Flagged => ReviewTab::Blocked,
                     ReviewTab::Unchecked => ReviewTab::Flagged,
                     ReviewTab::Blocked => ReviewTab::Unchecked,
                 };
+                Vec::new()
+            }
+            KeyCode::Char(' ') if matches!(self.screen, Screen::Review | Screen::Files) => {
+                let mut limit_hit = false;
+                if let Some((list, _)) = self.active_list_mut()
+                    && let Some(row) = list.rows.get(list.cursor)
+                {
+                    let subject = row.subject;
+                    if list.selected.contains(&subject) {
+                        list.selected.remove(&subject);
+                    } else if list.selected.len() >= MAX_SELECTION {
+                        limit_hit = true;
+                    } else {
+                        list.selected.insert(subject);
+                    }
+                }
+                if limit_hit {
+                    self.notice = Some(safe::line(
+                        "Cannot select more than 100 files in one action",
+                    ));
+                } else {
+                    self.notice = None;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('a') if matches!(self.screen, Screen::Review | Screen::Files) => {
+                let subjects = self
+                    .active_list()
+                    .map(|list| {
+                        if !list.selected.is_empty() {
+                            list.selected.iter().copied().collect()
+                        } else if let Some(row) = list.rows.get(list.cursor) {
+                            vec![row.subject]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                if !subjects.is_empty() {
+                    self.notice = None;
+                    self.action = Some(action::Flow::for_files(self.me.role, subjects));
+                }
+                Vec::new()
+            }
+            KeyCode::Char('a') if self.screen == Screen::File => {
+                if let Some(file) = self.file.as_ref() {
+                    self.notice = None;
+                    self.action = Some(action::Flow::for_file_view(self.me.role, file));
+                }
                 Vec::new()
             }
             KeyCode::Enter if matches!(self.screen, Screen::Review | Screen::Files) => {
@@ -863,6 +981,12 @@ impl App {
             return Vec::new();
         }
 
+        if let Some(flow) = self.action.as_mut()
+            && flow.state == action::State::Unknown
+        {
+            flow.reload_ids.remove(&request.id);
+        }
+
         let screen_scoped = matches!(
             request.kind,
             RequestKind::ListFiles { .. }
@@ -884,6 +1008,14 @@ impl App {
             return Vec::new();
         }
 
+        if matches!(
+            request.kind,
+            RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
+        ) && self.action.as_ref().and_then(|f| f.request_id) != Some(request.id)
+        {
+            return Vec::new();
+        }
+
         match result {
             Ok(value) => self.handle_ok(request.kind, value),
             Err(err) => self.handle_err(request.kind, err),
@@ -897,6 +1029,7 @@ impl App {
         self.newest = ListState::default();
         self.counts = ListCounts::default();
         self.file = None;
+        self.action = None;
         if self.screen == Screen::File {
             self.screen = if self.previous_screen == Screen::File {
                 Screen::Review
@@ -946,6 +1079,7 @@ impl App {
                 if after.is_none() {
                     list.rows = page_rows;
                     list.cursor = 0;
+                    list.selected.clear();
                 } else {
                     list.rows.extend(page_rows);
                 }
@@ -1021,6 +1155,20 @@ impl App {
                 }
                 Vec::new()
             }
+            RequestKind::ActionPreview { .. } => {
+                if let Some(flow) = self.action.as_mut() {
+                    flow.request_id = None;
+                    match action::Impact::from_value(&value) {
+                        Ok(impact) => flow.enter_confirm(impact),
+                        Err(msg) => {
+                            flow.error = Some(msg);
+                            flow.state = action::State::Choose;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            RequestKind::ActionApply { kind, .. } => self.apply_action_success(kind, &value),
             RequestKind::Login { .. } => Vec::new(),
         }
     }
@@ -1051,6 +1199,17 @@ impl App {
                 self.old_data = true;
                 self.counts.old = true;
                 self.notice = Some(safe::line("Server not reachable — press r to retry"));
+                if matches!(
+                    kind,
+                    RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
+                ) && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.apply_sent = false;
+                    flow.error = Some(safe::line("Server not reachable — not applied"));
+                    flow.state = action::State::Choose;
+                    return Vec::new();
+                }
                 if let Some(search) = self.search.as_mut() {
                     search.searching = false;
                     search.error = self.notice.clone();
@@ -1065,6 +1224,12 @@ impl App {
             }
             Failure::Forbidden => {
                 self.notice = Some(safe::line("Your account may not do this"));
+                if matches!(
+                    kind,
+                    RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
+                ) {
+                    self.action = None;
+                }
                 if let Some(search) = self.search.as_mut() {
                     search.searching = false;
                     search.error = self.notice.clone();
@@ -1078,6 +1243,8 @@ impl App {
                 vec![self.issue(RequestKind::Me)]
             }
             Failure::NotFound => {
+                self.action = None;
+                self.clear_selections();
                 self.notice = Some(safe::line("No longer there"));
                 if let Some(search) = self.search.as_mut() {
                     search.searching = false;
@@ -1097,6 +1264,31 @@ impl App {
                 self.load_current_screen()
             }
             Failure::Conflict(reason) => {
+                if matches!(kind, RequestKind::ActionApply { .. })
+                    && let Some(flow) = self.action.as_mut()
+                {
+                    flow.error = Some(safe::line(&reason));
+                    flow.apply_sent = false;
+                    flow.request_id = None;
+                    if let Some(body) = flow.preview_body() {
+                        flow.state = action::State::Loading;
+                        let req = self.issue(RequestKind::ActionPreview { body });
+                        if let Some(flow) = self.action.as_mut() {
+                            flow.request_id = Some(req.id);
+                        }
+                        return vec![req];
+                    }
+                    flow.state = action::State::Choose;
+                    return Vec::new();
+                }
+                if matches!(kind, RequestKind::ActionPreview { .. })
+                    && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.error = Some(safe::line(&reason));
+                    flow.state = action::State::Choose;
+                    return Vec::new();
+                }
                 if let RequestKind::Preview { subject } = kind
                     && let Some(file) = self.file.as_mut()
                     && file.subject == subject
@@ -1118,6 +1310,16 @@ impl App {
                 };
                 let safe_msg = safe::line(&msg);
                 self.notice = Some(safe_msg.clone());
+                if matches!(
+                    kind,
+                    RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
+                ) && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.apply_sent = false;
+                    flow.error = Some(safe_msg.clone());
+                    flow.state = action::State::Choose;
+                }
                 if let RequestKind::Preview { subject } = kind
                     && let Some(file) = self.file.as_mut()
                     && file.subject == subject
@@ -1128,6 +1330,31 @@ impl App {
             }
             Failure::Unknown => {
                 self.old_data = true;
+                if matches!(kind, RequestKind::ActionApply { .. })
+                    && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.apply_sent = false;
+                    flow.state = action::State::Unknown;
+                    flow.error = Some(safe::line(
+                        "Connection failed after confirming — result is unknown.",
+                    ));
+                    self.counts.old = true;
+                    self.clear_selections();
+                    let reload = self.load_current_screen();
+                    if let Some(flow) = self.action.as_mut() {
+                        flow.reload_ids = reload.iter().map(|r| r.id).collect();
+                    }
+                    return reload;
+                }
+                if matches!(kind, RequestKind::ActionPreview { .. })
+                    && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.error = Some(safe::line("Preview request failed — result unknown"));
+                    flow.state = action::State::Choose;
+                    return Vec::new();
+                }
                 let safe_msg = safe::line("Request failed — result unknown");
                 self.notice = Some(safe_msg.clone());
                 if let RequestKind::Preview { subject } = kind
@@ -1141,6 +1368,17 @@ impl App {
             Failure::Other(msg) => {
                 let safe_msg = safe::line(&msg);
                 self.notice = Some(safe_msg.clone());
+                if matches!(
+                    kind,
+                    RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
+                ) && let Some(flow) = self.action.as_mut()
+                {
+                    flow.request_id = None;
+                    flow.apply_sent = false;
+                    flow.error = Some(safe_msg.clone());
+                    flow.state = action::State::Choose;
+                    return Vec::new();
+                }
                 if let Some(search) = self.search.as_mut() {
                     search.searching = false;
                     search.error = Some(safe_msg.clone());
@@ -1154,6 +1392,140 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    fn apply_action_success(&mut self, kind: ActionKind, value: &Value) -> Vec<Request> {
+        let acted_subjects: BTreeSet<Uuid> = self
+            .action
+            .as_ref()
+            .map(|f| f.file_subjects.iter().copied().collect())
+            .unwrap_or_default();
+        self.action = None;
+        self.clear_selections();
+        self.counts.old = true;
+
+        let purge_status = value["purge_status"].as_str();
+        self.notice = Some(safe::line(&match purge_status {
+            Some(status) => format!("Applied {} (status: {status})", kind.as_str()),
+            None => format!("Applied {}", kind.as_str()),
+        }));
+
+        let mut outcomes: HashMap<Uuid, (bool, Option<Safe>)> = HashMap::new();
+        let mut any_unblocked = false;
+        if let Some(arr) = value["results"].as_array() {
+            for r in arr {
+                let blocked = r["digest_blocked"].as_bool().unwrap_or(false);
+                if !blocked {
+                    any_unblocked = true;
+                }
+                let hold = r["hold_until"].as_str().map(safe::line);
+                if let Some(id) = r["subject_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
+                    outcomes.insert(id, (blocked, hold));
+                }
+            }
+        }
+
+        let update_list = |list: &mut ListState, remove: bool, kind: ActionKind| {
+            if remove {
+                list.rows.retain(|r| !acted_subjects.contains(&r.subject));
+            } else {
+                for row in &mut list.rows {
+                    if !acted_subjects.contains(&row.subject) {
+                        continue;
+                    }
+                    match kind {
+                        ActionKind::Quarantine | ActionKind::Ban => {
+                            row.blocked = true;
+                            row.block = Some(BlockInfo {
+                                kind: safe::line(kind.as_str()),
+                                source: safe::line("manual"),
+                                created_at: safe::line("now"),
+                            });
+                            if let Some((_, Some(h))) = outcomes.get(&row.subject) {
+                                row.hold_until = Some(h.clone());
+                            }
+                        }
+                        ActionKind::SetHold => {
+                            if let Some((_, h)) = outcomes.get(&row.subject) {
+                                row.hold_until = h.clone();
+                            }
+                        }
+                        ActionKind::ReleaseHold => {
+                            row.hold_until = None;
+                        }
+                        ActionKind::Allow => {
+                            let still_blocked = outcomes
+                                .get(&row.subject)
+                                .is_some_and(|(blocked, _)| *blocked);
+                            row.blocked = still_blocked;
+                            if !still_blocked {
+                                row.block = None;
+                            }
+                        }
+                        ActionKind::Restore => {
+                            if any_unblocked {
+                                row.blocked = false;
+                                row.block = None;
+                            }
+                        }
+                        ActionKind::Recheck => {
+                            row.blocked = false;
+                            row.block = None;
+                        }
+                        ActionKind::Review => {
+                            row.unchecked.clear();
+                        }
+                        ActionKind::Purge | ActionKind::RemoveLink => {}
+                    }
+                }
+            }
+            if list.rows.is_empty() {
+                list.cursor = 0;
+            } else {
+                list.cursor = list.cursor.min(list.rows.len() - 1);
+            }
+        };
+
+        let remove_flagged = matches!(
+            kind,
+            ActionKind::Quarantine | ActionKind::Ban | ActionKind::Purge | ActionKind::Allow
+        );
+        update_list(&mut self.flagged, remove_flagged, kind);
+
+        let remove_unchecked = matches!(
+            kind,
+            ActionKind::Quarantine | ActionKind::Ban | ActionKind::Purge | ActionKind::Review
+        );
+        update_list(&mut self.unchecked, remove_unchecked, kind);
+
+        let remove_blocked = match kind {
+            ActionKind::Recheck => true,
+            ActionKind::Allow => outcomes.values().any(|(blocked, _)| !*blocked),
+            ActionKind::Restore => any_unblocked,
+            _ => false,
+        };
+        update_list(&mut self.blocked, remove_blocked, kind);
+
+        let remove_newest = kind == ActionKind::Purge;
+        update_list(&mut self.newest, remove_newest, kind);
+
+        let mut reqs = vec![self.issue(RequestKind::Status)];
+        if self.screen == Screen::File
+            && let Some(subject) = self.file.as_ref().map(|f| f.subject)
+        {
+            reqs.push(self.issue(RequestKind::FileDetail {
+                subject,
+                after: None,
+            }));
+            reqs.push(self.issue(RequestKind::FileHistory {
+                subject,
+                before: None,
+            }));
+        }
+        reqs
     }
 }
 
@@ -1930,5 +2302,595 @@ mod tests {
                 .contains("No longer there")
         );
         assert!(!reload.is_empty());
+    }
+
+    fn impact_json(
+        targets: &[Uuid],
+        alias_names: &[&str],
+        alias_count: i64,
+        reversible: bool,
+        requires_bulk_consent: bool,
+    ) -> Value {
+        let aliases: Vec<Value> = alias_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                json!({
+                    "subject": Uuid::new_v4().to_string(),
+                    "content_subject": targets[0].to_string(),
+                    "id": format!("{:064x}", i + 1),
+                    "extension": ".jpg",
+                    "canonical_name": name,
+                    "state": "active",
+                    "restricted": false,
+                    "expires_at": null
+                })
+            })
+            .collect();
+        json!({
+            "confirmation": Uuid::new_v4().to_string(),
+            "expires_at": "2026-12-26T12:05:00Z",
+            "affected": {
+                "targets": targets.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+                "aliases": aliases,
+                "alias_count": alias_count,
+                "more": false
+            },
+            "scope": "digest",
+            "reversible": reversible,
+            "permanent": !reversible,
+            "rename_bypass": false,
+            "irreversible": if reversible { vec![] } else { vec!["bytes_and_derivatives_destroyed"] },
+            "deadlines": {
+                "hold_until": null,
+                "content": []
+            },
+            "future_uploads": "identical_bytes_blocked",
+            "requires_bulk_consent": requires_bulk_consent
+        })
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            let reqs = app.event(key(KeyCode::Char(c)));
+            assert!(reqs.is_empty());
+        }
+    }
+
+    #[test]
+    fn space_selects_up_to_100_across_pages_and_clears_on_tab_or_screen() {
+        let (mut app, reqs) = App::new(admin_me());
+        let page1_files: Vec<Value> = (0..60)
+            .map(|i| file_json(Uuid::new_v4(), &format!("p1_{i}.jpg")))
+            .collect();
+        let next = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": page1_files, "next_after": next.to_string() })),
+        );
+
+        // Select all 60 on page 1
+        for i in 0..60 {
+            let _ = app.event(key(KeyCode::Char(' ')));
+            assert_eq!(app.flagged.selected.len(), i + 1);
+            let _ = app.event(key(KeyCode::Down));
+        }
+
+        // Load page 2 with 50 more files (110 total)
+        let p2_req = app.event(key(KeyCode::PageDown));
+        assert_eq!(p2_req.len(), 1);
+        let page2_files: Vec<Value> = (0..50)
+            .map(|i| file_json(Uuid::new_v4(), &format!("p2_{i}.jpg")))
+            .collect();
+        let _ = app.answer(
+            p2_req[0].clone(),
+            Ok(json!({ "files": page2_files, "next_after": null })),
+        );
+        // Selection preserved across PageDown
+        assert_eq!(app.flagged.selected.len(), 60);
+
+        // Move to first unselected row on page 2 and select 40 more (to reach 100)
+        app.flagged.cursor = 60;
+        for i in 0..40 {
+            let _ = app.event(key(KeyCode::Char(' ')));
+            assert_eq!(app.flagged.selected.len(), 61 + i);
+            let _ = app.event(key(KeyCode::Down));
+        }
+        assert_eq!(app.flagged.selected.len(), MAX_SELECTION);
+
+        // 101st selection is refused with a clear message
+        let _ = app.event(key(KeyCode::Char(' ')));
+        assert_eq!(app.flagged.selected.len(), MAX_SELECTION);
+        let notice = app.notice.as_ref().unwrap().as_str();
+        assert!(
+            notice.contains("100"),
+            "expected 100 limit message: {notice}"
+        );
+
+        // Tab clears selection
+        let _ = app.event(key(KeyCode::Tab));
+        assert!(app.flagged.selected.is_empty());
+
+        // Select on Unchecked, then switch screen to Files ('2') clears selection
+        let u1 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[1].clone(),
+            Ok(json!({ "files": [file_json(u1, "u1.jpg")], "next_after": null })),
+        );
+        let _ = app.event(key(KeyCode::Char(' ')));
+        assert_eq!(app.unchecked.selected.len(), 1);
+        let _ = app.event(key(KeyCode::Char('2')));
+        assert!(app.unchecked.selected.is_empty());
+    }
+
+    #[test]
+    fn confirm_requires_exact_phrase_ignores_paste_and_sends_apply_once() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "one.jpg"), file_json(s2, "two.jpg")], "next_after": null })),
+        );
+
+        // Single reversible (Quarantine): y confirms once; Enter/paste do nothing.
+        let _ = app.event(key(KeyCode::Char('a')));
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Choose)
+        ));
+        let _ = app.event(key(KeyCode::Enter)); // Choose Quarantine
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Reason)
+        ));
+        let _ = app.event(key(KeyCode::Enter)); // Choose reason
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Hold)
+        ));
+        let prev = app.event(key(KeyCode::Enter)); // Empty hold -> preview
+        assert_eq!(prev.len(), 1);
+        assert!(matches!(prev[0].kind, RequestKind::ActionPreview { .. }));
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Loading)
+        ));
+
+        let _ = app.answer(
+            prev[0].clone(),
+            Ok(impact_json(&[s1], &["one.jpg"], 1, true, false)),
+        );
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Confirm { phrase: None, .. })
+        ));
+
+        // Enter alone and paste do nothing
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        assert!(app.event(Event::Paste("y".into())).is_empty());
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Confirm { phrase: None, .. })
+        ));
+
+        // 'y' sends apply once; second 'y' or Enter does nothing
+        let apply1 = app.event(key(KeyCode::Char('y')));
+        assert_eq!(apply1.len(), 1);
+        assert!(matches!(
+            apply1[0].kind,
+            RequestKind::ActionApply {
+                kind: ActionKind::Quarantine,
+                ..
+            }
+        ));
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Running)
+        ));
+        assert!(app.event(key(KeyCode::Char('y'))).is_empty());
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        assert!(app.tick());
+        assert_eq!(app.action.as_ref().unwrap().elapsed_seconds, 1);
+
+        // Finish apply
+        let follow = app.answer(
+            apply1[0].clone(),
+            Ok(json!({ "results": [{ "subject_id": s1.to_string(), "digest_blocked": true }] })),
+        );
+        assert!(app.action.is_none());
+        assert!(follow.iter().any(|r| r.kind == RequestKind::Status));
+
+        // Irreversible single target (Purge): requires typing "apply"; y alone only types 'y'.
+        let _ = app.event(key(KeyCode::Char('a')));
+        for _ in 0..4 {
+            let _ = app.event(key(KeyCode::Down)); // Quarantine -> Ban -> SetHold -> ReleaseHold -> Purge
+        }
+        let _ = app.event(key(KeyCode::Enter)); // Purge
+        let prev_purge = app.event(key(KeyCode::Enter)); // Reason -> Loading (no Hold)
+        assert_eq!(prev_purge.len(), 1);
+        let _ = app.answer(
+            prev_purge[0].clone(),
+            Ok(impact_json(&[s2], &["two.jpg"], 1, false, false)),
+        );
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Confirm {
+                phrase: Some(_),
+                ..
+            })
+        ));
+        // Enter alone, paste "apply", wrong phrase "applyy" do nothing
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        assert!(app.event(Event::Paste("apply".into())).is_empty());
+        type_text(&mut app, "y");
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        let _ = app.event(key(KeyCode::Backspace));
+        type_text(&mut app, "apply");
+        let apply_purge = app.event(key(KeyCode::Enter));
+        assert_eq!(apply_purge.len(), 1);
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        let _ = app.answer(
+            apply_purge[0].clone(),
+            Ok(json!({ "results": [], "purge_status": "pending" })),
+        );
+        assert!(app.action.is_none());
+
+        // Bulk reversible (2 files): requires "apply bulk <alias_count>"
+        let s3 = Uuid::new_v4();
+        let s4 = Uuid::new_v4();
+        let reload = app.event(key(KeyCode::Char('r')));
+        let _ = app.answer(
+            reload[0].clone(),
+            Ok(json!({ "files": [file_json(s3, "a.jpg"), file_json(s4, "b.jpg")], "next_after": null })),
+        );
+        let _ = app.event(key(KeyCode::Char(' ')));
+        let _ = app.event(key(KeyCode::Down));
+        let _ = app.event(key(KeyCode::Char(' ')));
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter)); // Quarantine
+        let _ = app.event(key(KeyCode::Enter)); // Reason
+        let prev_bulk = app.event(key(KeyCode::Enter)); // Hold -> Preview
+        let _ = app.answer(
+            prev_bulk[0].clone(),
+            Ok(impact_json(&[s3, s4], &["a.jpg", "b.jpg"], 5, true, true)),
+        );
+        type_text(&mut app, "apply");
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        type_text(&mut app, " bulk 5");
+        let apply_bulk = app.event(key(KeyCode::Enter));
+        assert_eq!(apply_bulk.len(), 1);
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn conflict_not_found_unauthenticated_and_unknown_recovery() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "one.jpg")], "next_after": null })),
+        );
+
+        // Start action and reach Confirm
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter)); // Quarantine
+        let _ = app.event(key(KeyCode::Enter)); // Reason
+        let prev = app.event(key(KeyCode::Enter)); // Hold -> Preview
+        let _ = app.answer(
+            prev[0].clone(),
+            Ok(impact_json(&[s1], &["one.jpg"], 1, true, false)),
+        );
+        let apply = app.event(key(KeyCode::Char('y')));
+        assert_eq!(apply.len(), 1);
+
+        // 1. Conflict (409) on apply shows reason and loads a new impact, never auto-confirms
+        let re_preview = app.answer(
+            apply[0].clone(),
+            Err(Failure::Conflict(
+                "confirmation is stale; preview again".to_owned(),
+            )),
+        );
+        assert_eq!(re_preview.len(), 1);
+        assert!(matches!(
+            re_preview[0].kind,
+            RequestKind::ActionPreview { .. }
+        ));
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Loading)
+        ));
+        assert!(
+            app.action
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .contains("stale")
+        );
+
+        let _ = app.answer(
+            re_preview[0].clone(),
+            Ok(impact_json(&[s1], &["one.jpg"], 2, true, false)),
+        );
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Confirm { .. })
+        ));
+
+        // 2. Unauthenticated (401) while confirming drops flow completely; after sign-in no action is open
+        let apply2 = app.event(key(KeyCode::Char('y')));
+        let _ = app.answer(apply2[0].clone(), Err(Failure::Unauthenticated));
+        assert!(app.action.is_none());
+        assert!(app.reauth.is_some());
+        type_text(&mut app, "pw123");
+        let login = app.event(key(KeyCode::Enter));
+        let post_login = app.answer(login[0].clone(), Ok(json!({ "role": "admin" })));
+        assert!(app.reauth.is_none());
+        assert!(app.action.is_none());
+        let _ = app.answer(
+            post_login[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "one.jpg")], "next_after": null })),
+        );
+
+        // 3. Unknown on apply enters Unknown state, reloads file/list before any action can be offered again
+        let open = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            open[0].clone(),
+            Ok(json!({
+                "subject": s1.to_string(),
+                "name": "one.jpg",
+                "stored_since": null,
+                "size": 1024,
+                "kind": "image/jpeg",
+                "blocked": false,
+                "stored": true,
+                "hold_until": null,
+                "link_count": 1,
+                "restriction_count": 0,
+                "nsfw_score": 0.9,
+                "unchecked": [],
+                "block": null,
+                "links": [],
+                "restrictions": [],
+                "malware": null,
+                "scan_failure": null,
+                "nsfw": null,
+                "next_after": null
+            })),
+        );
+        let _ = app.answer(open[1].clone(), Ok(json!({ "events": [] })));
+
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter)); // Quarantine
+        let _ = app.event(key(KeyCode::Enter)); // Reason
+        let prev3 = app.event(key(KeyCode::Enter)); // Hold -> Preview
+        let _ = app.answer(
+            prev3[0].clone(),
+            Ok(impact_json(&[s1], &["one.jpg"], 1, true, false)),
+        );
+        let apply3 = app.event(key(KeyCode::Char('y')));
+        let reload_after_unknown = app.answer(apply3[0].clone(), Err(Failure::Unknown));
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Unknown)
+        ));
+        assert!(!reload_after_unknown.is_empty());
+        // Cannot close or start another action while reload is pending
+        assert!(app.event(key(KeyCode::Esc)).is_empty());
+        assert!(app.event(key(KeyCode::Char('a'))).is_empty());
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Unknown)
+        ));
+
+        for r in reload_after_unknown {
+            let _ = app.answer(r, Ok(json!({ "subject": s1.to_string(), "links": [], "restrictions": [], "events": [] })));
+        }
+        let _ = app.event(key(KeyCode::Esc));
+        assert!(app.action.is_none());
+
+        // 4. NotFound (404) closes flow, returns to list and reloads it
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter));
+        let _ = app.event(key(KeyCode::Enter));
+        let prev4 = app.event(key(KeyCode::Enter));
+        let reload_after_404 = app.answer(prev4[0].clone(), Err(Failure::NotFound));
+        assert!(app.action.is_none());
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.file.is_none());
+        assert!(!reload_after_404.is_empty());
+    }
+
+    #[test]
+    fn success_keeps_cursor_removes_or_updates_row_clears_selection_and_marks_status_old() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let s3 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({
+                "files": [
+                    file_json(s1, "one.jpg"),
+                    file_json(s2, "two.jpg"),
+                    file_json(s3, "three.jpg"),
+                ],
+                "next_after": null
+            })),
+        );
+        let _ = app.answer(
+            reqs[1].clone(),
+            Ok(json!({ "files": [], "next_after": null })),
+        );
+        let status_req = app.answer(
+            reqs[2].clone(),
+            Ok(json!({ "files": [], "next_after": null })),
+        );
+        let _ = app.answer(
+            status_req[0].clone(),
+            Ok(json!({ "lists": { "flagged": 3, "unchecked": 0, "blocked": 0 } })),
+        );
+        assert!(!app.counts.old);
+
+        // Move cursor to index 1 (s2) and select s2
+        let _ = app.event(key(KeyCode::Down));
+        let _ = app.event(key(KeyCode::Char(' ')));
+        assert_eq!(app.flagged.cursor, 1);
+        assert_eq!(app.flagged.selected.len(), 1);
+
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter)); // Quarantine
+        let _ = app.event(key(KeyCode::Enter)); // Reason
+        let prev = app.event(key(KeyCode::Enter)); // Hold -> Preview
+        let _ = app.answer(
+            prev[0].clone(),
+            Ok(impact_json(&[s2], &["two.jpg"], 1, true, false)),
+        );
+        let apply = app.event(key(KeyCode::Char('y')));
+        let follow = app.answer(
+            apply[0].clone(),
+            Ok(json!({
+                "results": [{
+                    "subject_id": s2.to_string(),
+                    "restriction_id": Uuid::new_v4().to_string(),
+                    "link_restricted": null,
+                    "digest_blocked": true,
+                    "hold_until": null,
+                    "visible_links_remaining": false
+                }]
+            })),
+        );
+
+        // Cursor kept at index 1 (now pointing to s3), s2 left flagged, selection cleared, counts marked old, Status requested
+        assert_eq!(app.flagged.rows.len(), 2);
+        assert_eq!(app.flagged.rows[0].subject, s1);
+        assert_eq!(app.flagged.rows[1].subject, s3);
+        assert_eq!(app.flagged.cursor, 1);
+        assert!(app.flagged.selected.is_empty());
+        assert!(app.counts.old);
+        assert_eq!(follow.len(), 1);
+        assert_eq!(follow[0].kind, RequestKind::Status);
+
+        let _ = app.answer(
+            follow[0].clone(),
+            Ok(json!({ "lists": { "flagged": 2, "unchecked": 0, "blocked": 1 } })),
+        );
+        assert!(!app.counts.old);
+        assert_eq!(app.counts.flagged, Some(2));
+        assert_eq!(app.counts.blocked, Some(1));
+    }
+
+    #[test]
+    fn file_screen_offers_remove_link_and_restore_with_target_selection() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let link1 = Uuid::new_v4();
+        let link2 = Uuid::new_v4();
+        let rest1 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(subject, "cat.jpg")], "next_after": null })),
+        );
+        let open = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            open[0].clone(),
+            Ok(json!({
+                "subject": subject.to_string(),
+                "name": "cat.jpg",
+                "stored_since": null,
+                "size": 1024,
+                "kind": "image/jpeg",
+                "blocked": true,
+                "stored": true,
+                "hold_until": null,
+                "link_count": 2,
+                "restriction_count": 1,
+                "nsfw_score": null,
+                "unchecked": [],
+                "block": { "kind": "quarantine", "source": "manual", "created_at": "2026-12-26T10:00:00Z" },
+                "links": [
+                    {
+                        "subject": link1.to_string(),
+                        "content_subject": subject.to_string(),
+                        "id": "a".repeat(64),
+                        "extension": ".jpg",
+                        "canonical_name": "one.jpg",
+                        "state": "active",
+                        "restricted": false,
+                        "expires_at": null,
+                        "attribution": null
+                    },
+                    {
+                        "subject": link2.to_string(),
+                        "content_subject": subject.to_string(),
+                        "id": "b".repeat(64),
+                        "extension": ".jpg",
+                        "canonical_name": "two.jpg",
+                        "state": "active",
+                        "restricted": false,
+                        "expires_at": null,
+                        "attribution": null
+                    }
+                ],
+                "restrictions": [{
+                    "id": rest1.to_string(),
+                    "scope": "digest",
+                    "source": "manual",
+                    "kind": "quarantine",
+                    "link_subject": null,
+                    "reason": "abuse",
+                    "created_at": "2026-12-26T10:00:00Z"
+                }],
+                "malware": null,
+                "scan_failure": null,
+                "nsfw": null,
+                "next_after": null
+            })),
+        );
+
+        // Open action on File screen, select remove_link (index 8) -> target picker -> select both links -> preview
+        let _ = app.event(key(KeyCode::Char('a')));
+        for _ in 0..8 {
+            let _ = app.event(key(KeyCode::Down));
+        }
+        let _ = app.event(key(KeyCode::Enter)); // Choose remove_link -> picks links
+        assert!(app.action.as_ref().unwrap().picking_targets);
+        let _ = app.event(key(KeyCode::Char(' '))); // select link1
+        let _ = app.event(key(KeyCode::Down));
+        let _ = app.event(key(KeyCode::Char(' '))); // select link2
+        let _ = app.event(key(KeyCode::Enter)); // proceed to Reason
+        assert!(matches!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(action::State::Reason)
+        ));
+        let prev = app.event(key(KeyCode::Enter));
+        assert_eq!(prev.len(), 1);
+        if let RequestKind::ActionPreview { body } = &prev[0].kind {
+            assert_eq!(body["action"]["type"], "remove_link");
+            let subjects = body["action"]["subjects"].as_array().unwrap();
+            assert_eq!(subjects.len(), 2);
+        } else {
+            panic!("expected ActionPreview");
+        }
+
+        // Cancel and pick Restore (index 9) -> restriction picker -> preview with restriction_ids
+        let _ = app.event(key(KeyCode::Esc));
+        let _ = app.event(key(KeyCode::Char('a')));
+        for _ in 0..9 {
+            let _ = app.event(key(KeyCode::Down));
+        }
+        let _ = app.event(key(KeyCode::Enter)); // Choose restore -> picks restrictions
+        assert!(app.action.as_ref().unwrap().picking_targets);
+        let _ = app.event(key(KeyCode::Enter)); // proceed with highlighted rest1
+        let prev_r = app.event(key(KeyCode::Enter)); // Reason -> Loading
+        if let RequestKind::ActionPreview { body } = &prev_r[0].kind {
+            assert_eq!(body["action"]["type"], "restore");
+            assert_eq!(body["action"]["restriction_ids"][0], rest1.to_string());
+        } else {
+            panic!("expected ActionPreview");
+        }
     }
 }

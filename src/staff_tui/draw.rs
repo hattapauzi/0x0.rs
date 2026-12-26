@@ -10,6 +10,7 @@ use ratatui::{
 };
 
 use super::{
+    action::{self, Flow},
     app::{App, FileRow, FileViewState, ListState, PreviewState, ReviewTab, Role, Screen},
     picture,
     safe::{self, Safe},
@@ -62,6 +63,9 @@ pub fn draw(app: &App, frame: &mut Frame) {
 
     if app.show_help {
         draw_help(area, frame);
+    }
+    if let Some(flow) = &app.action {
+        draw_action(flow, area, frame);
     }
     if let Some(reauth) = &app.reauth {
         draw_reauth(reauth, area, frame);
@@ -153,16 +157,22 @@ fn draw_review(app: &App, area: Rect, frame: &mut Frame) {
         Span::raw(" | "),
         tab_label(ReviewTab::Blocked, "Blocked", app.counts.blocked),
     ];
-    if app.counts.old {
-        header_spans.push(Span::raw(" (old)"));
-    }
-    frame.render_widget(Paragraph::new(Line::from(header_spans)), layout[0]);
-
     let list = match app.review_tab {
         ReviewTab::Flagged => &app.flagged,
         ReviewTab::Unchecked => &app.unchecked,
         ReviewTab::Blocked => &app.blocked,
     };
+    if app.counts.old {
+        header_spans.push(Span::raw(" (old)"));
+    }
+    if !list.selected.is_empty() {
+        header_spans.push(Span::styled(
+            format!("  [{} selected]", list.selected.len()),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), layout[0]);
+
     draw_file_list(list, layout[1], frame);
 }
 
@@ -171,7 +181,11 @@ fn draw_files(app: &App, area: Rect, frame: &mut Frame) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(area);
-    frame.render_widget(Paragraph::new(" Files (newest stored first)"), layout[0]);
+    let mut header = " Files (newest stored first)".to_owned();
+    if !app.newest.selected.is_empty() {
+        header.push_str(&format!("  [{} selected]", app.newest.selected.len()));
+    }
+    frame.render_widget(Paragraph::new(header), layout[0]);
     draw_file_list(&app.newest, layout[1], frame);
 }
 
@@ -201,8 +215,14 @@ fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
 
     let mut lines = Vec::with_capacity(height);
     for (idx, row) in list.rows.iter().enumerate().skip(start).take(height) {
-        let selected = idx == list.cursor;
-        let marker = if selected { " > " } else { "   " };
+        let cursor = idx == list.cursor;
+        let marked = list.selected.contains(&row.subject);
+        let marker = match (cursor, marked) {
+            (true, true) => ">* ",
+            (true, false) => " > ",
+            (false, true) => " * ",
+            (false, false) => "   ",
+        };
         let name = row
             .name
             .as_ref()
@@ -214,7 +234,7 @@ fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
         let detail = row_summary(row).shorten(detail_col);
         let line_str =
             format!("{marker}{name_cell}  {kind_cell}  {size_text:>size_col$}  {detail}");
-        let style = if selected {
+        let style = if cursor {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::default()
@@ -548,11 +568,13 @@ fn draw_notice_or_search(app: &App, area: Rect, frame: &mut Frame) {
 fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
     let text = match app.screen {
         Screen::Review => {
-            " Enter open   Tab switch list   / find link   r reload   ? help   q quit"
+            " Enter open   Space select   a action   Tab list   / find   ? help   q quit"
         }
-        Screen::Files => " Enter open   / find link   r reload   ? help   q quit",
+        Screen::Files => {
+            " Enter open   Space select   a action   / find   r reload   ? help   q quit"
+        }
         Screen::File => {
-            " v preview   Left/Right picture   Up/Down scroll   Esc back   / find link   q quit"
+            " a action   v preview   Left/Right pic   Up/Down scroll   Esc back   q quit"
         }
         _ => " 1..7 screen   / find link   r reload   ? help   q quit",
     };
@@ -560,7 +582,7 @@ fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
 }
 
 fn draw_help(area: Rect, frame: &mut Frame) {
-    let popup = centered_rect(64, 14, area);
+    let popup = centered_rect(64, 16, area);
     frame.render_widget(Clear, popup);
     let block = Block::default().borders(Borders::ALL).title("Help");
     let inner = block.inner(popup);
@@ -570,6 +592,8 @@ fn draw_help(area: Rect, frame: &mut Frame) {
         Line::raw("Tab      Switch Review list (Flagged/Unchecked/Blocked)"),
         Line::raw("Up/Down  Move cursor or scroll"),
         Line::raw("PageDown Next page"),
+        Line::raw("Space    Select/unselect file (up to 100)"),
+        Line::raw("a        Act on selected file(s), link(s), or block(s)"),
         Line::raw("Enter    Open selected file"),
         Line::raw("v        Load safe preview of file"),
         Line::raw("Left/Right Next/previous preview picture"),
@@ -578,6 +602,232 @@ fn draw_help(area: Rect, frame: &mut Frame) {
         Line::raw("Esc      Back / close"),
         Line::raw("q        Quit"),
     ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_action(flow: &Flow, area: Rect, frame: &mut Frame) {
+    let (w, h) = match &flow.state {
+        action::State::Confirm { .. } => (76, 22),
+        action::State::Choose if flow.picking_targets => (76, 18),
+        action::State::Choose | action::State::Reason => (68, 16),
+        _ => (68, 11),
+    };
+    let popup = centered_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let kind_label = flow.kind.map_or("action", |k| k.as_str());
+    let title = match &flow.state {
+        action::State::Choose if flow.picking_targets => format!(
+            "Select targets for {kind_label} ({} selected)",
+            flow.selected_targets.len()
+        ),
+        action::State::Choose => format!("Action ({} file(s))", flow.file_subjects.len()),
+        action::State::Reason => format!("Reason for {kind_label}"),
+        action::State::Hold => format!("Hold deadline for {kind_label}"),
+        action::State::Loading => format!("Previewing {kind_label}"),
+        action::State::Confirm { .. } => format!("Confirm {kind_label}"),
+        action::State::Running => format!("Applying {kind_label}"),
+        action::State::Unknown => "Action result unknown".to_owned(),
+    };
+
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let max_cols = inner.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(err) = &flow.error {
+        lines.push(Line::styled(
+            format!("Error: {}", err.shorten(max_cols.saturating_sub(7))),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    match &flow.state {
+        action::State::Choose if flow.picking_targets => {
+            let choices = flow.active_target_choices();
+            let avail = inner.height.saturating_sub(lines.len() as u16 + 2) as usize;
+            let start = if flow.target_cursor >= avail && avail > 0 {
+                flow.target_cursor + 1 - avail
+            } else {
+                0
+            };
+            for (idx, choice) in choices.iter().enumerate().skip(start).take(avail) {
+                let cursor = idx == flow.target_cursor;
+                let checked = flow.selected_targets.contains(&choice.id);
+                let mark = if checked { "[x]" } else { "[ ]" };
+                let prefix = if cursor { ">" } else { " " };
+                let label = choice.label.shorten(max_cols.saturating_sub(6));
+                let style = if cursor {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::styled(format!("{prefix}{mark} {label}"), style));
+            }
+            lines.push(Line::raw("Space toggle (max 100)   Enter next   Esc back"));
+        }
+        action::State::Choose => {
+            for (idx, &kind) in flow.offered.iter().enumerate() {
+                let cursor = idx == flow.kind_cursor;
+                let prefix = if cursor { "> " } else { "  " };
+                let text = format!(
+                    "{prefix}{:<12} {}",
+                    kind.as_str(),
+                    action::describe_kind(kind)
+                );
+                let style = if cursor {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::styled(text, style));
+            }
+            lines.push(Line::raw("Up/Down move   Enter next   Esc cancel"));
+        }
+        action::State::Reason => {
+            for (idx, &reason) in flow.reasons.iter().enumerate() {
+                let cursor = idx == flow.reason_cursor;
+                let prefix = if cursor { "> " } else { "  " };
+                let style = if cursor {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                lines.push(Line::styled(format!("{prefix}{reason}"), style));
+            }
+            lines.push(Line::raw("Up/Down move   Enter next   Esc back"));
+        }
+        action::State::Hold => {
+            let required = flow.kind.and_then(action::needs_hold) == Some(true);
+            lines.push(Line::raw(if required {
+                "Hold deadline (required): seconds (3600), 24h, 7d, or RFC3339"
+            } else {
+                "Hold deadline (optional, empty = none): seconds, 24h, 7d, or RFC3339"
+            }));
+            lines.push(Line::raw(format!(
+                "Deadline: {}_",
+                safe::line(&flow.hold_input).shorten(max_cols.saturating_sub(11))
+            )));
+            lines.push(Line::raw("Enter continue   Esc back"));
+        }
+        action::State::Loading => {
+            lines.push(Line::raw("Loading impact preview from server..."));
+            lines.push(Line::raw("Esc cancel"));
+        }
+        action::State::Confirm { impact, phrase } => {
+            let more_mark = if impact.more { "+" } else { "" };
+            lines.push(Line::raw(format!(
+                "Scope: {}   Targets: {}   Affected links: {}{}",
+                impact.scope,
+                impact.targets.len(),
+                impact.alias_count,
+                more_mark
+            )));
+            lines.push(Line::raw(format!(
+                "Undoable (reversible): {}   Permanent: {}{}",
+                if impact.reversible { "yes" } else { "no" },
+                if impact.permanent { "yes" } else { "no" },
+                if impact.rename_bypass {
+                    "   Rename bypass: yes"
+                } else {
+                    ""
+                }
+            )));
+            lines.push(Line::raw(format!(
+                "Future uploads: {}",
+                impact.future_uploads.shorten(max_cols.saturating_sub(16))
+            )));
+            if !impact.irreversible.is_empty() {
+                let notes: Vec<&str> = impact.irreversible.iter().map(Safe::as_str).collect();
+                lines.push(Line::raw(format!(
+                    "Notes: {}",
+                    safe::line(&notes.join(", ")).shorten(max_cols.saturating_sub(7))
+                )));
+            }
+            if let Some(hold) = &impact.hold_until {
+                lines.push(Line::raw(format!(
+                    "Requested hold until: {}",
+                    hold.shorten(max_cols.saturating_sub(22))
+                )));
+            }
+            for (subj, hold) in impact.content_holds.iter().take(2) {
+                lines.push(Line::raw(format!(
+                    "Existing hold ({subj}): {}",
+                    hold.shorten(max_cols.saturating_sub(54))
+                )));
+            }
+            if !impact.aliases.is_empty() {
+                lines.push(Line::raw("Affected names:"));
+                let show_names = (inner.height as usize)
+                    .saturating_sub(lines.len() + 3)
+                    .min(4);
+                for alias in impact.aliases.iter().take(show_names) {
+                    let exp = alias
+                        .expires_at
+                        .as_ref()
+                        .map_or_else(String::new, |e| format!(" exp {e}"));
+                    let item = safe::line(&format!(
+                        "  {} ({}, {}{})",
+                        alias.canonical_name, alias.id_ext, alias.state, exp
+                    ));
+                    lines.push(Line::raw(item.shorten(max_cols).as_str().to_owned()));
+                }
+            }
+            lines.push(Line::raw(format!("Expires: {}", impact.expires_at)));
+            match phrase {
+                None => {
+                    lines.push(Line::styled(
+                        "Press y to apply, or Esc to cancel",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Some(buf) => {
+                    let expected = Flow::required_phrase(impact).unwrap_or_else(|| "apply".into());
+                    let typed = safe::line(buf);
+                    lines.push(Line::styled(
+                        format!("Type \"{expected}\" + Enter to apply: {typed}_"),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ));
+                }
+            }
+        }
+        action::State::Running => {
+            lines.push(Line::raw(format!(
+                "Applying action... ({}s)",
+                flow.elapsed_seconds
+            )));
+            if matches!(
+                flow.kind,
+                Some(
+                    zero_host::staff::impact::ActionKind::Restore
+                        | zero_host::staff::impact::ActionKind::Allow
+                )
+            ) {
+                lines.push(Line::raw(
+                    "Malware-safe verification/scan may take up to 6 minutes.",
+                ));
+            }
+        }
+        action::State::Unknown => {
+            lines.push(Line::raw(
+                "The confirmation was sent, but the connection dropped.",
+            ));
+            if flow.reload_ids.is_empty() {
+                lines.push(Line::raw(
+                    "Reloaded current state. Press Enter or Esc to close and review before acting again.",
+                ));
+            } else {
+                lines.push(Line::raw(
+                    "Reloading current state before any further action...",
+                ));
+            }
+        }
+    }
+
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -958,5 +1208,125 @@ mod tests {
             restored_preview.contains("incomplete"),
             "{restored_preview}"
         );
+    }
+
+    #[test]
+    fn list_header_shows_selected_count_when_non_zero() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({
+                "files": [
+                    {
+                        "subject": s1.to_string(),
+                        "name": "a.jpg",
+                        "stored_since": null,
+                        "size": 100,
+                        "kind": "image/jpeg",
+                        "blocked": false,
+                        "stored": true,
+                        "hold_until": null,
+                        "link_count": 1,
+                        "restriction_count": 0,
+                        "nsfw_score": 0.9,
+                        "unchecked": [],
+                        "block": null
+                    },
+                    {
+                        "subject": s2.to_string(),
+                        "name": "b.jpg",
+                        "stored_since": null,
+                        "size": 100,
+                        "kind": "image/jpeg",
+                        "blocked": false,
+                        "stored": true,
+                        "hold_until": null,
+                        "link_count": 1,
+                        "restriction_count": 0,
+                        "nsfw_score": 0.8,
+                        "unchecked": [],
+                        "block": null
+                    }
+                ],
+                "next_after": null
+            })),
+        );
+        app.flagged.selected.insert(s1);
+        app.flagged.selected.insert(s2);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("2 selected"), "{text}");
+
+        app.flagged.selected.clear();
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let text_zero = buffer_text(terminal.backend());
+        assert!(!text_zero.contains("selected"), "{text_zero}");
+    }
+
+    #[test]
+    fn draws_impact_confirmation_sanitized_and_running_elapsed() {
+        use crate::staff_tui::action::{Flow, Impact, ImpactAlias, State};
+        use zero_host::staff::impact::ActionKind;
+
+        let (mut app, _) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let impact = Impact {
+            confirmation: Uuid::new_v4().to_string(),
+            expires_at: safe::line("2026-12-26T12:05:00Z"),
+            targets: vec![s1],
+            aliases: vec![ImpactAlias {
+                id_ext: safe::line(&format!("{}.jpg", "a".repeat(64))),
+                canonical_name: safe::line("evil\x1b[31m\u{202e}name.jpg"),
+                state: safe::line("active"),
+                restricted: false,
+                expires_at: None,
+            }],
+            alias_count: 3,
+            more: false,
+            scope: safe::line("digest"),
+            reversible: true,
+            permanent: true,
+            rename_bypass: false,
+            irreversible: vec![safe::line("link_expiry_continues")],
+            hold_until: Some(safe::line("2026-12-27T00:00:00Z")),
+            content_holds: vec![(s1, safe::line("2026-12-28T00:00:00Z"))],
+            future_uploads: safe::line("identical_bytes_blocked"),
+            requires_bulk_consent: false,
+        };
+        let mut flow = Flow::for_files(Role::Admin, vec![s1]);
+        flow.kind = Some(ActionKind::Quarantine);
+        flow.reason = Some("abuse");
+        flow.state = State::Confirm {
+            impact: Box::new(impact),
+            phrase: None,
+        };
+        app.action = Some(flow);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && (c.is_control() || matches!(c, '\u{202e}'))),
+            "control char in impact view: {text:?}"
+        );
+        assert!(text.contains("digest"), "{text}");
+        assert!(text.contains("3"), "{text}");
+        assert!(text.contains("identical_bytes_blocked"), "{text}");
+        assert!(text.contains("2026-12-27T00:00:00Z"), "{text}");
+        assert!(text.contains("reversible"), "{text}");
+
+        // Running state shows elapsed seconds
+        let flow = app.action.as_mut().unwrap();
+        flow.state = State::Running;
+        flow.elapsed_seconds = 14;
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let running_text = buffer_text(terminal.backend());
+        assert!(running_text.contains("14s"), "{running_text}");
     }
 }
