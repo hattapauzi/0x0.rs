@@ -177,17 +177,22 @@ impl Previews {
                     _ => (FRAME_SIDE as u32, FRAME_SIDE as u32),
                 };
 
-                let mut encoded = Vec::with_capacity(pictures.frames.len());
-                for picture in pictures.frames {
-                    let jpeg = encode_picture_jpeg(picture.frame.rgb(), width, height)?;
-                    encoded.push(PreviewPicture {
-                        at_ms: picture.at_ms,
-                        background: picture.background,
-                        width,
-                        height,
-                        jpeg: BASE64.encode(&jpeg),
-                    });
-                }
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let mut encoded = Vec::with_capacity(pictures.frames.len());
+                    for picture in pictures.frames {
+                        let jpeg = encode_picture_jpeg(picture.frame.rgb(), width, height)?;
+                        encoded.push(PreviewPicture {
+                            at_ms: picture.at_ms,
+                            background: picture.background,
+                            width,
+                            height,
+                            jpeg: BASE64.encode(&jpeg),
+                        });
+                    }
+                    Ok::<_, PreviewError>(encoded)
+                })
+                .await
+                .map_err(|_| PreviewError::Unavailable(1))??;
 
                 Ok(Preview::Pictures {
                     complete: pictures.complete,

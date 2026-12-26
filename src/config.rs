@@ -573,6 +573,7 @@ impl Settings {
     }
 
     /// Sandbox configuration for staff previews, independent of NSFW scoring.
+    #[allow(dead_code)]
     pub fn preview_sandbox(&self) -> SandboxConfig {
         self.access.preview_sandbox(self.public.scratch_dir())
     }

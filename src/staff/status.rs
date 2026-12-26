@@ -499,13 +499,19 @@ impl StatusMonitor {
     }
 
     async fn check_components(&self) -> Vec<ComponentStatus> {
+        let frames_enabled = self.catalog.scoring().is_some();
+        let previews_enabled = self.server_settings.access_previews > 0;
         let (db, storage, scanner, media, frames, previews, scorer) = tokio::join!(
             self.check_database(),
             self.check_storage(),
             self.check_scanner(),
-            check_sandbox("media", self.sockets.media.as_deref()),
-            check_sandbox("frames", self.sockets.frames.as_deref()),
-            check_sandbox("previews", self.sockets.previews.as_deref()),
+            check_sandbox("media", self.sockets.media.as_deref(), true),
+            check_sandbox("frames", self.sockets.frames.as_deref(), frames_enabled),
+            check_sandbox(
+                "previews",
+                self.sockets.previews.as_deref(),
+                previews_enabled
+            ),
             self.check_scorer(),
         );
         vec![db, storage, scanner, media, frames, previews, scorer]
@@ -538,7 +544,7 @@ impl StatusMonitor {
                 Some("marker missing or unreachable".into()),
             ),
             Ok(Err(_)) => (
-                ComponentState::Unknown,
+                ComponentState::Failed,
                 Some("marker could not be read".into()),
             ),
             Err(_) => (ComponentState::Failed, Some("timeout".into())),
@@ -610,12 +616,23 @@ impl StatusMonitor {
     }
 }
 
-async fn check_sandbox(name: &'static str, socket: Option<&Path>) -> ComponentStatus {
-    let Some(socket) = socket else {
+async fn check_sandbox(
+    name: &'static str,
+    socket: Option<&Path>,
+    enabled: bool,
+) -> ComponentStatus {
+    if !enabled {
         return ComponentStatus {
             name,
             state: ComponentState::Off,
             detail: None,
+        };
+    }
+    let Some(socket) = socket else {
+        return ComponentStatus {
+            name,
+            state: ComponentState::Ok,
+            detail: Some("local".into()),
         };
     };
     let (state, detail) = if sandbox::answers(socket).await {

@@ -8,7 +8,6 @@ mod support;
 
 use std::{
     collections::HashSet,
-    os::unix::net::UnixListener as StdUnixListener,
     path::Path,
     process::Command,
     time::{Duration, Instant},
@@ -762,21 +761,8 @@ async fn secrets_never_appear_in_status(pool: PgPool) {
 
     wait_ready(&mut child, admin_bind).await;
 
-    // Login against the custom staff origin.
+    // Login against the custom staff origin using TcpStream to read the Set-Cookie header.
     let login_body = json!({ "name": "admin", "password": PASSWORD }).to_string();
-    let (_, login_resp) = raw(
-        admin_bind,
-        "POST",
-        "/api/v1/sessions",
-        &[
-            ("Host", "marker-staff-origin.example"),
-            ("Origin", "https://marker-staff-origin.example"),
-            ("Content-Type", "application/json"),
-        ],
-        &login_body,
-    )
-    .await;
-    // Actually we need cookie from raw response; use TcpStream like login() does.
     let mut stream = tokio::net::TcpStream::connect(admin_bind).await.unwrap();
     let req = format!(
         "POST /api/v1/sessions HTTP/1.1\r\nHost: marker-staff-origin.example\r\n\
@@ -806,7 +792,6 @@ async fn secrets_never_appear_in_status(pool: PgPool) {
     .await;
     let _ = child.kill();
     let _ = child.wait();
-    let _ = login_resp;
 
     assert_eq!(st, 200, "{raw_body}");
     let markers = [
@@ -881,10 +866,7 @@ async fn secrets_never_appear_in_status(pool: PgPool) {
             "S3 marker {marker:?} leaked in /status: {status_json}"
         );
     }
-    let _ = (
-        site,
-        StdUnixListener::bind(marker_dir.path().join("unused")),
-    );
+    let _ = site;
 }
 
 #[sqlx::test]
@@ -1021,4 +1003,52 @@ async fn exhaustive_settings_classification(pool: PgPool) {
     assert!(returned.contains(&"SCAN_VIRUS"));
     assert!(returned.contains(&"SCAN_NSFW"));
     let _ = sha(b"");
+}
+
+#[sqlx::test]
+async fn disabled_previews_report_off_and_local_sandboxes_report_ok(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let sock_dir = tempfile::tempdir().unwrap();
+    let preview_sock = sock_dir.path().join("preview.sock");
+    spawn_sidecar_ping_server(&preview_sock, false);
+
+    // ACCESS_PREVIEWS=0 must report "previews" as "off" even when a socket path is configured,
+    // and unset MEDIA_SANDBOX_SOCKET reports "media" as "ok" ("local").
+    let replica_off = site
+        .replica_with(
+            &site.dir.path().join("scratch-off"),
+            ORIGIN,
+            &[
+                ("ACCESS_PREVIEWS", "0"),
+                ("ACCESS_PREVIEW_SOCKET", preview_sock.to_str().unwrap()),
+            ],
+        )
+        .await;
+    let admin = login(replica_off.admin, "admin").await;
+    let (st, body_off) = get(replica_off.admin, &admin, "/api/v1/status").await;
+    assert_eq!(st, 200, "{body_off}");
+    let comps = body_off["components"].as_array().unwrap();
+    let by_name = |name: &str| comps.iter().find(|c| c["name"] == name).unwrap();
+    assert_eq!(by_name("media")["state"], "ok");
+    assert_eq!(by_name("media")["detail"], "local");
+    assert_eq!(by_name("previews")["state"], "off");
+    assert_eq!(by_name("frames")["state"], "off");
+
+    // Native mode with previews enabled and no socket reports "previews" as "ok" ("local").
+    let replica_local = site
+        .replica_with(
+            &site.dir.path().join("scratch-local"),
+            ORIGIN,
+            &[("ACCESS_PREVIEWS", "2")],
+        )
+        .await;
+    let (st, body_local) = get(replica_local.admin, &admin, "/api/v1/status").await;
+    assert_eq!(st, 200, "{body_local}");
+    let comps_local = body_local["components"].as_array().unwrap();
+    let previews_local = comps_local
+        .iter()
+        .find(|c| c["name"] == "previews")
+        .unwrap();
+    assert_eq!(previews_local["state"], "ok");
+    assert_eq!(previews_local["detail"], "local");
 }

@@ -321,6 +321,7 @@ services:
       ACCESS_PREVIEW_SECONDS:
       ACCESS_PREVIEW_PICTURES:
       ACCESS_PREVIEW_TEXT_BYTES:
+      ACCESS_STATUS_SECONDS:
     volumes:
       - appdata:/var/lib/0x0/data
       - media_ipc:/run/0x0-media

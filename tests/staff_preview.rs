@@ -1140,6 +1140,41 @@ async fn preview_content_metadata_strip_proportions_rotation_alpha_moments_and_t
         "expected red bottom, got {bottom:?}"
     );
 
+    // 3b. Video with 90-degree rotation metadata: 128x64 coded -> 192x384 display proportions.
+    let rot90_mp4 = make_mp4(
+        workdir.path(),
+        "rot90.mp4",
+        &[
+            "-display_rotation",
+            "90",
+            "-i",
+            raw_rot.to_str().unwrap(),
+            "-c",
+            "copy",
+        ],
+    );
+    let lrot90 = inspect_and_publish(&site.catalog, &rot90_mp4, "rot90", ".mp4", &sandbox).await;
+    let srot90 = site.content_subject(&lrot90).await;
+    let (st, body90) = post_preview(replica.admin, &admin, &srot90).await;
+    assert_eq!(st, 200, "{body90}");
+    let r90pics = body90["pictures"].as_array().unwrap();
+    assert_eq!(r90pics.len(), 1);
+    assert_eq!(r90pics[0]["width"], 192);
+    assert_eq!(r90pics[0]["height"], 384);
+    let r90jpg = BASE64.decode(r90pics[0]["jpeg"].as_str().unwrap()).unwrap();
+    let r90img = image::load_from_memory_with_format(&r90jpg, ImageFormat::Jpeg)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(r90img.dimensions(), (192, 384));
+    // Verify the two halves remain distinct colors (not squashed or uniformly blended).
+    let left_px = r90img.get_pixel(24, 192);
+    let right_px = r90img.get_pixel(168, 192);
+    assert_ne!(
+        left_px[0] > 180,
+        right_px[0] > 180,
+        "expected distinct red and blue halves, got {left_px:?} vs {right_px:?}"
+    );
+
     // 4. Transparent PNG -> white and black backgrounds.
     let half_clear = RgbaImage::from_fn(64, 64, |_, y| {
         if y < 32 {

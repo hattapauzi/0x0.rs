@@ -655,9 +655,44 @@ struct FfprobeStream {
     height: Option<u64>,
     #[serde(default)]
     disposition: FfprobeDisposition,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+    #[serde(default)]
+    tags: Option<FfprobeTags>,
+}
+
+#[derive(Default, Deserialize)]
+struct FfprobeSideData {
+    #[serde(default)]
+    rotation: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+struct FfprobeTags {
+    #[serde(default)]
+    rotate: Option<String>,
 }
 
 impl FfprobeStream {
+    /// Whether the display orientation swaps coded width and height (90 or 270 degrees).
+    fn is_quarter_turn(&self) -> bool {
+        let deg = self
+            .side_data_list
+            .iter()
+            .find_map(|sd| sd.rotation)
+            .or_else(|| {
+                self.tags
+                    .as_ref()
+                    .and_then(|t| t.rotate.as_deref())
+                    .and_then(|r| r.trim().parse::<f64>().ok())
+            });
+        let Some(deg) = deg.filter(|d| d.is_finite()) else {
+            return false;
+        };
+        let quarter_turns = (deg / 90.0).round();
+        (deg - quarter_turns * 90.0).abs() < 1.0 && (quarter_turns as i64).rem_euclid(2) == 1
+    }
+
     /// A still picture kept beside the media, not a chapter's thumbnails.
     fn is_cover(&self) -> bool {
         self.codec_type.as_deref() == Some("video")
@@ -1651,7 +1686,7 @@ fn ffprobe_args(format: VideoFormat, input_path: &str) -> Vec<&str> {
     }
     args.extend([
         "-show_entries",
-        "format=duration:stream=codec_type,width,height,codec_name",
+        "format=duration:stream=codec_type,width,height,codec_name:stream_side_data=rotation:stream_tags=rotate",
         "-of",
         "json",
         "-i",
@@ -1767,6 +1802,11 @@ pub fn parse_probe_json(bytes: &[u8]) -> Result<ProbeInfo, MediaError> {
         .and_then(|h| u32::try_from(h).ok())
         .filter(|&h| h > 0)
         .ok_or(MediaError::Invalid)?;
+    let (width, height) = if video.is_quarter_turn() {
+        (height, width)
+    } else {
+        (width, height)
+    };
     if width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION {
         return Err(MediaError::TooLarge);
     }
