@@ -3786,9 +3786,12 @@ async fn pictures_finds_real_flagged_ms_from_frames_including_non_round_fps() {
     let dir = tempfile::tempdir().unwrap();
     let config = frames_config(dir.path());
 
-    // 30 fps produces fractional millisecond pts (33, 66, 100, 133, ...).
-    let mp4_30 = green_with_red_middle("g30.mp4", "30", MP4);
-    let webm_30 = green_with_red_middle("g30.webm", "30", WEBM);
+    // 30 fps produces fractional millisecond pts (33, 66, 100, 133, ...); wide red span [1.5, 3.5]
+    // guarantees every frame sampled in the 1s windows around t=2s is red regardless of random offset.
+    let src30 =
+        "color=c=0x00ff00:s=64x48:r=30:d=5,drawbox=enable='between(t,1.5,3.5)':color=red:t=fill";
+    let mp4_30 = encode("g30.mp4", &[&["-f", "lavfi", "-i", src30], MP4].concat());
+    let webm_30 = encode("g30.webm", &[&["-f", "lavfi", "-i", src30], WEBM].concat());
     let gif = gif_of(8, &[(100, GREEN), (100, GREEN), (2000, RED), (100, GREEN)]);
     let apng = green_with_red_middle("g30.apng", "10", &["-f", "apng"]);
     let webp = green_with_red_middle(
