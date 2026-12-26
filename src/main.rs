@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod http;
 mod staff_cli;
+mod staff_client;
 
 use std::{
     env,
