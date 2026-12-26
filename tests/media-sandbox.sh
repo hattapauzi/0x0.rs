@@ -163,6 +163,8 @@ s1.close(); s2.close()
 '
 )
 export PUBLIC_PORT ADMIN_PORT
+# Uploads would answer 503 until FreshClam has fetched signatures; scan-contract.sh covers scans.
+export SCAN_VIRUS=off
 
 umask 077
 SECRETS_DIR=$(mktemp -d)
@@ -175,7 +177,7 @@ unset password
 chmod 0644 "$SECRETS_DIR/db_password" "$SECRETS_DIR/database_url"
 
 dc build
-dc up -d --wait --wait-timeout 90
+dc up -d --wait --wait-timeout 90 --scale clamav=0
 
 # Verify media container runs non-root, read-only, networkless, secretless, no appdata/DB access.
 media_cid=$(dc ps -q media)
