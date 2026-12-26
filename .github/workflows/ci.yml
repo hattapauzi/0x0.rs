@@ -238,7 +238,7 @@ jobs:
 
   arm64:
     name: ARM64 format, lint, Rust suite, media sandbox, NSFW model and Compose
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 60
     services:
       postgres:
@@ -275,9 +275,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
           command -v bwrap ffmpeg ffprobe psql curl python3 openssl
-          sysctl kernel.apparmor_restrict_unprivileged_userns 2>&1 || true
-          bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind-try /bin /bin --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --dev /dev --proc /proc -- /usr/bin/ffprobe -version 2>&1 | head -n 5 || true
-          (ulimit -v 1048576; bwrap --unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind-try /bin /bin --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --dev /dev --proc /proc -- /usr/bin/ffprobe -version) 2>&1 | head -n 5 || true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
