@@ -117,7 +117,6 @@ fn sanitize_line(raw: &str, expand_tabs: bool) -> Safe {
         if w == 0 {
             if combining_run >= 2 {
                 push_escape(&mut out, c);
-                combining_run = 0;
             } else {
                 out.push(c);
                 combining_run += 1;
@@ -235,7 +234,7 @@ mod tests {
 
     #[test]
     fn limits_combining_marks_to_two_in_a_row() {
-        let zalgo = "e\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}";
+        let zalgo = "e\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\u{0306}";
         let safe = line(zalgo);
         let mut run = 0usize;
         for c in safe.as_str().chars() {
@@ -251,7 +250,7 @@ mod tests {
             }
         }
         assert!(safe.as_str().starts_with("e\u{0301}\u{0302}"));
-        assert!(safe.as_str().contains("\\u0303"));
+        assert!(safe.as_str().contains("\\u0303\\u0304\\u0305\\u0306"));
     }
 
     #[test]

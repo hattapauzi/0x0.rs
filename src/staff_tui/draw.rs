@@ -914,5 +914,49 @@ mod tests {
         normal.draw(|f| draw(&app, f)).unwrap();
         let text_normal = buffer_text(normal.backend());
         assert!(text_normal.contains("keepme.jpg"), "{text_normal}");
+        assert!(
+            !text_normal.contains("rarely have a preview"),
+            "checked file should not show unchecked preview note: {text_normal}"
+        );
+
+        // Unchecked file shows the preview note; incomplete picture preview shows [incomplete];
+        // resizing down to 79x23 and 1x1 and back preserves the preview.
+        if let Some(file) = app.file.as_mut() {
+            if let Some(row) = file.file.as_mut() {
+                row.unchecked.push(crate::staff_tui::app::UncheckedInfo {
+                    check: crate::staff_tui::safe::line("nsfw"),
+                    failure: crate::staff_tui::safe::line("decoder"),
+                    retry_at: None,
+                });
+            }
+            file.preview = PreviewState::Pictures {
+                complete: false,
+                frames: vec![crate::staff_tui::app::PreviewFrame {
+                    at_ms: 1500,
+                    background: None,
+                    width: 4,
+                    height: 4,
+                    rgb: image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])),
+                }],
+                index: 0,
+            };
+        }
+        normal.draw(|f| draw(&app, f)).unwrap();
+        let preview_text = buffer_text(normal.backend());
+        assert!(preview_text.contains("incomplete"), "{preview_text}");
+        assert!(
+            preview_text.contains("rarely have a preview"),
+            "{preview_text}"
+        );
+
+        small.draw(|f| draw(&app, f)).unwrap();
+        assert!(buffer_text(small.backend()).contains("too small"));
+        tiny.draw(|f| draw(&app, f)).unwrap();
+        normal.draw(|f| draw(&app, f)).unwrap();
+        let restored_preview = buffer_text(normal.backend());
+        assert!(
+            restored_preview.contains("incomplete"),
+            "{restored_preview}"
+        );
     }
 }

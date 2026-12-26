@@ -28,6 +28,7 @@ use tokio::{
     sync::mpsc,
 };
 use zero_host::staff::SESSION_COOKIE_NAME;
+use zeroize::Zeroizing;
 
 use crate::staff_client::{
     Api, CliError, ExchangeError, Input, Interrupts, MAX_RESPONSE_BYTES, REQUEST_TIMEOUT,
@@ -62,7 +63,10 @@ impl TerminalGuard {
             let _ = io::stderr().write_all(b"staff: terminal interface panicked\n");
         }));
 
-        enable_raw_mode().map_err(|_| failed("cannot enter raw terminal mode"))?;
+        if enable_raw_mode().is_err() {
+            std::panic::set_hook(prev);
+            return Err(failed("cannot enter raw terminal mode"));
+        }
         if execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste).is_err() {
             restore_terminal();
             std::panic::set_hook(prev);
@@ -161,9 +165,14 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
     let loop_result = run_loop(&mut guard.terminal, &api, &mut app, initial_reqs).await;
     drop(guard);
 
-    let final_api = api.lock().expect("api mutex").clone();
-    let ended = tokio::time::timeout(LOGOUT_TIMEOUT, final_api.delete("/sessions/current")).await;
-    let logout_ok = matches!(ended, Ok(Ok(_)));
+    let logout_ok = if app.reauth.is_some() {
+        true
+    } else {
+        let final_api = api.lock().expect("api mutex").clone();
+        let ended =
+            tokio::time::timeout(LOGOUT_TIMEOUT, final_api.delete("/sessions/current")).await;
+        matches!(ended, Ok(Ok(_)))
+    };
 
     match (loop_result, logout_ok) {
         (Ok(()), false) => Err(failed("the session was not ended and lasts until expiry")),
@@ -257,13 +266,17 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
     let mut client = api.lock().expect("api mutex").clone();
 
     if let RequestKind::Login { name, password } = kind {
-        let body = serde_json::to_vec(&json!({ "name": name, "password": password.as_str() }))
-            .map_err(|_| Failure::Other("invalid request".to_owned()))?;
+        let body = Zeroizing::new(
+            serde_json::to_vec(&json!({ "name": name, "password": password.as_str() }))
+                .map_err(|_| Failure::Other("invalid request".to_owned()))?,
+        );
+        let payload = body.to_vec();
+        drop(body);
         let (status, headers, bytes) = client
             .exchange_raw(
                 Method::POST,
                 "/sessions",
-                Some(body),
+                Some(payload),
                 REQUEST_TIMEOUT,
                 MAX_RESPONSE_BYTES,
             )

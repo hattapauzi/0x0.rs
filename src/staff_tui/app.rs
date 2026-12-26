@@ -482,6 +482,7 @@ impl App {
         self.notice = None;
         if self.screen != target {
             self.screen_epoch += 1;
+            self.reset_list_loading();
             if self.screen == Screen::File {
                 self.file = None;
             }
@@ -490,11 +491,19 @@ impl App {
         self.load_current_screen()
     }
 
+    fn reset_list_loading(&mut self) {
+        self.flagged.loading_more = false;
+        self.unchecked.loading_more = false;
+        self.blocked.loading_more = false;
+        self.newest.loading_more = false;
+    }
+
     fn open_file(&mut self, subject: Uuid) -> Vec<Request> {
         if self.screen != Screen::File {
             self.previous_screen = self.screen;
         }
         self.screen_epoch += 1;
+        self.reset_list_loading();
         self.screen = Screen::File;
         self.show_help = false;
         self.notice = None;
@@ -535,7 +544,9 @@ impl App {
                 Vec::new()
             }
             Event::Paste(text) => {
-                if let Some(search) = self.search.as_mut() {
+                if let Some(search) = self.search.as_mut()
+                    && !search.searching
+                {
                     let first_line = text.split(['\r', '\n']).next().unwrap_or("");
                     for c in first_line.chars().filter(|c| !c.is_control()) {
                         search.input.push(c);
@@ -555,12 +566,16 @@ impl App {
             return Vec::new();
         }
 
+        let plain_char = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
         if let Some(reauth) = self.reauth.as_mut() {
             if reauth.submitting {
                 return Vec::new();
             }
             match key.code {
-                KeyCode::Char(c) if !c.is_control() => {
+                KeyCode::Char(c) if plain_char && !c.is_control() => {
                     reauth.password.push(c);
                     reauth.error = None;
                 }
@@ -594,7 +609,7 @@ impl App {
                 KeyCode::Esc => {
                     self.search = None;
                 }
-                KeyCode::Char(c) if !c.is_control() => {
+                KeyCode::Char(c) if plain_char && !c.is_control() => {
                     search.input.push(c);
                     search.error = None;
                 }
@@ -633,6 +648,10 @@ impl App {
                     self.show_help = false;
                 }
             }
+            return Vec::new();
+        }
+
+        if !plain_char {
             return Vec::new();
         }
 
@@ -800,15 +819,28 @@ impl App {
             return Vec::new();
         };
 
-        if let Err(Failure::Unauthenticated) = &result {
-            self.clear_for_reauth();
-            return Vec::new();
-        }
-
-        // Login answers are handled even while reauth is open.
+        // Login answers are handled even while reauth is open (including HTTP 401 on wrong password).
         if let RequestKind::Login { .. } = request.kind {
             match result {
-                Ok(_) => {
+                Ok(value) => {
+                    if let Some(role) = match value["role"].as_str() {
+                        Some("admin") => Some(Role::Admin),
+                        Some("moderator") => Some(Role::Moderator),
+                        _ => None,
+                    } {
+                        self.me.role = role;
+                    }
+                    if self.me.role != Role::Admin
+                        && matches!(self.screen, Screen::Accounts | Screen::Tokens)
+                    {
+                        self.screen = Screen::Review;
+                    } else if self.screen == Screen::File {
+                        self.screen = if self.previous_screen == Screen::File {
+                            Screen::Review
+                        } else {
+                            self.previous_screen
+                        };
+                    }
                     self.reauth = None;
                     self.old_data = false;
                     self.notice = None;
@@ -826,6 +858,11 @@ impl App {
             }
         }
 
+        if let Err(Failure::Unauthenticated) = &result {
+            self.clear_for_reauth();
+            return Vec::new();
+        }
+
         let screen_scoped = matches!(
             request.kind,
             RequestKind::ListFiles { .. }
@@ -835,6 +872,15 @@ impl App {
                 | RequestKind::Preview { .. }
         );
         if screen_scoped && req_epoch != self.screen_epoch {
+            if let RequestKind::ListFiles { filter, .. } = request.kind {
+                let list = match filter {
+                    ListFilter::Flagged => &mut self.flagged,
+                    ListFilter::Unchecked => &mut self.unchecked,
+                    ListFilter::Blocked => &mut self.blocked,
+                    ListFilter::Newest => &mut self.newest,
+                };
+                list.loading_more = false;
+            }
             return Vec::new();
         }
 
@@ -851,6 +897,13 @@ impl App {
         self.newest = ListState::default();
         self.counts = ListCounts::default();
         self.file = None;
+        if self.screen == Screen::File {
+            self.screen = if self.previous_screen == Screen::File {
+                Screen::Review
+            } else {
+                self.previous_screen
+            };
+        }
         self.search = None;
         self.show_help = false;
         self.notice = None;
@@ -1782,6 +1835,79 @@ mod tests {
         let reload_reqs = app.answer(login_reqs[0].clone(), Ok(json!({ "ok": true })));
         assert!(app.reauth.is_none());
         assert_eq!(reload_reqs.len(), 3);
+    }
+
+    #[test]
+    fn reauth_wrong_password_shows_error_and_file_reauth_returns_to_list() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "secret.jpg")], "next_after": null })),
+        );
+
+        // Open a file, then hit 401 -> leaves Screen::File and drops file state.
+        let open = app.event(key(KeyCode::Enter));
+        let _ = app.answer(open[0].clone(), Err(Failure::Unauthenticated));
+        assert!(app.file.is_none());
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.reauth.is_some());
+
+        // Wrong password returns 401 (Failure::Unauthenticated) -> shows error, clears password.
+        for c in "wrong".chars() {
+            let _ = app.event(key(KeyCode::Char(c)));
+        }
+        let bad_login = app.event(key(KeyCode::Enter));
+        assert!(matches!(bad_login[0].kind, RequestKind::Login { .. }));
+        let _ = app.answer(bad_login[0].clone(), Err(Failure::Unauthenticated));
+        let reauth = app.reauth.as_ref().unwrap();
+        assert!(reauth.error.is_some());
+        assert!(reauth.password.is_empty());
+        assert!(!reauth.submitting);
+
+        // Valid login updates role (e.g., demoted to moderator) and reloads the list.
+        for c in "right".chars() {
+            let _ = app.event(key(KeyCode::Char(c)));
+        }
+        let ok_login = app.event(key(KeyCode::Enter));
+        let reload = app.answer(
+            ok_login[0].clone(),
+            Ok(json!({ "name": "alice", "role": "moderator" })),
+        );
+        assert!(app.reauth.is_none());
+        assert_eq!(app.me.role, Role::Moderator);
+        assert_eq!(app.screen, Screen::Review);
+        assert_eq!(reload.len(), 3);
+    }
+
+    #[test]
+    fn stale_page_drop_does_not_stick_loading_more() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "one.jpg")], "next_after": next.to_string() })),
+        );
+
+        // PageDown starts loading_more = true.
+        let page_reqs = app.event(key(KeyCode::PageDown));
+        assert_eq!(page_reqs.len(), 1);
+        assert!(app.flagged.loading_more);
+
+        // Enter opens file (bumps epoch) and Esc returns before page_reqs[0] arrives.
+        let _ = app.event(key(KeyCode::Enter));
+        assert!(!app.flagged.loading_more);
+        let _ = app.event(key(KeyCode::Esc));
+        let _ = app.answer(
+            page_reqs[0].clone(),
+            Ok(json!({ "files": [], "next_after": null })),
+        );
+        assert!(!app.flagged.loading_more);
+
+        // Pressing PageDown again issues a new next-page request.
+        let again = app.event(key(KeyCode::PageDown));
+        assert_eq!(again.len(), 1);
     }
 
     #[test]
