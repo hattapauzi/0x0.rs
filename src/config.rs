@@ -366,11 +366,20 @@ pub enum TokenCommand {
 #[derive(Subcommand)]
 pub enum FileCommand {
     List {
+        /// Stored files, newest copy first.
+        #[arg(long, group = "filter")]
+        newest: bool,
         /// Scored over the current NSFW threshold, not allowed or blocked; highest first.
-        #[arg(long, conflicts_with = "recheck")]
+        #[arg(long, group = "filter")]
         flagged: bool,
+        /// Stored, unblocked files whose malware scan or NSFW check could not be done.
+        #[arg(long, group = "filter")]
+        unchecked: bool,
+        /// Content with an active block, newest block first.
+        #[arg(long, group = "filter")]
+        blocked: bool,
         /// Blocked as malware with no stored copy left: what `action apply recheck` takes.
-        #[arg(long)]
+        #[arg(long, group = "filter")]
         recheck: bool,
         #[command(flatten)]
         page: PageArgs,

@@ -628,14 +628,20 @@ async fn execute(
         },
         StaffCommand::File { command } => match command {
             FileCommand::List {
+                newest,
                 flagged,
+                unchecked,
+                blocked,
                 recheck,
                 page: args,
             } => {
                 let path = page("/files", args);
-                let filter = match (flagged, recheck) {
-                    (true, _) => Some("flagged=true"),
-                    (_, true) => Some("recheck=true"),
+                let filter = match (newest, flagged, unchecked, blocked, recheck) {
+                    (true, _, _, _, _) => Some("newest=true"),
+                    (_, true, _, _, _) => Some("flagged=true"),
+                    (_, _, true, _, _) => Some("unchecked=true"),
+                    (_, _, _, true, _) => Some("blocked=true"),
+                    (_, _, _, _, true) => Some("recheck=true"),
                     _ => None,
                 };
                 match filter {

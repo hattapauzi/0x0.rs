@@ -1069,10 +1069,29 @@ pub async fn apply(
     Err(ModerationError::Conflict.into())
 }
 
+/// Why a file is in the unchecked list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    /// `"malware"` or `"nsfw"`.
+    pub check: &'static str,
+    pub failure: String,
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+/// Active content-level block summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub kind: String,
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// One content subject as listed to staff.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileSummary {
     pub subject: Uuid,
+    pub name: Option<String>,
+    pub stored_since: Option<DateTime<Utc>>,
     pub size: Option<i64>,
     pub kind: Option<String>,
     pub blocked: bool,
@@ -1083,14 +1102,22 @@ pub struct FileSummary {
     pub restriction_count: i64,
     /// The highest of its frames' NSFW scores, if it was ever scored.
     pub nsfw_score: Option<f32>,
+    pub unchecked: Vec<Unchecked>,
+    pub block: Option<Block>,
 }
 
 /// Which content subjects a list holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFilter {
     All,
+    /// Stored files, newest `stored_since` first.
+    Newest,
     /// Scored over the current threshold, neither allowed nor blocked; highest first.
     Flagged,
+    /// Stored, not blocked files whose malware scan or NSFW check failed and were not reviewed.
+    Unchecked,
+    /// Content with an active digest block, newest block first.
+    Blocked,
     /// Blocked as malware only, with no stored copy left: what `recheck` takes.
     Recheck,
 }
@@ -1159,20 +1186,184 @@ pub struct FileDetail {
     pub next_after: Option<Uuid>,
 }
 
-const SUMMARY_SQL: &str = "
-    SELECT p.subject_id, p.size, p.kind, p.blocked, g.generation IS NOT NULL AS stored,
-           g.hold_until,
-           (SELECT count(*) FROM fhost.links l WHERE l.digest = p.digest) AS link_count,
-           (SELECT count(*) FROM fhost.restrictions r
-             WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count,
-           (SELECT m.score FROM fhost.media_scores m WHERE m.digest = p.digest) AS nsfw_score
-    FROM fhost.payloads p
-    LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
-         AND g.state = 'present' AND g.zone = 'ordinary'";
+macro_rules! scan_active_failure {
+    () => {
+        "coalesce((SELECT virus FROM fhost.scan_policies ORDER BY revision DESC LIMIT 1), false)
+         AND sc.failure IS NOT NULL
+         AND g.state = 'present' AND g.zone = 'ordinary'
+         AND NOT p.blocked
+         AND NOT (sc.infected_at IS NOT NULL
+             AND (sc.clean_at IS NULL OR sc.infected_at > sc.clean_at))"
+    };
+}
+
+macro_rules! nsfw_active_failure {
+    () => {
+        "EXISTS (SELECT 1 FROM (SELECT mode FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1) np
+                 WHERE np.mode <> 'off')
+         AND ms.failure IS NOT NULL
+         AND g.state = 'present' AND g.zone = 'ordinary'
+         AND NOT p.blocked
+         AND ms.allowed_at IS NULL
+         AND (ms.score IS NOT NULL AND (ms.frame_seconds, ms.max_frames) = (
+             SELECT frame_seconds, max_frames FROM fhost.nsfw_policies
+             ORDER BY revision DESC LIMIT 1
+         )) IS NOT TRUE
+         AND (ms.score IS NOT NULL
+             OR EXISTS (SELECT 1 FROM fhost.links l
+                 WHERE l.digest = p.digest AND l.state = 'active'
+                   AND fhost.is_media(NULL, l.extension))
+             OR EXISTS (SELECT 1 FROM fhost.generations c
+                 JOIN fhost.generation_facts f ON f.generation = c.generation
+                 WHERE c.digest = p.digest AND fhost.is_media(f.byte_class, NULL)))"
+    };
+}
+
+macro_rules! scan_unchecked_cond {
+    () => {
+        concat!(
+            scan_active_failure!(),
+            " AND (rv.digest IS NULL OR sc.failure IS DISTINCT FROM rv.scan_failure)"
+        )
+    };
+}
+
+macro_rules! nsfw_unchecked_cond {
+    () => {
+        concat!(
+            nsfw_active_failure!(),
+            " AND (rv.digest IS NULL OR ms.failure IS DISTINCT FROM rv.nsfw_failure)"
+        )
+    };
+}
+
+/// The one definition of "in the unchecked list": digests of stored, unblocked files
+/// whose active malware scan or NSFW check failed and has not been reviewed for the same reason.
+pub const UNCHECKED_SQL: &str = concat!(
+    "SELECT sc.digest
+     FROM fhost.scans sc
+     JOIN fhost.payloads p ON p.digest = sc.digest
+     JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+     LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+     WHERE ",
+    scan_unchecked_cond!(),
+    " UNION
+     SELECT ms.digest
+     FROM fhost.media_scores ms
+     JOIN fhost.payloads p ON p.digest = ms.digest
+     JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+     LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+     WHERE ",
+    nsfw_unchecked_cond!(),
+);
+
+macro_rules! summary_columns {
+    () => {
+        concat!(
+            "p.subject_id, p.size, p.kind, p.blocked, g.generation IS NOT NULL AS stored,
+             g.hold_until, g.lease_until AS stored_since,
+             (SELECT l.canonical_name FROM fhost.links l
+              WHERE l.digest = p.digest
+              ORDER BY (l.state = 'active'
+                  AND (l.expires_at IS NULL OR l.expires_at > clock_timestamp())) DESC,
+                  l.expires_at DESC NULLS FIRST,
+                  l.id
+              LIMIT 1) AS name,
+             (SELECT count(*) FROM fhost.links l WHERE l.digest = p.digest) AS link_count,
+             (SELECT count(*) FROM fhost.restrictions r
+               WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count,
+             ms.score AS nsfw_score,
+             blk.block_kind, blk.block_source, blk.block_created_at,
+             CASE WHEN ",
+            scan_active_failure!(),
+            " THEN sc.failure END AS unchecked_scan_failure,
+             sc.next_at AS unchecked_scan_retry_at,
+             CASE WHEN ",
+            nsfw_active_failure!(),
+            " THEN ms.failure END AS unchecked_nsfw_failure,
+             ms.next_at AS unchecked_nsfw_retry_at,
+             rv.digest IS NOT NULL AS has_review,
+             rv.scan_failure AS reviewed_scan_failure,
+             rv.nsfw_failure AS reviewed_nsfw_failure"
+        )
+    };
+}
+
+macro_rules! summary_joins {
+    () => {
+        "LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+             AND g.state = 'present' AND g.zone = 'ordinary'
+         LEFT JOIN fhost.scans sc ON sc.digest = p.digest
+         LEFT JOIN fhost.media_scores ms ON ms.digest = p.digest
+         LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+         LEFT JOIN LATERAL (
+             SELECT r.kind AS block_kind, r.source AS block_source,
+                    r.created_at AS block_created_at
+             FROM fhost.restrictions r
+             WHERE p.blocked AND r.digest = p.digest AND r.scope = 'digest'
+               AND r.lifted_at IS NULL
+             ORDER BY r.created_at DESC, r.id DESC
+             LIMIT 1
+         ) blk ON true"
+    };
+}
+
+const SUMMARY_SQL: &str = concat!(
+    "SELECT ",
+    summary_columns!(),
+    " FROM fhost.payloads p ",
+    summary_joins!(),
+);
+
+const SUMMARY_PAGE_SQL: &str = concat!(
+    "SELECT ",
+    summary_columns!(),
+    " FROM page JOIN fhost.payloads p ON p.digest = page.digest ",
+    summary_joins!(),
+);
 
 fn summary(row: &PgRow) -> FileSummary {
+    let scan_failure: Option<String> = row.get("unchecked_scan_failure");
+    let scan_retry_at: Option<DateTime<Utc>> = row.get("unchecked_scan_retry_at");
+    let nsfw_failure: Option<String> = row.get("unchecked_nsfw_failure");
+    let nsfw_retry_at: Option<DateTime<Utc>> = row.get("unchecked_nsfw_retry_at");
+    let has_review: bool = row.get("has_review");
+    let reviewed_scan: Option<String> = row.get("reviewed_scan_failure");
+    let reviewed_nsfw: Option<String> = row.get("reviewed_nsfw_failure");
+    let is_unchecked = !has_review
+        || scan_failure
+            .as_ref()
+            .is_some_and(|f| Some(f) != reviewed_scan.as_ref())
+        || nsfw_failure
+            .as_ref()
+            .is_some_and(|f| Some(f) != reviewed_nsfw.as_ref());
+    let mut unchecked = Vec::new();
+    if is_unchecked {
+        if let Some(failure) = scan_failure {
+            unchecked.push(Unchecked {
+                check: "malware",
+                failure,
+                retry_at: scan_retry_at,
+            });
+        }
+        if let Some(failure) = nsfw_failure {
+            unchecked.push(Unchecked {
+                check: "nsfw",
+                failure,
+                retry_at: nsfw_retry_at,
+            });
+        }
+    }
+    let block_kind: Option<String> = row.get("block_kind");
+    let block = block_kind.map(|kind| Block {
+        kind,
+        source: row.get("block_source"),
+        created_at: row.get("block_created_at"),
+    });
     FileSummary {
         subject: row.get("subject_id"),
+        name: row.get("name"),
+        stored_since: row.get("stored_since"),
         size: row.get("size"),
         kind: row.get("kind"),
         blocked: row.get("blocked"),
@@ -1181,6 +1372,8 @@ fn summary(row: &PgRow) -> FileSummary {
         link_count: row.get("link_count"),
         restriction_count: row.get("restriction_count"),
         nsfw_score: row.get("nsfw_score"),
+        unchecked,
+        block,
     }
 }
 
@@ -1195,6 +1388,54 @@ async fn flagged_position(
         "SELECT m.score, m.digest FROM fhost.media_scores m
          JOIN fhost.payloads p ON p.digest = m.digest
          WHERE p.subject_id = $1 AND m.score IS NOT NULL",
+    )
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?
+    .ok_or(StaffError::NotFound)
+}
+
+async fn newest_position(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: Uuid,
+) -> Result<(DateTime<Utc>, Uuid), StaffError> {
+    sqlx::query_as(
+        "SELECT g.lease_until, g.generation
+         FROM fhost.payloads p
+         JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+         WHERE p.subject_id = $1 AND g.state = 'present' AND g.zone = 'ordinary'",
+    )
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?
+    .ok_or(StaffError::NotFound)
+}
+
+async fn unchecked_position(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: Uuid,
+) -> Result<Vec<u8>, StaffError> {
+    sqlx::query_scalar("SELECT digest FROM fhost.payloads WHERE subject_id = $1")
+        .bind(subject)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+        .ok_or(StaffError::NotFound)
+}
+
+async fn blocked_position(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: Uuid,
+) -> Result<(DateTime<Utc>, Uuid), StaffError> {
+    sqlx::query_as(
+        "SELECT r.created_at, r.id
+         FROM fhost.payloads p
+         JOIN fhost.restrictions r ON r.digest = p.digest
+         WHERE p.subject_id = $1 AND r.scope = 'digest' AND r.lifted_at IS NULL
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT 1",
     )
     .bind(subject)
     .fetch_optional(&mut **tx)
@@ -1227,6 +1468,46 @@ pub async fn list_files(
             .fetch_all(&mut *tx)
             .await
         }
+        FileFilter::Newest => match after {
+            None => {
+                sqlx::query(&format!(
+                    "WITH page AS (
+                         SELECT g.digest, g.lease_until, g.generation
+                         FROM fhost.generations g
+                         JOIN fhost.payloads p ON p.digest = g.digest AND p.generation = g.generation
+                         WHERE g.state = 'present' AND g.zone = 'ordinary'
+                         ORDER BY g.lease_until DESC, g.generation DESC
+                         LIMIT $1
+                     )
+                     {SUMMARY_PAGE_SQL}
+                     ORDER BY page.lease_until DESC, page.generation DESC"
+                ))
+                .bind(fetch)
+                .fetch_all(&mut *tx)
+                .await
+            }
+            Some(subject) => {
+                let (lease_until, generation) = newest_position(&mut tx, subject).await?;
+                sqlx::query(&format!(
+                    "WITH page AS (
+                         SELECT g.digest, g.lease_until, g.generation
+                         FROM fhost.generations g
+                         JOIN fhost.payloads p ON p.digest = g.digest AND p.generation = g.generation
+                         WHERE g.state = 'present' AND g.zone = 'ordinary'
+                           AND (g.lease_until, g.generation) < ($2, $3)
+                         ORDER BY g.lease_until DESC, g.generation DESC
+                         LIMIT $1
+                     )
+                     {SUMMARY_PAGE_SQL}
+                     ORDER BY page.lease_until DESC, page.generation DESC"
+                ))
+                .bind(fetch)
+                .bind(lease_until)
+                .bind(generation)
+                .fetch_all(&mut *tx)
+                .await
+            }
+        },
         FileFilter::Flagged => {
             // No score is above the first start, so the walk begins at the highest.
             let (score, digest) = match after {
@@ -1248,6 +1529,101 @@ pub async fn list_files(
             .fetch_all(&mut *tx)
             .await
         }
+        FileFilter::Unchecked => {
+            let after_digest = match after {
+                Some(subject) => unchecked_position(&mut tx, subject).await?,
+                None => Vec::new(),
+            };
+            let scan_cond = scan_unchecked_cond!();
+            let nsfw_cond = nsfw_unchecked_cond!();
+            sqlx::query(&format!(
+                "WITH scan_hits AS (
+                     SELECT sc.digest
+                     FROM fhost.scans sc
+                     JOIN fhost.payloads p ON p.digest = sc.digest
+                     JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+                     LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+                     WHERE {scan_cond} AND sc.digest > $2
+                     ORDER BY sc.digest
+                     LIMIT $1
+                 ),
+                 nsfw_hits AS (
+                     SELECT ms.digest
+                     FROM fhost.media_scores ms
+                     JOIN fhost.payloads p ON p.digest = ms.digest
+                     JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+                     LEFT JOIN fhost.reviews rv ON rv.digest = p.digest
+                     WHERE {nsfw_cond} AND ms.digest > $2
+                     ORDER BY ms.digest
+                     LIMIT $1
+                 ),
+                 page AS (
+                     SELECT digest FROM scan_hits
+                     UNION
+                     SELECT digest FROM nsfw_hits
+                     ORDER BY digest
+                     LIMIT $1
+                 )
+                 {SUMMARY_PAGE_SQL}
+                 ORDER BY p.digest"
+            ))
+            .bind(fetch)
+            .bind(after_digest)
+            .fetch_all(&mut *tx)
+            .await
+        }
+        FileFilter::Blocked => match after {
+            None => {
+                sqlx::query(&format!(
+                    "WITH page AS (
+                         SELECT r.digest, r.created_at, r.id
+                         FROM fhost.restrictions r
+                         WHERE r.scope = 'digest' AND r.lifted_at IS NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM fhost.restrictions newer
+                               WHERE newer.digest = r.digest
+                                 AND newer.scope = 'digest'
+                                 AND newer.lifted_at IS NULL
+                                 AND (newer.created_at, newer.id) > (r.created_at, r.id)
+                           )
+                         ORDER BY r.created_at DESC, r.id DESC
+                         LIMIT $1
+                     )
+                     {SUMMARY_PAGE_SQL}
+                     ORDER BY page.created_at DESC, page.id DESC"
+                ))
+                .bind(fetch)
+                .fetch_all(&mut *tx)
+                .await
+            }
+            Some(subject) => {
+                let (created_at, id) = blocked_position(&mut tx, subject).await?;
+                sqlx::query(&format!(
+                    "WITH page AS (
+                         SELECT r.digest, r.created_at, r.id
+                         FROM fhost.restrictions r
+                         WHERE r.scope = 'digest' AND r.lifted_at IS NULL
+                           AND (r.created_at, r.id) < ($2, $3)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM fhost.restrictions newer
+                               WHERE newer.digest = r.digest
+                                 AND newer.scope = 'digest'
+                                 AND newer.lifted_at IS NULL
+                                 AND (newer.created_at, newer.id) > (r.created_at, r.id)
+                           )
+                         ORDER BY r.created_at DESC, r.id DESC
+                         LIMIT $1
+                     )
+                     {SUMMARY_PAGE_SQL}
+                     ORDER BY page.created_at DESC, page.id DESC"
+                ))
+                .bind(fetch)
+                .bind(created_at)
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+            }
+        },
         FileFilter::Recheck => {
             // From the malware blocks, which are few, not from every file.
             sqlx::query(&format!(

@@ -658,9 +658,26 @@ async fn remote_without_db(pool: PgPool) {
     assert_eq!(updated["enabled"], false);
 
     stack.ok(&["file", "list", "--limit", "10"]).await;
-    for filter in ["--flagged", "--recheck"] {
+    for filter in [
+        "--newest",
+        "--flagged",
+        "--unchecked",
+        "--blocked",
+        "--recheck",
+    ] {
         stack.ok(&["file", "list", filter]).await;
         stack.ok(&["file", "list", filter, "--limit", "10"]).await;
+    }
+    for pair in [
+        ["--newest", "--flagged"],
+        ["--newest", "--unchecked"],
+        ["--unchecked", "--blocked"],
+        ["--blocked", "--recheck"],
+    ] {
+        let output = stack
+            .cli(&["file", "list", pair[0], pair[1]], &[PASSWORD])
+            .await;
+        assert_eq!(output.status.code(), Some(2), "{pair:?}: {}", text(&output));
     }
     let detail = stack.ok(&["file", "inspect", &subject]).await;
     let allowed = ["action", "preview", "allow", "--reason", "false_positive"];

@@ -7,7 +7,10 @@ use serde::Serialize;
 use uuid::Uuid;
 use zero_host::staff::{
     audit::{self, AuditEntry, MAX_AUDIT_PAGE_LIMIT},
-    impact::{self, Alias, FileFilter, FileSummary, MAX_FILE_PAGE_LIMIT, RestrictionSummary},
+    impact::{
+        self, Alias, Block, FileFilter, FileSummary, MAX_FILE_PAGE_LIMIT, RestrictionSummary,
+        Unchecked,
+    },
 };
 
 use super::{
@@ -42,8 +45,44 @@ impl From<&Alias> for AliasView {
 }
 
 #[derive(Serialize)]
+struct UncheckedView {
+    check: &'static str,
+    failure: String,
+    retry_at: Option<String>,
+}
+
+impl From<&Unchecked> for UncheckedView {
+    fn from(u: &Unchecked) -> Self {
+        Self {
+            check: u.check,
+            failure: u.failure.clone(),
+            retry_at: u.retry_at.map(|ts| ts.to_rfc3339()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BlockView {
+    kind: String,
+    source: String,
+    created_at: String,
+}
+
+impl From<&Block> for BlockView {
+    fn from(b: &Block) -> Self {
+        Self {
+            kind: b.kind.clone(),
+            source: b.source.clone(),
+            created_at: b.created_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct FileView {
     subject: String,
+    name: Option<String>,
+    stored_since: Option<String>,
     size: Option<i64>,
     kind: Option<String>,
     blocked: bool,
@@ -52,12 +91,16 @@ struct FileView {
     link_count: i64,
     restriction_count: i64,
     nsfw_score: Option<f32>,
+    unchecked: Vec<UncheckedView>,
+    block: Option<BlockView>,
 }
 
 impl From<&FileSummary> for FileView {
     fn from(file: &FileSummary) -> Self {
         Self {
             subject: file.subject.to_string(),
+            name: file.name.clone(),
+            stored_since: file.stored_since.map(|ts| ts.to_rfc3339()),
             size: file.size,
             kind: file.kind.clone(),
             blocked: file.blocked,
@@ -66,6 +109,8 @@ impl From<&FileSummary> for FileView {
             link_count: file.link_count,
             restriction_count: file.restriction_count,
             nsfw_score: file.nsfw_score,
+            unchecked: file.unchecked.iter().map(UncheckedView::from).collect(),
+            block: file.block.as_ref().map(BlockView::from),
         }
     }
 }
@@ -201,14 +246,19 @@ async fn handle_list_files(
         let alias = impact::find_file(state.staff.pool(), &principal, link).await?;
         return json_response(StatusCode::OK, &AliasView::from(&alias));
     }
-    let (filters, rest): (Vec<&str>, Vec<&str>) = uri
-        .query()
-        .unwrap_or("")
-        .split('&')
-        .partition(|pair| matches!(*pair, "flagged=true" | "recheck=true"));
+    let (filters, rest): (Vec<&str>, Vec<&str>) =
+        uri.query().unwrap_or("").split('&').partition(|pair| {
+            matches!(
+                *pair,
+                "newest=true" | "flagged=true" | "unchecked=true" | "blocked=true" | "recheck=true"
+            )
+        });
     let filter = match filters[..] {
         [] => FileFilter::All,
+        ["newest=true"] => FileFilter::Newest,
         ["flagged=true"] => FileFilter::Flagged,
+        ["unchecked=true"] => FileFilter::Unchecked,
+        ["blocked=true"] => FileFilter::Blocked,
         ["recheck=true"] => FileFilter::Recheck,
         _ => return Err(StaffHttpError::BadRequest),
     };
