@@ -14,6 +14,7 @@ askama = { version = "0.16", default-features = false, features = ["derive", "st
 axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
 csv-core = "0.1"
 futures-util = "0.3"
 hmac = "0.12"
@@ -26,6 +27,7 @@ num-bigint = "0.4.6"
 object_store = { version = "0.14.3", features = ["aws"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
