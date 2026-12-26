@@ -534,13 +534,14 @@ async fn media_is_media_under_any_name(pool: PgPool) {
     status(&host, "a.txt", &picture(255, 0, 0), 451).await;
     status(&host, "b.txt", &picture(0, 0, 0), 200).await;
     assert_eq!(host.fake.seen(), [255, 0]);
-    status(&host, "c.jpg", b"only text", 503).await;
-    status(&host, "d.mkv", b"only text too", 503).await;
+    // What cannot be checked is published as such.
+    status(&host, "c.jpg", b"only text", 200).await;
+    status(&host, "d.mkv", b"only text too", 200).await;
     assert_eq!(
         count(&pool, "media_scores WHERE failure = 'unsupported'").await,
         2
     );
-    assert_eq!(count(&pool, "links").await, 1);
+    assert_eq!(count(&pool, "links").await, 3);
     host.fake.down();
     status(&host, "e.txt", b"plain text", 200).await;
 }
@@ -578,12 +579,16 @@ async fn trouble_is_503_and_a_failure_waits(pool: PgPool) {
     let host = host(&pool).await;
     reject(&pool).await;
 
-    // Larger than the policy takes.
-    status(&host, "big.jpg", &[b'a'; 5000], 422).await;
+    // Larger than the policy takes: published unchecked.
+    status(&host, "big.jpg", &[b'a'; 5000], 200).await;
+    assert_eq!(
+        count(&pool, "media_scores WHERE failure = 'limit'").await,
+        1
+    );
     // No frame sidecar: nobody's failure.
     status(&host, "a.mp4", &video(), 503).await;
     assert_eq!(
-        count(&pool, "media_scores WHERE failure IS NOT NULL").await,
+        count(&pool, "media_scores WHERE failure <> 'limit'").await,
         0
     );
 
@@ -601,13 +606,23 @@ async fn trouble_is_503_and_a_failure_waits(pool: PgPool) {
     assert_eq!(host.fake.seen(), [0, 0]);
     assert_eq!(count(&pool, "media_scores WHERE failures = 2").await, 1);
 
-    // Unreadable.
+    // Unreadable: published unchecked, and again under the same policy.
     let broken = &picture(9, 0, 0)[..40];
-    backing_off(&host, "broken.png", broken, 300).await;
+    status(&host, "broken.png", broken, 200).await;
+    status(&host, "again.png", broken, 200).await;
     assert_eq!(
         count(&pool, "media_scores WHERE failure = 'decoder'").await,
         1
     );
+    // Not if an older model put it over the threshold.
+    sql(
+        &pool,
+        "UPDATE fhost.media_scores SET model = repeat('b', 64), frame_seconds = 5,
+             max_frames = 120, score = 1, frames = 1, flagged_ms = '{}', scored_at = now()
+         WHERE failure = 'decoder'",
+    )
+    .await;
+    status(&host, "older.png", broken, 451).await;
 
     // That the stored copy could not be read says nothing about the bytes just sent.
     sql(
@@ -621,7 +636,15 @@ async fn trouble_is_503_and_a_failure_waits(pool: PgPool) {
 
     host.fake.down();
     status(&host, "new.png", &picture(2, 0, 0), 503).await;
-    assert_eq!(count(&pool, "links").await, 0);
+    // Only the two that cannot be checked.
+    assert_eq!(
+        count(
+            &pool,
+            "payloads p WHERE EXISTS (SELECT FROM fhost.links l WHERE l.digest = p.digest)"
+        )
+        .await,
+        2
+    );
 }
 
 #[sqlx::test]

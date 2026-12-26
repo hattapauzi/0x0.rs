@@ -411,15 +411,9 @@ fn nsfw_status(coverage: Option<scoring::Coverage>) -> (String, bool) {
         found.failing,
         found.blocked,
     );
-    // Where only scored media is published, a stored file that cannot be scored needs
-    // someone to look at it. When detecting, anyone can upload a damaged file, and only
-    // the host's own failures are something to act on.
-    let stuck = if found.policy.mode == scoring::Mode::Reject {
-        found.failing + found.not_checkable
-    } else {
-        found.failing_here
-    };
-    (line, stuck == 0 && !found.late)
+    // Anyone can upload a file that cannot be checked: only the host's own failures are
+    // something to act on.
+    (line, found.failing_here == 0 && !found.late)
 }
 
 fn describe(policy: Policy) -> String {

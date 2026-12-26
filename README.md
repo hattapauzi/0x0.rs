@@ -40,11 +40,11 @@ Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Con
 | `414` | Request URI (path + query) exceeds 4096 bytes |
 | `415` | Unsupported content/media type |
 | `416` | Unsatisfiable `Range` header |
-| `422` | Empty uploaded file, or a file beyond the [malware scan limits](#what-a-scan-can-and-cannot-do) or, in [`reject`](#nsfw-check), the NSFW check's size limit |
+| `422` | Empty uploaded file, or a file beyond the [malware scan limits](#what-a-scan-can-and-cannot-do) |
 | `429` | Client over its upload budget or concurrency limit (`Retry-After` set) |
 | `451` | Restricted alias (takes precedence even when expired or conditional headers are present), upload of malware, banned or restricted content, upload over the NSFW threshold in [`reject`](#nsfw-check), or upload from a banned network |
 | `500` | Storage integrity mismatch |
-| `503` | Storage/database unavailable, sandbox busy, the malware scanner not ready, or, in [`reject`](#nsfw-check), a picture or video that cannot be checked (`Retry-After` set) |
+| `503` | Storage/database unavailable, sandbox busy, the malware scanner not ready, or, in [`reject`](#nsfw-check), a picture or video while the NSFW check is down (`Retry-After` set) |
 
 ### Limits
 
@@ -251,7 +251,7 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 | `SCAN_NSFW` | What happens |
 | --- | --- |
 | `detect` | Uploads are published as before, never delayed or refused. The `worker` scores them afterwards. |
-| `reject` | An upload is scored before it gets a link. Over the threshold it answers `451`; a file that cannot be checked answers `503` (too large: `422`). Stored files over the threshold are blocked (`451`) too, but not deleted early. |
+| `reject` | An upload is scored before it gets a link. Over the threshold it answers `451`; a file that [cannot be checked](#what-it-can-and-cannot-do) is published and marked as not checked. While the check itself is down, pictures and videos answer `503`. Stored files over the threshold are blocked (`451`) too, but not deleted early. |
 | `off` | No scoring, no model download. |
 
 ### What it can and cannot do
@@ -266,9 +266,9 @@ Pictures and videos get a score from 0 to 1 from a model that runs on your own h
 - Transparent pictures are checked twice, on white and on black. A transparent animation gets half as many samples.
 - **Not checked** (`not_checkable`): other images and videos, by content or by extension (AVIF, HEIC, JPEG XL, BMP, ICO, TIFF, Matroska, MOV, AVI and more), WebM with transparency, videos with more than one video stream, GIFs with a frame that reaches outside the picture, files over `SCAN_NSFW_MAX_BYTES`, and pictures over 40 megapixels (some phones take 48 MP pictures). SVG does not count as an image.
 - **Failing** (tried again): damaged files, such as most damaged JPEG files or a broken fragmented MP4, and edited MP4 files with several cuts in their edit list, which cannot be checked.
-- **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked: accepted in `detect` without a warning, refused in `reject`.
-- Files that are not checked or failing are published in `detect` and refused in `reject`: with `503`, or `422` for a file over the size limit or a picture over 40 megapixels.
-- In `reject`, files that are not recognised as pictures or videos (audio such as MP3 included) can still be downloaded, but other sites cannot embed them any more. `detect` and `off` change nothing here.
+- **Audio-only MP4, WebM and Matroska files** (such as `.m4a`, `.m4b`, `.mka`) are not checked either.
+- **Files that are not checked or failing are published, in `reject` too.** Staff see them as such, and `policy status` counts them. So `reject` stops only what it can check: the same video as MKV gets through.
+- In `reject`, files without a score because they cannot be checked or are not pictures or videos (audio such as MP3 included) can be downloaded, but other sites cannot embed them. `detect` and `off` change nothing here.
 - Changing the threshold or the mode later does not lift blocks already made. Staff can [allow](#nsfw-decisions) a file that was flagged by mistake.
 
 The model is [AdamCodd/vit-base-nsfw-detector](https://huggingface.co/AdamCodd/vit-base-nsfw-detector) (Apache-2.0), quantized, pinned to one commit and checked by SHA-256. It is downloaded, not shipped with this repository.
@@ -284,7 +284,7 @@ docker compose exec worker 0x0 policy retry    # try failed files again now
 
 The `nsfw` job takes, in this order: in `reject`, stored scores over the threshold (blocked without the model); files with no current score, newest first; then failed files that are due again. Only one run goes at a time and a file is not interrupted, so one very long file at the highest settings delays blocking from stored scores.
 
-While the check is on, `policy status` exits `1` if a file has waited more than a day for a current score. In `reject` it also exits `1` while any stored file is failing or `not_checkable`. In `detect`, failing files count towards it only when the scorer or storage was at fault; damaged ones show under `failing` and no more, as anyone can upload one.
+While the check is on, `policy status` exits `1` if a file has waited more than a day for a current score. It also exits `1` while files are failing because of the scorer or storage. Damaged files show under `failing` and `not_checkable` ones under their own count and no more, as anyone can upload one.
 
 **Without internet:** get [the model file](https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx) (88,500,985 bytes) on another machine, make it readable by others (`chmod 644`), and install it. It is verified like a download.
 
@@ -334,7 +334,7 @@ NSFW_FRAMES_MEMORY=768m
 SCRATCH_SIZE=2g
 ```
 
-The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed (in `reject`, `503`). A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
+The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed, and is published unchecked. A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
 
 ### Natively (Debian)
 

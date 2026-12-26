@@ -80,8 +80,9 @@ $$;
 
 -- Under `reject`, holds every server to the policy, including one that predates it: a new
 -- or revived link to media, other bytes or another extension for one, or a longer life,
--- needs a score at or below the threshold taken with the current sampling, or an allowance
--- by staff. Which model is current only the scorer's client knows. SQLSTATE ZS002.
+-- needs a score at or below the threshold taken with the current sampling, an allowance by
+-- staff, or a finding under this policy that the file itself cannot be checked. Which
+-- model is current only the scorer's client knows. SQLSTATE ZS002.
 -- The malware trigger (0017) fires first, by name, and an allowance does not reach it.
 CREATE FUNCTION fhost.require_score() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
@@ -99,6 +100,11 @@ BEGIN
     IF known.allowed_at IS NULL
         AND (known.score <= policy.threshold AND known.frame_seconds = policy.frame_seconds
             AND known.max_frames = policy.max_frames) IS NOT TRUE
+        AND (known.failure IN ('unsupported', 'limit', 'decoder')
+            AND known.failed_revision = policy.revision
+            -- An older model's score still counts.
+            AND (known.score > policy.threshold AND known.frame_seconds = policy.frame_seconds
+                AND known.max_frames = policy.max_frames) IS NOT TRUE) IS NOT TRUE
         AND fhost.is_media_content(NEW.digest, NEW.extension)
     THEN
         RAISE EXCEPTION 'content has not passed NSFW scoring' USING ERRCODE = 'ZS002';

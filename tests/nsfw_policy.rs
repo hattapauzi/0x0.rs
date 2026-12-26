@@ -412,6 +412,28 @@ async fn reject_holds_an_older_server_to_the_score(pool: PgPool) {
         row(&pool, failure, "failure", &format!("'{failure}'")).await;
         assert!(refused(publish(&pool, failure, ".jpg", Some("jpeg")).await));
     }
+    // A failure of the file itself, found under the policy in force, lets it through.
+    const FOUND: &str = "(SELECT max(revision) FROM fhost.nsfw_policies)";
+    for (failure, passes) in [
+        ("scorer", false),
+        ("storage", false),
+        ("decoder", true),
+        ("unsupported", true),
+        ("limit", true),
+    ] {
+        let name = format!("{failure}-now");
+        let values = format!("'{failure}', {FOUND}");
+        row(&pool, &name, "failure, failed_revision", &values).await;
+        let result = publish(&pool, &name, ".jpg", Some("jpeg")).await;
+        assert_eq!(!refused(result), passes, "{failure}");
+        // Not over an older model's score.
+        let name = format!("{failure}-over");
+        let columns = format!("{SCORE}, failure, failed_revision");
+        let values =
+            format!("'{MODEL}', 5, 120, 1, 1, '{{}}', clock_timestamp(), '{failure}', {FOUND}");
+        row(&pool, &name, &columns, &values).await;
+        assert!(refused(publish(&pool, &name, ".jpg", Some("jpeg")).await));
+    }
     // Content that was taken for media stays media under a harmless name.
     scored(&pool, "renamed", "0.9", 5).await;
     assert!(refused(publish(&pool, "renamed", ".txt", None).await));
@@ -957,8 +979,7 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     let line = "scored=1 flagged=1 allowed=1 never_scored=3 not_checkable=2 failing=0 blocked=1";
     assert_eq!(status(&pool).await, (Some(0), counts(line)));
 
-    // Waiting for more than a day fails the command; not checkable does not, when
-    // detecting.
+    // Waiting for more than a day fails the command; not checkable does not.
     activated(&pool, "25 hours").await;
     for name in [
         "never",
@@ -977,10 +998,10 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     let line = "scored=5 flagged=1 allowed=1 never_scored=0 not_checkable=2 failing=0 blocked=1";
     assert_eq!(status(&pool).await, (Some(0), counts(line)));
 
-    // Where scores are required, a file that cannot have one needs someone to look.
+    // Nor in `reject`, which publishes such files.
     apply(&pool, &REJECT).await;
     let line = format!("nsfw=reject {line}");
-    assert_eq!(status(&pool).await, (Some(1), line));
+    assert_eq!(status(&pool).await, (Some(0), line));
     for name in ["limit", "unsupported"] {
         sqlx::query(
             "UPDATE fhost.media_scores SET allowed_at = clock_timestamp() WHERE digest = $1",
@@ -992,21 +1013,20 @@ async fn status_counts_each_stored_media_file_once(pool: PgPool) {
     }
     assert_eq!(status(&pool).await.0, Some(0));
 
-    // Where scores are required any failure needs attention at once. When detecting, only
-    // one of this host does: anyone can upload a damaged file.
+    // Only a failure of this host needs attention: anyone can upload a damaged file.
     sqlx::query("DELETE FROM fhost.media_scores WHERE digest = sha256('never')")
         .execute(&pool)
         .await
         .unwrap();
     row(&pool, "never", "failure", "'decoder'").await;
-    for (failure, detecting) in [("decoder", 0), ("scorer", 1), ("storage", 1)] {
+    for (failure, wanted) in [("decoder", 0), ("scorer", 1), ("storage", 1)] {
         sqlx::query("UPDATE fhost.media_scores SET failure = $2 WHERE digest = $1")
             .bind(sha("never"))
             .bind(failure)
             .execute(&pool)
             .await
             .unwrap();
-        for (mode, wanted) in [(&REJECT, 1), (&DETECT, detecting)] {
+        for mode in [&REJECT, &DETECT] {
             apply(&pool, mode).await;
             let (code, line) = status(&pool).await;
             assert_eq!(code, Some(wanted), "{failure}: {line}");

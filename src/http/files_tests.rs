@@ -2060,6 +2060,13 @@ async fn reject_keeps_other_sites_from_embedding_what_needs_no_score(pool: PgPoo
     let by_copy = publish_class(&catalog, b"\0copy", "copy.bin", "binary").await;
     publish_class(&catalog, b"\0copy", "copy.dat", "bmp").await;
 
+    let unchecked = publish_class(&catalog, b"\0unchecked", "clip.mkv", "ebml").await;
+    sqlx::query("INSERT INTO fhost.media_scores (digest, failure) VALUES ($1, 'unsupported')")
+        .bind(Sha256::digest(b"\0unchecked").as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let settings = PublicSettings {
         origin: "http://127.0.0.1:8080".into(),
         ui: true,
@@ -2085,6 +2092,7 @@ async fn reject_keeps_other_sites_from_embedding_what_needs_no_score(pool: PgPoo
         }
         for (file, isolated) in [
             (&other, mode == Some("reject")),
+            (&unchecked, mode == Some("reject")),
             (&by_class, false),
             (&by_name, false),
             (&by_score, false),

@@ -43,7 +43,6 @@ pub enum UploadError {
     UnsupportedMedia,
     Empty,
     Unscannable,
-    Unscorable,
     RateLimited(u32),
     Saturated(u32),
     Unavailable,
@@ -60,9 +59,6 @@ impl UploadError {
             Self::Empty => PublicError::UnprocessableEntity("empty file"),
             Self::Unscannable => {
                 PublicError::UnprocessableEntity("file exceeds the malware scan limits")
-            }
-            Self::Unscorable => {
-                PublicError::UnprocessableEntity("file exceeds the content check limits")
             }
             Self::RateLimited(retry_after) => {
                 PublicError::RateLimited("too many requests", retry_after)
@@ -175,7 +171,6 @@ async fn check(
     let gate = state.catalog.ensure_scored(staged, extension, left());
     renewing(permit, gate).await.map_err(|gate| match gate {
         ScoreGate::Refused => UploadError::Restricted,
-        ScoreGate::TooLarge => UploadError::Unscorable,
         ScoreGate::Unavailable(wait) => UploadError::Saturated(wait.unwrap_or(SCAN_RETRY_SECONDS)),
     })
 }

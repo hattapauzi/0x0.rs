@@ -28,8 +28,8 @@ pub struct Resolved {
     pub size: u64,
     pub facts: FileFacts,
     pub cache_version: String,
-    /// The NSFW mode is `reject` and this is not media, so it was published without a
-    /// score: other sites must not embed it.
+    /// The NSFW mode is `reject` and this is not media or could not be checked, so it has
+    /// no score: other sites must not embed it.
     pub same_origin: bool,
     generation: Uuid,
 }
@@ -262,6 +262,10 @@ impl Catalog {
                     CASE WHEN (SELECT mode FROM fhost.nsfw_policies
                                ORDER BY revision DESC LIMIT 1) = 'reject'
                         THEN NOT fhost.is_media_content(p.digest, l.extension)
+                            OR EXISTS (SELECT 1 FROM fhost.media_scores s
+                                WHERE s.digest = p.digest AND s.score IS NULL
+                                    AND s.allowed_at IS NULL
+                                    AND s.failure IN ('unsupported', 'limit', 'decoder'))
                         ELSE false
                     END AS same_origin,
                     gf.revision,

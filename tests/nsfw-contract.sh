@@ -221,7 +221,7 @@ echo "== wrong extensions in reject"
 upload "$tmp/grey2.png" picture.txt
 expect 451 "a picture named .txt"
 upload "$tmp/note" note.jpg
-expect 503 "text named .jpg"
+expect 200 "text named .jpg, which cannot be checked"
 upload "$tmp/note" note.txt
 expect 200 "text named .txt"
 

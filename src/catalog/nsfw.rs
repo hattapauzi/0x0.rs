@@ -138,13 +138,17 @@ pub(super) async fn passes_tx(
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS (
-             SELECT 1 FROM (SELECT mode, threshold, frame_seconds, max_frames
+             SELECT 1 FROM (SELECT revision, mode, threshold, frame_seconds, max_frames
                             FROM fhost.nsfw_policies ORDER BY revision DESC LIMIT 1) r
              WHERE r.mode = 'reject' AND fhost.is_media_content($1, $2) AND NOT EXISTS (
                  SELECT 1 FROM fhost.media_scores s
                  WHERE s.digest = $1 AND (s.allowed_at IS NOT NULL
                      OR (s.score <= r.threshold AND s.frame_seconds = r.frame_seconds
-                         AND s.max_frames = r.max_frames))))",
+                         AND s.max_frames = r.max_frames)
+                     OR (s.failure IN ('unsupported', 'limit', 'decoder')
+                         AND s.failed_revision = r.revision
+                         AND (s.score > r.threshold AND s.frame_seconds = r.frame_seconds
+                             AND s.max_frames = r.max_frames) IS NOT TRUE))))",
     )
     .bind(digest.as_slice())
     .bind(extension)
@@ -525,8 +529,6 @@ const FIRST_LOOK: Duration = Duration::from_secs(5);
 pub enum ScoreGate {
     /// Over the threshold, or blocked for any reason.
     Refused,
-    /// Larger than what is scored.
-    TooLarge,
     /// With the seconds a recorded failure still waits, if that is why.
     Unavailable(Option<u32>),
 }
@@ -545,7 +547,7 @@ struct Gate {
     /// Taken with the current sampling, by `model`.
     score: Option<f32>,
     model: Option<String>,
-    /// Still in its back-off.
+    /// Of the file itself, found under this policy, or of the host and still in its back-off.
     failure: Option<String>,
     /// Seconds until the recorded failure may be tried again.
     wait: Option<i32>,
@@ -557,7 +559,8 @@ const GATE: &str = "SELECT fhost.is_media_content(k.digest, $2) AS media,
         s.allowed_at IS NOT NULL AS allowed,
         CASE WHEN s.frame_seconds = $3 AND s.max_frames = $4 THEN s.score END AS score, s.model,
         -- That a stored copy could not be read says nothing about the bytes just sent.
-        CASE WHEN CASE WHEN s.failure IN ('unsupported', 'limit') THEN s.failed_revision = $5
+        CASE WHEN CASE WHEN s.failure IN ('unsupported', 'limit', 'decoder')
+                           THEN s.failed_revision = $5
                        WHEN s.failure <> 'storage' THEN s.next_at > clock_timestamp() END
              THEN s.failure END AS failure,
         CASE WHEN s.next_at > clock_timestamp()
@@ -981,7 +984,8 @@ impl Catalog {
     }
 
     /// Under `reject`, returns once the staged bytes, if they are media, have a score at or
-    /// below the threshold or an allowance, scoring them if nobody else is, or says why not.
+    /// below the threshold or an allowance, or turn out not to be checkable, scoring them if
+    /// nobody else is, or says why not.
     /// Waits at most `wait`; a scoring that was started goes on and records its result.
     pub async fn ensure_scored(
         &self,
@@ -1047,11 +1051,15 @@ impl Catalog {
                 self.discard_staged(staged).await;
                 return Err(ScoreGate::Refused);
             }
-            if staged.size > policy.max_bytes {
-                return Err(ScoreGate::TooLarge);
-            }
             match found.failure.as_deref() {
-                Some("limit") => return Err(ScoreGate::TooLarge),
+                // It cannot be checked: published as such, unless an older model flagged it.
+                Some("unsupported" | "limit" | "decoder") => {
+                    if found.score.is_some_and(|score| score > policy.threshold) {
+                        self.discard_staged(staged).await;
+                        return Err(ScoreGate::Refused);
+                    }
+                    return Ok(());
+                }
                 Some(_) => {
                     let wait = found.wait.and_then(|wait| u32::try_from(wait).ok());
                     return Err(ScoreGate::Unavailable(wait));

@@ -27,7 +27,7 @@ This page says where 0x0.rs is going, what is still open, and what we do not pla
   - a review of the added decoding risk;
   - tests that use only harmless generated files.
 
-  Until then these files are "not checked": accepted in `detect`, and refused in `reject` when they are recognised.
+  Until then these files are accepted and marked as "not checked", in `reject` too.
 
 ### On demand
 
@@ -50,7 +50,6 @@ These are grouped by theme. The first item in each group is the one we would dis
 - **NSFW checks for AVIF and HEIC pictures**, with the same requirements as for video formats.
 - **Colour profiles in the NSFW check:** judge pictures as browsers show them.
 - **Archive listings for staff**, read inside the sandbox.
-- **Audio files in `reject`:** accept `.m4a` and similar files, with a reliable way to tell them from disguised videos.
 
 **Control for uploaders**
 
