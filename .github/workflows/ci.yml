@@ -44,8 +44,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
-          command -v bwrap ffmpeg ffprobe psql curl python3 openssl
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client tmux
+          command -v bwrap ffmpeg ffprobe psql curl python3 openssl tmux
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -68,6 +68,9 @@ jobs:
 
       - name: Run isolated staff contract (two replicas behind TLS)
         run: bash tests/staff-contract.sh
+
+      - name: Run terminal interface contract (tmux, two replicas behind TLS)
+        run: bash tests/tui-contract.sh
 
       - name: Run maintenance contract (units, two schedulers and two workers, local and S3)
         env:
