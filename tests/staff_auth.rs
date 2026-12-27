@@ -2123,3 +2123,115 @@ async fn refused_logins_stay_charged_and_a_failed_refund_is_harmless(pool: PgPoo
     login("admin", "initial-password").await.unwrap();
     assert_eq!(charged_starts(&pool).await, 9);
 }
+
+const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+async fn read(addr: SocketAddr, path: &str, cookie: &str, tokens: &[&str]) -> RawResponse {
+    let cookie = format!("__Host-0x0={cookie}");
+    let mut headers = vec![("Host", STAFF_HOST), ("Cookie", cookie.as_str())];
+    headers.extend(tokens.iter().map(|token| ("x-csrf-token", *token)));
+    send_raw(addr, "GET", path, &headers, b"").await
+}
+
+#[sqlx::test]
+async fn reads_check_a_presented_csrf_token(pool: PgPool) {
+    Staff::new(pool.clone())
+        .bootstrap("admin", Secret::new("admin-secret-pw".into()))
+        .await
+        .unwrap();
+    let replica = spawn_replica(&pool, Some(STAFF_ORIGIN), &[]).await;
+    let addr = replica.admin_addr;
+    let (cookie, csrf, signed_in) = login(addr, "admin", "admin-secret-pw").await;
+    let (_, other, _) = login(addr, "admin", "admin-secret-pw").await;
+
+    let me = read(addr, "/api/v1/me", &cookie, &[]).await.json();
+    assert_eq!(me["expires_at"], signed_in["expires_at"]);
+
+    for path in [
+        "/api/v1/me".to_owned(),
+        "/api/v1/accounts".to_owned(),
+        "/api/v1/tokens".to_owned(),
+        "/api/v1/networks".to_owned(),
+        format!("/api/v1/networks/{NIL}/links"),
+        "/api/v1/files".to_owned(),
+        "/api/v1/files?link=nope".to_owned(),
+        format!("/api/v1/files/{NIL}"),
+        format!("/api/v1/files/{NIL}/audit"),
+        "/api/v1/audit".to_owned(),
+        format!("/api/v1/purges/{NIL}"),
+        "/api/v1/status".to_owned(),
+    ] {
+        let bare = read(addr, &path, &cookie, &[]).await.status;
+        assert_ne!(bare, 401, "{path}");
+        let right = read(addr, &path, &cookie, &[&csrf]).await.status;
+        assert_eq!(right, bare, "{path}");
+        for tokens in [&["wrong"][..], &[&csrf, &csrf], &[&other], &[""]] {
+            let refused = read(addr, &path, &cookie, tokens).await;
+            assert_eq!(refused.status, 401, "{path} with {} tokens", tokens.len());
+            refused.assert_security_headers();
+        }
+    }
+
+    let session = format!("__Host-0x0={cookie}");
+    let mutation = send_raw(
+        addr,
+        "DELETE",
+        "/api/v1/sessions/current",
+        &[
+            ("Host", STAFF_HOST),
+            ("Origin", STAFF_ORIGIN),
+            ("Content-Type", "application/json"),
+            ("Cookie", &session),
+            ("x-csrf-token", &other),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(mutation.status, 403);
+}
+
+#[sqlx::test]
+async fn unknown_api_paths_answer_like_the_api(pool: PgPool) {
+    let replica = spawn_replica(&pool, Some(STAFF_ORIGIN), &[]).await;
+    let paths = [
+        "/api",
+        "/api/",
+        "/api/foo",
+        "/api/v2/me",
+        "/api/v1",
+        "/api/v1/",
+        "/api/v1/nope",
+    ];
+    for path in paths {
+        for method in ["GET", "POST"] {
+            let headers = [
+                ("Host", STAFF_HOST),
+                ("Origin", STAFF_ORIGIN),
+                ("Content-Type", "application/json"),
+            ];
+            let resp = send_raw(replica.admin_addr, method, path, &headers, b"{}").await;
+            assert_eq!(resp.status, 404, "{method} {path}");
+            assert_eq!(resp.json()["error"], "not found", "{method} {path}");
+            resp.assert_security_headers();
+            assert!(resp.header("content-security-policy").is_some(), "{path}");
+        }
+        let wrong = send_raw(
+            replica.admin_addr,
+            "GET",
+            path,
+            &[("Host", "evil.example")],
+            b"",
+        )
+        .await;
+        assert_eq!(wrong.status, 403, "wrong host on {path}");
+        wrong.assert_security_headers();
+    }
+    drop(replica);
+
+    let disabled = spawn_replica(&pool, None, &[]).await;
+    for path in paths {
+        let resp = send_raw(disabled.admin_addr, "GET", path, &[], b"").await;
+        assert_eq!(resp.status, 404, "{path}");
+        assert!(resp.body.is_empty(), "{path}");
+    }
+}

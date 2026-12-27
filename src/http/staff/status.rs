@@ -15,7 +15,7 @@ use zero_host::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_session, json_response, reject_unexpected_query,
+    StaffHttpError, StaffState, authenticate_read, json_response, reject_unexpected_query,
 };
 
 #[derive(Serialize)]
@@ -241,7 +241,7 @@ async fn handle_status(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     reject_unexpected_query(uri)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     if !principal.role().allows(Permission::Moderate) {
         return Err(StaffHttpError::Forbidden);
     }

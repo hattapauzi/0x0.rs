@@ -220,6 +220,7 @@ pub fn internal_with_staff(pool: PgPool, staff_state: Option<staff::StaffState>)
         .with_state(pool);
     if let Some(staff_state) = staff_state {
         let trusted = staff_state.trusted_proxies.clone();
+        router = router.merge(staff::outside_v1(staff_state.clone()));
         let api = staff::router(staff_state)
             .layer(axum::middleware::from_fn_with_state(trusted, client::layer));
         router = router.nest("/api/v1", api);

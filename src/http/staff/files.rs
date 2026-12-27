@@ -14,7 +14,7 @@ use zero_host::staff::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_session, json_response, parse_page, parse_page_query,
+    StaffHttpError, StaffState, authenticate_read, json_response, parse_page, parse_page_query,
 };
 
 #[derive(Serialize)]
@@ -193,6 +193,7 @@ struct FileDetailResponse {
     restrictions: Vec<RestrictionView>,
     malware: Option<MalwareView>,
     scan_failure: Option<ScanFailureView>,
+    clean_at: Option<String>,
     nsfw: Option<NsfwView>,
     next_after: Option<String>,
 }
@@ -244,7 +245,7 @@ async fn handle_list_files(
 ) -> Result<Response, StaffHttpError> {
     // An exact lookup stands alone; any other parameter beside it fails validation.
     if let Some(link) = uri.query().and_then(|query| query.strip_prefix("link=")) {
-        let principal = authenticate_session(state, headers).await?;
+        let principal = authenticate_read(state, headers).await?;
         let alias = impact::find_file(state.staff.pool(), &principal, link).await?;
         return json_response(StatusCode::OK, &AliasView::from(&alias));
     }
@@ -265,7 +266,7 @@ async fn handle_list_files(
         _ => return Err(StaffHttpError::BadRequest),
     };
     let (after, limit) = parse_page(&rest.join("&"), MAX_FILE_PAGE_LIMIT, MAX_FILE_PAGE_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = impact::list_files(state.staff.pool(), &principal, filter, after, limit).await?;
     json_response(
         StatusCode::OK,
@@ -296,7 +297,7 @@ async fn handle_get_file(
 ) -> Result<Response, StaffHttpError> {
     let subject = Uuid::parse_str(raw_subject).map_err(|_| StaffHttpError::BadRequest)?;
     let (after, limit) = parse_page_query(uri, MAX_FILE_PAGE_LIMIT, MAX_FILE_PAGE_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let detail = impact::get_file(
         state.staff.pool(),
         &principal,
@@ -333,6 +334,7 @@ async fn handle_get_file(
                 failure: scan.failure,
                 retry_at: scan.retry_at.map(|ts| ts.to_rfc3339()),
             }),
+            clean_at: detail.clean_at.map(|ts| ts.to_rfc3339()),
             malware: detail.malware.map(|malware| MalwareView {
                 detection: malware.detection,
                 detected_at: malware.detected_at.to_rfc3339(),
@@ -365,7 +367,7 @@ async fn handle_list_audit(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     let (before, subject, limit) = parse_audit_query(uri, true)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = audit::list(state.staff.pool(), &principal, before, subject, limit).await?;
     audit_response(&page)
 }
@@ -390,7 +392,7 @@ async fn handle_file_audit(
 ) -> Result<Response, StaffHttpError> {
     let subject = Uuid::parse_str(raw_subject).map_err(|_| StaffHttpError::BadRequest)?;
     let (before, _, limit) = parse_audit_query(uri, false)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = audit::file_history(state.staff.pool(), &principal, subject, before, limit).await?;
     audit_response(&page)
 }

@@ -16,7 +16,7 @@ use zero_host::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_mutation, authenticate_session, ensure_empty_body,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_read, ensure_empty_body,
     json_response, parse_page_query, read_json_body, reject_unexpected_query,
 };
 
@@ -208,7 +208,7 @@ async fn handle_list_networks(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     let (after, limit) = parse_page_query(uri, MAX_NETWORK_PAGE_LIMIT, MAX_NETWORK_PAGE_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = attribution::list_network_bans(state.staff.pool(), &principal, after, limit)
         .await
         .map_err(StaffHttpError::from)?;
@@ -240,7 +240,7 @@ async fn handle_list_network_links(
 ) -> Result<Response, StaffHttpError> {
     let ban_id = Uuid::parse_str(raw_id).map_err(|_| StaffHttpError::BadRequest)?;
     let limit = parse_limit_only(uri, MAX_NETWORK_LINKS_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
 
     let links = attribution::list_network_links(
         state.staff.pool(),

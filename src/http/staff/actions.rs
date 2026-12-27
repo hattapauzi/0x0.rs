@@ -16,7 +16,7 @@ use zero_host::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_mutation, authenticate_session, files::AliasView,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_read, files::AliasView,
     json_response, read_json_body, reject_unexpected_query,
 };
 
@@ -381,7 +381,7 @@ pub async fn purge_status(
 ) -> Response {
     let result = async {
         reject_unexpected_query(&uri)?;
-        let principal = authenticate_session(&state, &headers).await?;
+        let principal = authenticate_read(&state, &headers).await?;
         let record = state
             .catalog
             .purge_status(&principal, parse_id(&subject)?)
