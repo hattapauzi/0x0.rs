@@ -1,0 +1,13 @@
+[
+  "content_quarantine",
+  "content_ban",
+  "hold_set",
+  "hold_release",
+  "content_purge",
+  "malware_block",
+  "nsfw_block",
+  "nsfw_allow",
+  "malware_recheck",
+  "content_review",
+  "content_preview"
+]

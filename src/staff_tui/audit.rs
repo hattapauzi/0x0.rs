@@ -148,4 +148,48 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         assert_eq!(dashboard, terminal);
     }
+
+    /// Whether an action's subject is always a file, from where the server writes it. The
+    /// dashboard links only those: the others name an account, a token, a network or a link.
+    fn names_a_file(action: AuditAction) -> bool {
+        match action {
+            AuditAction::ContentQuarantine
+            | AuditAction::ContentBan
+            | AuditAction::HoldSet
+            | AuditAction::HoldRelease
+            | AuditAction::ContentPurge
+            | AuditAction::MalwareBlock
+            | AuditAction::NsfwBlock
+            | AuditAction::NsfwAllow
+            | AuditAction::MalwareRecheck
+            | AuditAction::ContentReview
+            | AuditAction::ContentPreview => true,
+            // A file or a network (`attribution_read`), a link or a file (`restriction_restore`).
+            AuditAction::AttributionRead
+            | AuditAction::RestrictionRestore
+            | AuditAction::LinkRemove
+            | AuditAction::StaffBootstrap
+            | AuditAction::AccountCreate
+            | AuditAction::AccountUpdate
+            | AuditAction::TokenIssue
+            | AuditAction::TokenRevoke
+            | AuditAction::NetworkBlock
+            | AuditAction::NetworkUnblock
+            | AuditAction::AttributionScrub => false,
+        }
+    }
+
+    #[test]
+    fn the_dashboard_links_only_actions_on_files() {
+        let mut dashboard: Vec<String> =
+            serde_json::from_str(include_str!("../../dashboard/src/file-actions.json")).unwrap();
+        let mut server: Vec<&str> = AuditAction::ALL
+            .into_iter()
+            .filter(|action| names_a_file(*action))
+            .map(AuditAction::as_str)
+            .collect();
+        dashboard.sort();
+        server.sort_unstable();
+        assert_eq!(dashboard, server);
+    }
 }

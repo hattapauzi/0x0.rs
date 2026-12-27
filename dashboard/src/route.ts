@@ -58,6 +58,23 @@ export function useRoute(): Route {
   return parse(useSyncExternalStore(subscribe, () => location.pathname));
 }
 
+interface Click {
+  button: number;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  preventDefault(): void;
+}
+
+/** A click on a link to a page: false when the browser is to open it itself, as in a new tab. */
+export function follow(event: Click, route: Route): boolean {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return false;
+  event.preventDefault();
+  go(route);
+  return true;
+}
+
 export function go(route: Route) {
   history.pushState(null, '', path(route));
   dispatchEvent(new PopStateEvent('popstate'));
