@@ -124,6 +124,8 @@ async function hold(page: Page, url: string) {
 }
 
 const APPLY = '**/api/v1/actions/apply';
+const PENDING =
+  'The purge is pending: it completes once every stored copy is confirmed gone, 15 minutes after it started at the earliest.';
 
 /** Stops the page's clock, so that a confirm button stays as it is when it has just appeared. */
 const freeze = (page: Page) => page.clock.pauseAt(Date.now() + 2_000);
@@ -238,7 +240,7 @@ test('set a hold and release it; both need the phrase', { tag: '@phone' }, async
   await expect(panel(page).getByRole('alert')).toContainText('Enter a duration');
   await panel(page).getByLabel('Hold for').fill('24h');
   await button(page, 'Continue').click();
-  await expect(panel(page)).toContainText('New hold until');
+  await expect(panel(page)).toContainText('Requested hold until');
   const phrase = panel(page).getByLabel('Type apply to confirm');
   await phrase.fill('appl');
   await expect(button(page, 'Set hold')).toBeDisabled();
@@ -270,7 +272,7 @@ test('purge closes the shown preview, and the retry completes it', { tag: '@phon
   await panel(page).getByLabel('Type apply to confirm').fill('apply');
   await button(page, 'Purge').click();
   await expect(panel(page)).toHaveCount(0);
-  await expect(pane(page)).toContainText('Purge: done. The stored file is not fully deleted yet');
+  await expect(pane(page)).toContainText(`Purge: done. ${PENDING}`);
   await expect(previewed.getByLabel('Text of the file')).toHaveCount(0);
   await expect(previewed.getByRole('button', { name: 'Show preview' })).toBeVisible();
   await expect(pane(page)).not.toContainText('harmless purge');
@@ -403,6 +405,8 @@ test('a lost answer to several files stays on screen while the list is read agai
   for (const file of files) await expect(row(page, file)).toHaveCount(0);
   await expect(list(page).getByRole('button', { name: /^Act on/ })).toHaveCount(0);
   await expect(panel(page).getByRole('alert')).toContainText('Unknown result. Ban: 2 files.');
+  // The selection is gone: the panel says which files to check.
+  for (const file of files) await expect(panel(page)).toContainText(`/${file.id}.txt`);
   await expect(panel(page).getByRole('button')).toHaveText(['Close']);
   expect(sent).toHaveLength(1);
 });
@@ -705,3 +709,180 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(await panel(page).evaluate((box) => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(0);
   });
 }
+
+async function signInAgain(page: Page) {
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await page.getByLabel('Name').fill(server.admin.name);
+  await page.getByLabel('Password').fill(server.admin.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+}
+
+const endSessions = () =>
+  server.sql('UPDATE fhost.staff_sessions SET revoked_at = now() WHERE revoked_at IS NULL');
+
+test('a connection cut after the server did it: the re-send is unknown, never "Not applied"', async ({
+  page,
+  browserName,
+}) => {
+  const file = await upload('cut');
+  await open(page, file);
+  await preview(page, 'Quarantine');
+  const statuses = server.cutFirstAnswer('/api/v1/actions/apply');
+  await button(page, 'Quarantine').click();
+  await expect(panel(page).getByRole('alert')).toContainText(`Unknown result. Quarantine: file ${file.subject}.`);
+  await expect(panel(page)).not.toContainText(/failed|Not applied/i);
+  await expect(panel(page).getByRole('button')).toHaveText(['Close']);
+  expect(blocks(file)).toBe('quarantine');
+  // Chromium sends the POST again by itself; without that this test says nothing about I1.
+  if (browserName === 'chromium') await expect.poll(() => statuses).toEqual([200, 409]);
+});
+
+test('a confirmation that meets an ended session is mentioned after signing in', async ({ page }) => {
+  const file = await upload('ended-at-confirm');
+  await open(page, file);
+  await preview(page, 'Quarantine');
+  await expect(button(page, 'Quarantine')).toBeEnabled();
+  endSessions();
+  await button(page, 'Quarantine').click();
+  await signInAgain(page);
+  await expect(page.getByRole('alert')).toContainText(`this change was running: Quarantine: file ${file.subject}.`);
+  expect(blocks(file)).toBe('');
+});
+
+test('a confirmation refused as invalid or busy was not applied', async ({ page }) => {
+  const file = await upload('refused-apply');
+  await open(page, file);
+  for (const [status, error] of [
+    [422, 'invalid hold'],
+    [429, 'too many requests'],
+  ] as const) {
+    await preview(page, 'Ban');
+    await page.route(APPLY, (route) => route.fulfill({ status, json: { error } }));
+    await button(page, 'Ban').click();
+    await expect(panel(page).getByRole('alert')).toContainText('Not applied.');
+    await expect(panel(page).getByRole('alert')).toContainText(error);
+    await expect(button(page, 'Continue')).toBeVisible();
+    await page.unroute(APPLY);
+    await button(page, 'Close').click();
+  }
+  expect(blocks(file)).toBe('');
+});
+
+test('a refused question reads the file again', async ({ page }) => {
+  const file = await upload('refused-question');
+  await open(page, file);
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === `/api/v1/files/${file.subject}`) reads.push(request.method());
+  });
+  for (const status of [409, 404]) {
+    const before = reads.length;
+    await page.route('**/api/v1/actions/preview', (route) => route.fulfill({ status, json: { error: 'state conflict' } }));
+    await actButton(page).click();
+    await choose(page, 'Ban');
+    await expect(panel(page).getByRole('alert')).toBeVisible();
+    await expect.poll(() => reads.length).toBeGreaterThan(before);
+    await page.unroute('**/api/v1/actions/preview');
+    await button(page, 'Close').click();
+  }
+});
+
+test('a hold shorter than the present one says that it shortens nothing', async ({ page }) => {
+  const file = await upload('shorter-hold');
+  await open(page, file);
+  const ask = async (duration: string) => {
+    await actButton(page).click();
+    await combo(page, 'Action').selectOption({ label: 'Set hold' });
+    await combo(page, 'Reason').selectOption({ label: 'Abuse' });
+    await panel(page).getByLabel('Hold for').fill(duration);
+    await button(page, 'Continue').click();
+  };
+  await ask('3651d');
+  await expect(panel(page).getByRole('alert')).toContainText('3650 days');
+  await button(page, 'Close').click();
+  await ask('7d');
+  // A space that a phone keyboard adds does not keep the button off.
+  await panel(page).getByLabel('Type apply to confirm').fill('apply ');
+  await button(page, 'Set hold').click();
+  await expect(panel(page)).toHaveCount(0);
+  await ask('1h');
+  await expect(panel(page)).toContainText(/Requested hold until .*(UTC|GMT|CET|CEST|[+-]\d)/);
+  await expect(panel(page)).toContainText('A shorter hold does not shorten the present one.');
+});
+
+test('links that are not loaded are pointed to, for Restore too', async ({ page }) => {
+  const file = await upload('many-links');
+  await page.route(`**/api/v1/files/${file.subject}`, async (route) => {
+    const answer = await route.fetch();
+    await route.fulfill({ response: answer, json: { ...(await answer.json()), next_after: file.subject } });
+  });
+  await open(page, file);
+  await actButton(page).click();
+  await expect(panel(page)).toContainText('load more there first');
+  await expect(combo(page, 'Action').getByRole('option', { name: 'Restore' })).toHaveCount(0);
+});
+
+for (const status of [401, 403]) {
+  test(`a purge retry answered ${status} is mentioned after signing in`, async ({ page }) => {
+    const file = await upload(`retry-${status}`);
+    await open(page, file);
+    await preview(page, 'Purge');
+    await panel(page).getByLabel('Type apply to confirm').fill('apply');
+    await button(page, 'Purge').click();
+    await expect(panel(page)).toHaveCount(0);
+    const retry = pane(page).getByRole('button', { name: 'Retry purge' });
+    await expect(retry).toHaveAttribute('aria-disabled', 'false');
+    await retry.click();
+    await page.route('**/api/v1/purges/*/retry', (route) => {
+      // A 403 with the session over: the cookie is no longer the one this page signed in with.
+      endSessions();
+      return route.fulfill({ status, json: { error: 'forbidden' } });
+    });
+    await button(page, 'Retry purge').click();
+    await signInAgain(page);
+    await expect(page.getByRole('alert')).toContainText(`this change was running: Purge retry: file ${file.subject}.`);
+  });
+}
+
+test('"Next file" goes once a reload no longer lists that file; the counts say their time', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  server.sql('DELETE FROM fhost.media_scores');
+  const first = await upload('next-first');
+  const second = await upload('next-second');
+  flag(first, 0.99);
+  flag(second, 0.98);
+  await signIn(page);
+  await expect(list(page)).toContainText(/Counted .*\d\d:\d\d:\d\d/);
+  await row(page, first).click();
+  await expect(actButton(page)).toHaveAttribute('aria-disabled', 'false');
+  await act(page, 'Ban');
+  await expect(pane(page).getByRole('button', { name: 'Next file' })).toBeVisible();
+  server.sql(`UPDATE fhost.media_scores SET allowed_at = now() WHERE digest = ${bytes(second)}`);
+  await list(page).getByRole('button', { name: 'Reload' }).click();
+  await expect(row(page, second)).toHaveCount(0);
+  await expect(pane(page).getByRole('button', { name: 'Next file' })).toHaveCount(0);
+});
+
+test('a moderator restores the block of staff beside a malware block, and only that', async ({ page }) => {
+  const file = await upload('both-blocks');
+  await open(page, file);
+  await act(page, 'Ban');
+  server.sql(
+    `INSERT INTO fhost.restrictions (id, scope, digest, source, kind, reason, created_by_kind)
+     VALUES (gen_random_uuid(), 'digest', ${bytes(file)}, 'scanner', 'malware', 'malware', 'system')`,
+  );
+  server.sql('UPDATE fhost.staff_sessions SET revoked_at = now() WHERE revoked_at IS NULL');
+  await page.context().clearCookies();
+  await open(page, file, server.moderator);
+  await actButton(page).click();
+  await combo(page, 'Action').selectOption({ label: 'Restore' });
+  const malware = panel(page).getByRole('checkbox', { name: /Malware/ });
+  await expect(malware).toBeDisabled();
+  await expect(panel(page)).toContainText('cannot be restored by you');
+  await panel(page).getByRole('checkbox', { name: /Ban/ }).check();
+  await combo(page, 'Reason').selectOption({ label: 'False positive' });
+  await button(page, 'Continue').click();
+  await button(page, 'Restore').click();
+  await expect(panel(page)).toHaveCount(0);
+  expect(blocks(file)).toBe('malware');
+});

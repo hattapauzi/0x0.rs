@@ -12,7 +12,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use zero_host::staff::{
     MAX_PASSWORD_BYTES,
-    impact::{ActionKind, MAX_SELECTION},
+    impact::{ActionKind, CONFIRMATION_USED, MAX_SELECTION},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1657,6 +1657,14 @@ impl App {
                 self.reset_list_loading();
                 self.load_current_screen()
             }
+            // The first sending of it may have been applied.
+            Failure::Conflict(reason)
+                if reason == CONFIRMATION_USED
+                    && matches!(kind, RequestKind::ActionApply { .. })
+                    && self.action.is_some() =>
+            {
+                self.unknown_apply("Confirmation already used — result is unknown.")
+            }
             Failure::Conflict(reason) => {
                 if matches!(kind, RequestKind::ActionApply { .. })
                     && let Some(flow) = self.action.as_mut()
@@ -3017,6 +3025,39 @@ mod tests {
         let apply_bulk = app.event(key(KeyCode::Enter));
         assert_eq!(apply_bulk.len(), 1);
         assert!(app.event(key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn a_used_confirmation_is_an_unknown_result() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(subject, "one.jpg")], "next_after": null })),
+        );
+        let _ = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Enter));
+        let _ = app.event(key(KeyCode::Enter));
+        let preview = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            preview[0].clone(),
+            Ok(impact_json(&[subject], &["one.jpg"], 1, true, false)),
+        );
+        let apply = app.event(key(KeyCode::Char('y')));
+        let reload = app.answer(
+            apply[0].clone(),
+            Err(Failure::Conflict(CONFIRMATION_USED.to_owned())),
+        );
+        assert!(
+            reload
+                .iter()
+                .all(|r| !matches!(r.kind, RequestKind::ActionPreview { .. }))
+        );
+        assert!(!reload.is_empty());
+        assert_eq!(
+            app.action.as_ref().map(|f| &f.state),
+            Some(&action::State::Unknown)
+        );
     }
 
     #[test]

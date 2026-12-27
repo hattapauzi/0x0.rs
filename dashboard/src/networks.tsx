@@ -1,5 +1,5 @@
 // Blocked networks: the list, adding and removing, and the links one of them uploaded.
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { ActionPanel } from './action-panel';
 import { parseHold, reasonsFor, words } from './actions';
 import { api } from './api';
@@ -28,7 +28,21 @@ export function Networks() {
 const until = (network: Network) => (network.expires_at === null ? 'permanent' : `until ${when(network.expires_at)}`);
 
 function Blocked() {
-  const list = useLoad((signal) => api.get<NetworkList>('/networks', signal));
+  // Set once a block has been asked for: a browser that sends the request again makes two,
+  // and the list, ordered by random ID, has to show both.
+  const all = useRef(false);
+  const list = useLoad(async (signal) => {
+    let page = await api.get<NetworkList>('/networks', signal);
+    while (all.current && page.next_after) {
+      const next = await api.get<NetworkList>(`/networks?after=${page.next_after}`, signal);
+      page = { networks: [...page.networks, ...next.networks], next_after: next.next_after };
+    }
+    return page;
+  });
+  const readAll = () => {
+    all.current = true;
+    return list.reload();
+  };
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Network>();
   const data = list.data;
@@ -78,8 +92,8 @@ function Blocked() {
       </Load>
       {adding && (
         <AddNetwork
-          reload={list.reload}
-          onAdded={() => void list.reload()}
+          reload={readAll}
+          onAdded={() => void readAll()}
           onClose={() => setAdding(false)}
         />
       )}
@@ -164,7 +178,7 @@ function Remove({ network, reload, onClose }: { network: Network; reload(): Prom
   return (
     <Dialog title={`Remove the block on ${visible(network.network)}`} busy={change.busy} onClose={onClose}>
       <p>
-        {words(network.reason)}, {until(network)}. Uploads from there are taken again.
+        {words(network.reason)}, {until(network)}. Uploads from there are taken again, unless another block covers them.
       </p>
       <Outcome of={change} what="removing a network block" check="Check the list and the audit log before trying again." />
       {!change.unknown && (
@@ -248,7 +262,7 @@ function Links({ id }: { id: string }) {
         </ul>
       </Load>
       {acting && (
-        <ActionPanel target={{ network: id }} onClose={() => setActing(false)} onDone={() => void links.reload()} />
+        <ActionPanel target={{ network: id, label: block.data ? visible(block.data.network) : undefined }} onClose={() => setActing(false)} onDone={() => void links.reload()} />
       )}
     </>
   );

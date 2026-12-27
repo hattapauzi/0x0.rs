@@ -6,7 +6,7 @@ import { api } from './api';
 import { offset, size } from './format';
 import { Name, narrow } from './lists';
 import { Load, useLoad, type Loaded } from './load';
-import { auditName, listReason, malwareLine, visible, when } from './names';
+import { auditName, listReason, malwareLine, visible, when, zoned } from './names';
 import { Preview } from './preview';
 import { AddNetwork } from './networks';
 import { useSession } from './session';
@@ -107,7 +107,7 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
                 <dt>Malware scan</dt>
                 <dd>{malwareLine(data)}</dd>
                 <dt>Hold</dt>
-                <dd>{data.hold_until === null ? 'None' : `Held until ${when(data.hold_until)}`}</dd>
+                <dd>{data.hold_until === null ? 'None' : `Held until ${zoned(data.hold_until)}`}</dd>
               </dl>
             </Section>
             <Restrictions list={data.restrictions} links={data.links} />

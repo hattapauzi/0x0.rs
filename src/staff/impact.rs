@@ -205,8 +205,10 @@ pub enum ActionError {
     ConsentRequired,
     /// The request or reason differs from the previewed one.
     Mismatch,
-    /// Unknown, expired, used or foreign confirmation, or the impact changed.
+    /// Expired confirmation, or the impact changed.
     Stale,
+    /// Used, unknown or foreign confirmation. A request sent twice gets this for the second.
+    Used,
     Moderation(ModerationError),
 }
 
@@ -906,6 +908,9 @@ pub async fn preview(
     })
 }
 
+/// The reason for [`ActionError::Used`]. Clients read it as "may have been applied".
+pub const CONFIRMATION_USED: &str = "confirmation was already used or is not known any more";
+
 /// The committed result of [`apply`].
 #[derive(Debug)]
 pub struct Applied {
@@ -963,7 +968,7 @@ pub async fn apply(
         .fetch_optional(&mut *tx)
         .await?;
         let Some((operation, stored_reason, hold_until, impact_hash, expires_at)) = found else {
-            return Err(ActionError::Stale);
+            return Err(ActionError::Used);
         };
         if operation != request.operation() || stored_reason != reason.as_str() {
             return Err(ActionError::Mismatch);

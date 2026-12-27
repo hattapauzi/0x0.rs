@@ -1,6 +1,6 @@
 // The rules of src/staff_tui/action.rs. The server decides; these only say what to offer.
 import type { ErrorKind } from './errors';
-import { visible, when } from './names';
+import { visible, zoned } from './names';
 import type { ApplyResult, Impact, Restriction, Role } from './types';
 
 export type Action =
@@ -22,7 +22,7 @@ export type Target =
   | { files: string[] }
   | { links: string[]; file: string }
   | { restrictions: Restriction[]; file: string; purged: boolean }
-  | { network: string };
+  | { network: string; label?: string };
 
 const FILE_ACTIONS: Action[] = ['quarantine', 'ban', 'set_hold', 'release_hold', 'purge', 'allow', 'recheck', 'review'];
 const ADMIN_ONLY: Action[] = ['purge', 'release_hold', 'recheck'];
@@ -103,6 +103,10 @@ export function seconds(action: Action): number {
 }
 
 const UNITS: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86_400 };
+// As the server: no hold or block reaches further.
+const MOST_HOLD = 3650 * 86_400;
+const TOO_LONG = { error: 'The longest is 3650 days' };
+
 const RFC3339 = /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)$/;
 
 export function parseHold(raw: string): Hold | { error: string } {
@@ -111,6 +115,7 @@ export function parseHold(raw: string): Hold | { error: string } {
   if (duration) {
     const seconds = Number(duration[1]) * UNITS[duration[2]!]!;
     if (!Number.isSafeInteger(seconds)) return { error: 'Duration is too long' };
+    if (seconds > MOST_HOLD) return TOO_LONG;
     return seconds ? { hold_seconds: seconds } : { error: 'Duration must be greater than zero' };
   }
   const time = RFC3339.exec(text);
@@ -118,7 +123,9 @@ export function parseHold(raw: string): Hold | { error: string } {
     // `Date` rolls 30 February and 24:00 over instead of refusing them.
     const written = `${time[1]}T${time[2]}`;
     const read = new Date(`${written}Z`);
-    if (!Number.isNaN(read.getTime()) && read.toISOString().startsWith(written)) return { hold_until: text };
+    if (!Number.isNaN(read.getTime()) && read.toISOString().startsWith(written)) {
+      return Date.parse(text) > Date.now() + MOST_HOLD * 1000 ? TOO_LONG : { hold_until: text };
+    }
   }
   return { error: 'Enter a duration such as 3600, 24h or 7d, or a time such as 2027-01-01T00:00:00Z' };
 }
@@ -184,17 +191,21 @@ const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 /** Names a change, for the notice after its session has ended: IDs, never names. */
 export function describe(action: Action, target: Target): string {
   let what: string;
-  if ('network' in target) what = 'the links of a network';
+  if ('network' in target) what = `the links of network block ${target.network}`;
   else if ('links' in target) what = `${count(target.links.length, 'link')} of file ${target.file}`;
   else if ('restrictions' in target) what = `${count(target.restrictions.length, 'block')} of file ${target.file}`;
   else what = target.files.length === 1 ? `file ${target.files[0]}` : count(target.files.length, 'file');
   return `${LABELS[action]}: ${what}`;
 }
 
+// The server's words. A request that was sent twice, as a browser does after a cut connection,
+// gets them for the second: the first may well have been applied.
+const USED = 'confirmation was already used or is not known any more';
+
 /** What a refused or lost apply means. `again`: not applied, and how things stand has to be shown anew. */
-export function afterApply(action: Action, kind: ErrorKind): 'unknown' | 'again' | 'refused' {
+export function afterApply(action: Action, kind: ErrorKind, reason?: string): 'unknown' | 'again' | 'refused' {
   // A purge's block is recorded before the bytes are deleted, so its 409 can follow the block.
-  if (kind === 'unknown' || (kind === 'conflict' && action === 'purge')) return 'unknown';
+  if (kind === 'unknown' || (kind === 'conflict' && (action === 'purge' || reason === USED))) return 'unknown';
   return kind === 'conflict' ? 'again' : 'refused';
 }
 
@@ -225,7 +236,7 @@ const UPLOADS: Record<string, string> = {
 };
 
 /** The server's answer about what an action would do, in sentences. */
-export function impactLines(target: Target, impact: Impact): string[] {
+export function impactLines(target: Target, impact: Impact, action?: Action): string[] {
   const { affected, deadlines } = impact;
   const noun = 'restrictions' in target ? 'block' : impact.scope === 'link' ? 'link' : 'file';
   const said = (from: Record<string, string>, code: string) => from[code] ?? words(code);
@@ -245,18 +256,25 @@ export function impactLines(target: Target, impact: Impact): string[] {
     impact.rename_bypass && 'The same file can still be uploaded under another name.',
     ...impact.irreversible.map((code) => said(NOTES, code)),
     said(UPLOADS, impact.future_uploads),
-    deadlines.hold_until !== null && `New hold until ${when(deadlines.hold_until)}.`,
+    // A fixed rule of the server for every block by staff, which its answer does not mention.
+    (action === 'quarantine' || action === 'ban') &&
+      'Any earlier NSFW allowance and reviewed mark are withdrawn. Restoring the block does not bring them back.',
+    deadlines.hold_until !== null && `Requested hold until ${zoned(deadlines.hold_until)}.`,
     latest !== undefined &&
       (deadlines.content.length === 1
-        ? `Held now until ${when(latest)}.`
-        : `${held.length} of these files are held now, the latest until ${when(latest)}.`),
+        ? `Held now until ${zoned(latest)}.`
+        : `${held.length} of these files are held now, the latest until ${zoned(latest)}.`),
+    deadlines.hold_until !== null && latest !== undefined && 'A shorter hold does not shorten the present one.',
   ].filter((line): line is string => typeof line === 'string');
 }
+
+export const PURGE_PENDING =
+  'The purge is pending: it completes once every stored copy is confirmed gone, 15 minutes after it started at the earliest.';
 
 /** What to say once the server has said that it was done. `files`: how many, where no one file is meant. */
 export function doneLine(action: Action, { results, purge_status }: ApplyResult, files?: number): string {
   let line = files === undefined ? `${LABELS[action]}: done.` : `${LABELS[action]}: ${count(files, 'file')}. Done.`;
-  if (purge_status === 'pending') line += ' The stored file is not fully deleted yet: the purge is pending.';
+  if (purge_status === 'pending') line += ` ${PURGE_PENDING}`;
   if ((action === 'allow' || action === 'restore') && results.some((r) => r.digest_blocked)) {
     line += ' Another block still applies.';
   }

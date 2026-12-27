@@ -1,6 +1,6 @@
 // Service tokens, for administrators: issue, list, revoke. A new secret is shown once and lives
 // only in the state of the panel that shows it.
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { ApiError, api } from './api';
 import { Outcome, useChange } from './change';
 import { Dialog } from './dialog';
@@ -10,7 +10,18 @@ import './rows.css';
 import type { IssuedToken, Token, TokenList } from './types';
 
 export function Tokens() {
-  const list = useLoad((signal) => api.get<TokenList>('/tokens', signal));
+  // Set once a token has been asked for: a browser that sends the request again makes two,
+  // and the list, ordered by random ID, has to show both.
+  const all = useRef(false);
+  const list = useLoad(async (signal) => {
+    let page = await api.get<TokenList>('/tokens', signal);
+    while (all.current && page.next_after) {
+      const next = await api.get<TokenList>(`/tokens?after=${page.next_after}`, signal);
+      page = { tokens: [...page.tokens, ...next.tokens], next_after: next.next_after };
+    }
+    return page;
+  });
+  const [issued, setIssued] = useState<string>();
   const [issuing, setIssuing] = useState(false);
   const [revoking, setRevoking] = useState<Token>();
   const data = list.data;
@@ -39,6 +50,7 @@ export function Tokens() {
                 <span className="soft">
                   {visible(token.scope)}, created {when(token.created_at)},{' '}
                   {token.revoked_at ? `revoked ${when(token.revoked_at)}` : 'active'}
+                  {token.id === issued && ', just issued'}
                 </span>
               </span>
               {!token.revoked_at && (
@@ -55,7 +67,16 @@ export function Tokens() {
           </button>
         )}
       </Load>
-      {issuing && <Issue reload={list.reload} onClose={() => setIssuing(false)} />}
+      {issuing && (
+        <Issue
+          reload={() => {
+            all.current = true;
+            return list.reload();
+          }}
+          onIssued={setIssued}
+          onClose={() => setIssuing(false)}
+        />
+      )}
       {revoking && <Revoke token={revoking} reload={list.reload} onClose={() => setRevoking(undefined)} />}
     </>
   );
@@ -66,7 +87,7 @@ interface Props {
   onClose(): void;
 }
 
-function Issue({ reload, onClose }: Props) {
+function Issue({ reload, onIssued, onClose }: Props & { onIssued(id: string): void }) {
   const change = useChange(reload);
   const [issued, setIssued] = useState<{ name: string; token: string }>();
   const [copied, setCopied] = useState<string>();
@@ -81,6 +102,7 @@ function Issue({ reload, onClose }: Props) {
     });
     if (!done) return;
     setIssued({ name: done.answer.name, token: done.answer.token });
+    onIssued(done.answer.id);
     void reload();
   }
 

@@ -1,6 +1,6 @@
 // Staff accounts, for administrators: create, enable or disable, change role, set a password.
 import { useState, type FormEvent } from 'react';
-import { api, expire } from './api';
+import { ApiError, api, expire } from './api';
 import { Outcome, useChange } from './change';
 import { Dialog } from './dialog';
 import { Load, useLoad } from './load';
@@ -105,7 +105,15 @@ function Create({ reload, onClose }: Props) {
     const password = passwordOf(form, setDiffer);
     if (password === null) return;
     const body = { name: String(form.get('name')).trim(), role: String(form.get('role')), password };
-    if (!(await change.send('creating an account', () => api.change('POST', '/accounts', body)))) return;
+    const create = () =>
+      api.change('POST', '/accounts', body).catch((error: ApiError) => {
+        // A browser sends a POST again after a cut connection, and the second meets the first's account.
+        if (error.reason === 'account already exists') {
+          error.message = 'An account with this name exists already, possibly from this attempt. Check the list.';
+        }
+        throw error;
+      });
+    if (!(await change.send('creating an account', create))) return;
     void reload();
     onClose();
   }

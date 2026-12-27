@@ -32,10 +32,15 @@ export function nameParts(name: string): [start: string, ending: string] {
 }
 
 /** An RFC 3339 time in the reader's time zone. */
-export function when(at: string): string {
+export const when = (at: string) => time(at, 'short');
+
+/** With seconds and the name of the zone. */
+export const zoned = (at: string) => time(at, 'long');
+
+function time(at: string, timeStyle: 'short' | 'long'): string {
   const date = new Date(at);
   if (Number.isNaN(date.getTime())) return visible(at);
-  return new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+  return new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle }).format(date);
 }
 
 const FAILURES: Record<string, string> = {

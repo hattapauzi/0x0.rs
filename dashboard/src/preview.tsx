@@ -107,7 +107,7 @@ function Pictures({ pictures, complete }: { pictures: PreviewPicture[]; complete
       {!complete && <p>The preview is incomplete: not every picture could be made.</p>}
       {/* The stage is never lower than the button it replaces, so that a second click lands on it. */}
       <div className={clear ? 'shot' : 'shot blurred'}>
-        <Picture key={at} picture={pictures[at]!} label={`Preview picture${clear ? '' : ', blurred'}`} />
+        <Picture key={at} picture={pictures[at]!} clear={clear} />
       </div>
       {text && <p role="status">{text}</p>}
       <div className="controls">
@@ -131,7 +131,7 @@ function Pictures({ pictures, complete }: { pictures: PreviewPicture[]; complete
 }
 
 // The blur is on the stage before this gets its address, so no frame shows it clear.
-function Picture({ picture, label }: { picture: PreviewPicture; label: string }) {
+function Picture({ picture, clear }: { picture: PreviewPicture; clear: boolean }) {
   const image = useRef<HTMLImageElement>(null);
   useLayoutEffect(() => {
     const address = URL.createObjectURL(new Blob([bytes(picture.jpeg)], { type: 'image/jpeg' }));
@@ -139,5 +139,15 @@ function Picture({ picture, label }: { picture: PreviewPicture; label: string })
     return () => URL.revokeObjectURL(address);
   }, [picture]);
   // At most twice its size, and narrower where the screen is.
-  return <img ref={image} width={2 * picture.width} height={2 * picture.height} alt={label} draggable={false} />;
+  return (
+    <img
+      ref={image}
+      width={2 * picture.width}
+      height={2 * picture.height}
+      alt={`Preview picture${clear ? '' : ', blurred'}`}
+      draggable={false}
+      // Set here too: without the stylesheet the picture must not show clear under this label.
+      style={clear ? undefined : { filter: 'blur(28px)', pointerEvents: 'none' }}
+    />
+  );
 }

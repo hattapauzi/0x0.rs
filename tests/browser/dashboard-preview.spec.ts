@@ -405,3 +405,18 @@ test('signing out aborts the request, and nothing of it is there after signing i
   await open(page, 'picture');
   await expect(picture(page)).toHaveCount(0);
 });
+
+test('without its stylesheet a picture is still blurred', async ({ page }) => {
+  await page.route('**/*.css', (route) => route.abort());
+  await page.goto(server.origin);
+  await page.getByLabel('Name').fill(server.admin.name);
+  await page.getByLabel('Password').fill(server.admin.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'Review' })).toBeVisible();
+  await page.goto(`${server.origin}/files/${files.other}`);
+  await show(page).click();
+  await expect(picture(page)).toBeVisible();
+  expect(await filterOf(page)).toBe('blur(28px)');
+  await button(page, 'Remove blur').click();
+  expect(await filterOf(page)).toBe('none');
+});
