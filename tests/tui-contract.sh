@@ -304,7 +304,8 @@ sh -c 'echo \$\$ >"\$0"; exec "\$@"' '$tmp/pid' '$bin' staff --login "\$1" tui 2
 echo \$? >'$tmp/rc'
 stty -g >'$tmp/stty.after' 2>/dev/null
 echo "PANE DONE"
-exec sleep 3600
+# Holds the screen for the checks; a closed terminal has nothing to hold and would leave it behind.
+[ -t 0 ] && exec sleep 3600
 PANE
 
 expect() { # text that must appear on the screen
