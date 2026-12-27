@@ -302,10 +302,14 @@ fn extract_fetch_bearer(headers: &HeaderMap) -> Result<Option<String>, UploadErr
 }
 
 async fn verify_fetch_token(state: &PublicState, bearer: &str) -> Result<Uuid, UploadError> {
-    state.staff.verify_fetch(bearer).await.map_err(|err| match err {
-        StaffError::Unavailable => UploadError::Unavailable,
-        _ => UploadError::Unauthorized,
-    })
+    state
+        .staff
+        .verify_fetch(bearer)
+        .await
+        .map_err(|err| match err {
+            StaffError::Unavailable => UploadError::Unavailable,
+            _ => UploadError::Unauthorized,
+        })
 }
 
 fn map_fetch_error(err: FetchError) -> UploadError {

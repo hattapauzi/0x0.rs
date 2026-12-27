@@ -2202,35 +2202,27 @@ mod tests {
         assert_eq!(defaults.access.upload_seconds, 900);
         assert_eq!(defaults.access.upload_idle_seconds, 30);
 
-        let min = load(
-            &path,
-            &["check"],
-            |key| match key {
-                "SERVER_DRAIN_SECONDS" => Some("10".into()),
-                "SCAN_WAIT_SECONDS" => Some("30".into()),
-                "SCAN_UPLOADS" => Some("1".into()),
-                "ACCESS_UPLOAD_SECONDS" => Some("60".into()),
-                "ACCESS_UPLOAD_IDLE_SECONDS" => Some("5".into()),
-                _ => fixture_database(key),
-            },
-        )
+        let min = load(&path, &["check"], |key| match key {
+            "SERVER_DRAIN_SECONDS" => Some("10".into()),
+            "SCAN_WAIT_SECONDS" => Some("30".into()),
+            "SCAN_UPLOADS" => Some("1".into()),
+            "ACCESS_UPLOAD_SECONDS" => Some("60".into()),
+            "ACCESS_UPLOAD_IDLE_SECONDS" => Some("5".into()),
+            _ => fixture_database(key),
+        })
         .unwrap();
         assert_eq!(min.server_drain, Duration::from_secs(10));
         assert_eq!(min.scan_wait, Duration::from_secs(30));
         assert_eq!(min.scan_uploads, 1);
 
-        let max = load(
-            &path,
-            &["check"],
-            |key| match key {
-                "SERVER_DRAIN_SECONDS" => Some("3600".into()),
-                "SCAN_WAIT_SECONDS" => Some("3600".into()),
-                "SCAN_UPLOADS" => Some("16".into()),
-                "ACCESS_UPLOAD_SECONDS" => Some("86400".into()),
-                "ACCESS_UPLOAD_IDLE_SECONDS" => Some("600".into()),
-                _ => fixture_database(key),
-            },
-        )
+        let max = load(&path, &["check"], |key| match key {
+            "SERVER_DRAIN_SECONDS" => Some("3600".into()),
+            "SCAN_WAIT_SECONDS" => Some("3600".into()),
+            "SCAN_UPLOADS" => Some("16".into()),
+            "ACCESS_UPLOAD_SECONDS" => Some("86400".into()),
+            "ACCESS_UPLOAD_IDLE_SECONDS" => Some("600".into()),
+            _ => fixture_database(key),
+        })
         .unwrap();
         assert_eq!(max.server_drain, Duration::from_secs(3600));
         assert_eq!(max.scan_wait, Duration::from_secs(3600));
@@ -2323,10 +2315,7 @@ mod tests {
             _ => fixture_database(key),
         })
         .unwrap();
-        assert_eq!(
-            from_env.metrics_token.as_ref().unwrap().expose(),
-            valid32
-        );
+        assert_eq!(from_env.metrics_token.as_ref().unwrap().expose(), valid32);
         let dbg = format!("{from_env:?}");
         assert!(!dbg.contains(&valid32));
         assert!(dbg.contains("[REDACTED]"));
@@ -2340,10 +2329,7 @@ mod tests {
             _ => fixture_database(key),
         })
         .unwrap();
-        assert_eq!(
-            from_file.metrics_token.as_ref().unwrap().expose(),
-            valid256
-        );
+        assert_eq!(from_file.metrics_token.as_ref().unwrap().expose(), valid256);
         assert!(
             load(&path, &["check"], |key| match key {
                 "METRICS_TOKEN" => Some(valid32.clone()),

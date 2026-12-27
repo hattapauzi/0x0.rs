@@ -163,7 +163,10 @@ pub async fn fetch_to_catalog(
         let idle_budget = options.idle_timeout.min(remaining);
 
         let resolver = PinnedResolver {
-            expected_host: host.trim_start_matches('[').trim_end_matches(']').to_owned(),
+            expected_host: host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned(),
             addrs: checked_addrs.clone(),
         };
         let client = reqwest::Client::builder()
@@ -216,8 +219,7 @@ pub async fn fetch_to_catalog(
             if redirects >= options.max_redirects {
                 return Err(FetchError::BadGateway);
             }
-            let loc = single_header_str(resp.headers(), LOCATION)
-                .ok_or(FetchError::BadGateway)?;
+            let loc = single_header_str(resp.headers(), LOCATION).ok_or(FetchError::BadGateway)?;
             let next_url = url.join(loc).map_err(|_| FetchError::BadGateway)?;
             redirects += 1;
             prev_was_https = was_https;
@@ -305,7 +307,10 @@ pub async fn fetch_to_catalog(
     }
 }
 
-fn single_header_str(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<&str> {
+fn single_header_str(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<&str> {
     let mut vals = headers.get_all(name).iter();
     let val = vals.next()?;
     if vals.next().is_some() {
@@ -499,9 +504,9 @@ mod tests {
 
     async fn spawn_raw_server(
         handler: impl Fn(tokio::net::TcpStream) -> futures_util::future::BoxFuture<'static, ()>
-            + Send
-            + Sync
-            + 'static,
+        + Send
+        + Sync
+        + 'static,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -584,7 +589,10 @@ mod tests {
         assert_eq!(filename.as_deref(), Some(b"report 1.pdf".as_slice()));
 
         let first_req = saw_headers.lock().unwrap().to_ascii_lowercase();
-        assert!(first_req.contains("accept-encoding: identity"), "{first_req}");
+        assert!(
+            first_req.contains("accept-encoding: identity"),
+            "{first_req}"
+        );
         assert!(
             first_req.contains(&format!("user-agent: 0x0/{}", env!("CARGO_PKG_VERSION"))),
             "{first_req}"
@@ -678,10 +686,7 @@ mod tests {
     async fn mixed_dns_and_rebinding_are_prevented(pool: PgPool) {
         // Mixed answers: one public + one private -> refused.
         let policy = DestinationPolicy::new(vec![80], vec![], "https://files.example.test", None);
-        let mixed = [
-            "8.8.8.8".parse().unwrap(),
-            "10.0.0.1".parse().unwrap(),
-        ];
+        let mixed = ["8.8.8.8".parse().unwrap(), "10.0.0.1".parse().unwrap()];
         let extra = std::collections::HashSet::new();
         assert!(!mixed.iter().all(|ip| policy.allow_ip(*ip, &extra)));
 
@@ -710,7 +715,12 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(resolved, vec![addr]);
-        assert!(resolver.resolve("other.example".parse().unwrap()).await.is_err());
+        assert!(
+            resolver
+                .resolve("other.example".parse().unwrap())
+                .await
+                .is_err()
+        );
 
         let (_dir, catalog) = test_catalog(&pool);
         let limiter = Limiter::new(pool, LimitConfig::default());

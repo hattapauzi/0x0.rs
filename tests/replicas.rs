@@ -264,7 +264,10 @@ async fn two_replicas_share_starts_bytes_and_concurrent_limits(pool: PgPool) {
     let (st_b1, _, _) = post_multipart_raw(a.public, "b1.txt", &big_a, &[]).await;
     assert_eq!(st_b1, 200);
     let (st_b2, _, _) = post_multipart_raw(b.public, "b2.txt", &big_b, &[]).await;
-    assert_eq!(st_b2, 429, "second upload pushes shared hourly bytes over 2 MiB");
+    assert_eq!(
+        st_b2, 429,
+        "second upload pushes shared hourly bytes over 2 MiB"
+    );
 }
 
 #[sqlx::test]
@@ -291,12 +294,11 @@ async fn same_file_through_two_replicas_stores_and_scans_once(pool: PgPool) {
         1,
         "identical bytes uploaded concurrently must only be scanned once"
     );
-    let stored: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM fhost.generations WHERE state = 'present'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fhost.generations WHERE state = 'present'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(stored, 1);
 }
 
@@ -312,20 +314,21 @@ async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool:
     let dl_path = format!("/download/{}{}", link.id, link.extension);
 
     let scratch = site.dir.path().join("scratch");
-    let mut a = replica_with_settings(
-        &site,
-        &scratch,
-        &[("SERVER_DRAIN_SECONDS", "30")],
-    )
-    .await;
+    let mut a = replica_with_settings(&site, &scratch, &[("SERVER_DRAIN_SECONDS", "30")]).await;
     let b = replica_with_settings(&site, &scratch, &[]).await;
 
     // 1. Slow download that reads only the first 64 bytes and pauses.
     let mut dl_stream = TcpStream::connect(a.public).await.unwrap();
-    let dl_req = format!("GET {dl_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.public);
+    let dl_req = format!(
+        "GET {dl_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        a.public
+    );
     dl_stream.write_all(dl_req.as_bytes()).await.unwrap();
     let mut chunk = [0u8; 64];
-    let n = timeout(WAIT, dl_stream.read(&mut chunk)).await.unwrap().unwrap();
+    let n = timeout(WAIT, dl_stream.read(&mut chunk))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(n > 0);
 
     // 2. Running upload on replica A.
@@ -448,7 +451,8 @@ async fn sigterm_cutoff_releases_scan_lease_for_sibling_and_exits_nonzero(pool: 
 
     let payload = b"cut-off-scan-payload";
     let up_addr = a.public;
-    let up_task = tokio::spawn(async move { post_multipart_raw(up_addr, "cut.txt", payload, &[]).await });
+    let up_task =
+        tokio::spawn(async move { post_multipart_raw(up_addr, "cut.txt", payload, &[]).await });
 
     // Wait until clamd receives the scan stream.
     timeout(WAIT, async {
@@ -486,7 +490,9 @@ async fn sigterm_cutoff_releases_scan_lease_for_sibling_and_exits_nonzero(pool: 
 }
 
 #[sqlx::test]
-async fn sigkill_during_upload_leaves_returned_links_intact_and_clears_expired_leases(pool: PgPool) {
+async fn sigkill_during_upload_leaves_returned_links_intact_and_clears_expired_leases(
+    pool: PgPool,
+) {
     let site = Site::new(&pool).await;
     let scratch = site.dir.path().join("scratch");
     let b = replica_with_settings(&site, &scratch, &[]).await;
@@ -509,10 +515,12 @@ async fn sigkill_during_upload_leaves_returned_links_intact_and_clears_expired_l
     assert_eq!(dl_body.as_bytes(), expected);
 
     // Expire the orphaned lease from a1 and verify nothing stays stuck.
-    sqlx::query("UPDATE fhost.rate_leases SET expires_at = clock_timestamp() - interval '1 second'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE fhost.rate_leases SET expires_at = clock_timestamp() - interval '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let (after_st, _, _) = post_multipart_raw(b.public, "fresh.txt", b"fresh", &[]).await;
     assert_eq!(after_st, 200);
 
@@ -547,12 +555,10 @@ async fn sigkill_during_upload_leaves_returned_links_intact_and_clears_expired_l
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(
-        "UPDATE fhost.scans SET lease_until = clock_timestamp() - interval '1 second'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE fhost.scans SET lease_until = clock_timestamp() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let fast_clamd = MockClamd::start(Duration::ZERO, None);
     let b_scan = replica_with_settings(
@@ -586,9 +592,10 @@ async fn busy_scan_slots_wait_and_return_503_without_publishing(pool: PgPool) {
     .await;
 
     let addr = a.public;
-    let first = tokio::spawn(async move {
-        post_multipart_raw(addr, "one.txt", b"scan-slot-holder", &[]).await
-    });
+    let first =
+        tokio::spawn(
+            async move { post_multipart_raw(addr, "one.txt", b"scan-slot-holder", &[]).await },
+        );
     timeout(WAIT, async {
         while clamd.scan_calls.load(Ordering::SeqCst) == 0 {
             sleep(Duration::from_millis(20)).await;
@@ -600,13 +607,19 @@ async fn busy_scan_slots_wait_and_return_503_without_publishing(pool: PgPool) {
     // Second upload waits for the single scan slot and eventually gets 503 with Retry-After.
     let (st2, head2, body2) = post_multipart_raw(addr, "two.txt", b"waiting-for-slot", &[]).await;
     assert_eq!(st2, 503, "{body2}");
-    assert!(head2.to_ascii_lowercase().contains("retry-after:"), "{head2}");
+    assert!(
+        head2.to_ascii_lowercase().contains("retry-after:"),
+        "{head2}"
+    );
 
     let published_any: i64 = sqlx::query_scalar("SELECT count(*) FROM fhost.links")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(published_any, 0, "unscanned uploads must never be published");
+    assert_eq!(
+        published_any, 0,
+        "unscanned uploads must never be published"
+    );
 
     release_scan.notify_waiters();
     let (st1, _, _) = first.await.unwrap();
@@ -643,7 +656,14 @@ async fn revocation_and_blocks_propagate_across_replicas(pool: PgPool) {
     let admin = login(a.admin, "admin").await;
 
     // 1. Issue then revoke a fetch token via A; verify B's Staff::verify_fetch refuses it.
-    let (st, tok) = send(a.admin, &admin, "POST", "/api/v1/tokens", &json!({ "name": "ci" })).await;
+    let (st, tok) = send(
+        a.admin,
+        &admin,
+        "POST",
+        "/api/v1/tokens",
+        &json!({ "name": "ci" }),
+    )
+    .await;
     assert_eq!(st, 201, "{tok}");
     let token_id = tok["id"].as_str().unwrap();
     let token_secret = tok["token"].as_str().unwrap();
@@ -670,11 +690,23 @@ async fn revocation_and_blocks_propagate_across_replicas(pool: PgPool) {
     let impact = previewed(a.admin, &admin, &action).await;
     let (ban_st, _) = apply(a.admin, &admin, &action, "abuse", &impact, false).await;
     assert_eq!(ban_st, 200);
-    let (dl_st, _) = raw(b.public, "GET", &format!("/download/{}{}", link.id, link.extension), &[], "").await;
+    let (dl_st, _) = raw(
+        b.public,
+        "GET",
+        &format!("/download/{}{}", link.id, link.extension),
+        &[],
+        "",
+    )
+    .await;
     assert_eq!(dl_st, 451);
 
     // 3. Block a client network via A; verify B with trusted proxy refuses that client IP.
-    let b_proxy = replica_with_settings(&site, &scratch, &[("ACCESS_TRUSTED_PROXIES", "127.0.0.0/8")]).await;
+    let b_proxy = replica_with_settings(
+        &site,
+        &scratch,
+        &[("ACCESS_TRUSTED_PROXIES", "127.0.0.0/8")],
+    )
+    .await;
     let (net_st, _) = send(
         a.admin,
         &admin,

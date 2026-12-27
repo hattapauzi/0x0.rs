@@ -268,7 +268,8 @@ impl AccessSettings {
                 "access: upload_seconds must be between 60 and 86400",
             ));
         }
-        if !(MIN_UPLOAD_IDLE_SECONDS..=MAX_UPLOAD_IDLE_SECONDS).contains(&self.upload_idle_seconds) {
+        if !(MIN_UPLOAD_IDLE_SECONDS..=MAX_UPLOAD_IDLE_SECONDS).contains(&self.upload_idle_seconds)
+        {
             return Err(ConfigError(
                 "access: upload_idle_seconds must be between 5 and 600",
             ));

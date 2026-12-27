@@ -43,11 +43,7 @@ impl Drop for MetricsReplica {
     }
 }
 
-async fn spawn_server(
-    site: &Site,
-    envs: &[(&str, &str)],
-    capture_stderr: bool,
-) -> MetricsReplica {
+async fn spawn_server(site: &Site, envs: &[(&str, &str)], capture_stderr: bool) -> MetricsReplica {
     let (public, admin) = server_addrs();
     let stderr = if capture_stderr {
         Stdio::piped()
@@ -120,8 +116,10 @@ async fn http_post_upload(
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     match filename {
         Some(f) => body.extend_from_slice(
-            format!("Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{f}\"\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{f}\"\r\n\r\n"
+            )
+            .as_bytes(),
         ),
         None => body.extend_from_slice(
             format!("Content-Disposition: form-data; name=\"{field_name}\"\r\n\r\n").as_bytes(),
@@ -173,27 +171,46 @@ fn assert_valid_prometheus(body: &str) {
         if let Some(rest) = line.strip_prefix("# ") {
             if let Some(help) = rest.strip_prefix("HELP ") {
                 let (name, doc) = help.split_once(' ').expect("HELP must have description");
-                assert!(valid_metric_name(name), "line {lineno}: invalid HELP name {name}");
+                assert!(
+                    valid_metric_name(name),
+                    "line {lineno}: invalid HELP name {name}"
+                );
                 assert!(!doc.is_empty(), "line {lineno}: empty HELP doc");
-                assert!(help_seen.insert(name.to_owned()), "line {lineno}: duplicate HELP {name}");
+                assert!(
+                    help_seen.insert(name.to_owned()),
+                    "line {lineno}: duplicate HELP {name}"
+                );
                 continue;
             }
             if let Some(ty) = rest.strip_prefix("TYPE ") {
                 let (name, kind) = ty.split_once(' ').expect("TYPE must have type");
-                assert!(valid_metric_name(name), "line {lineno}: invalid TYPE name {name}");
                 assert!(
-                    matches!(kind, "counter" | "gauge" | "histogram" | "summary" | "untyped"),
+                    valid_metric_name(name),
+                    "line {lineno}: invalid TYPE name {name}"
+                );
+                assert!(
+                    matches!(
+                        kind,
+                        "counter" | "gauge" | "histogram" | "summary" | "untyped"
+                    ),
                     "line {lineno}: invalid TYPE {kind}"
                 );
-                assert!(types.insert(name.to_owned(), kind.to_owned()).is_none(), "duplicate TYPE {name}");
+                assert!(
+                    types.insert(name.to_owned(), kind.to_owned()).is_none(),
+                    "duplicate TYPE {name}"
+                );
                 continue;
             }
             panic!("line {lineno}: unexpected comment {line}");
         }
 
         sample_count += 1;
-        let (metric_part, val_str) = line.rsplit_once(' ').expect("sample must have space + value");
-        let val: f64 = val_str.parse().unwrap_or_else(|_| panic!("line {lineno}: bad value {val_str}"));
+        let (metric_part, val_str) = line
+            .rsplit_once(' ')
+            .expect("sample must have space + value");
+        let val: f64 = val_str
+            .parse()
+            .unwrap_or_else(|_| panic!("line {lineno}: bad value {val_str}"));
         assert!(val.is_finite(), "line {lineno}: non-finite value {val_str}");
 
         let (name, labels) = match metric_part.split_once('{') {
@@ -203,11 +220,21 @@ fn assert_valid_prometheus(body: &str) {
             }
             None => (metric_part, Vec::new()),
         };
-        assert!(valid_metric_name(name), "line {lineno}: invalid metric name {name}");
-        assert!(name.starts_with("zero_host_"), "line {lineno}: missing zero_host_ prefix: {name}");
+        assert!(
+            valid_metric_name(name),
+            "line {lineno}: invalid metric name {name}"
+        );
+        assert!(
+            name.starts_with("zero_host_"),
+            "line {lineno}: missing zero_host_ prefix: {name}"
+        );
 
         let base = if let Some(b) = name.strip_suffix("_bucket") {
-            assert_eq!(types.get(b).map(String::as_str), Some("histogram"), "line {lineno}");
+            assert_eq!(
+                types.get(b).map(String::as_str),
+                Some("histogram"),
+                "line {lineno}"
+            );
             let source = labels
                 .iter()
                 .find(|(k, _)| k == "source")
@@ -229,7 +256,11 @@ fn assert_valid_prometheus(body: &str) {
                 .push((le, val as u64));
             continue;
         } else if let Some(b) = name.strip_suffix("_count") {
-            assert_eq!(types.get(b).map(String::as_str), Some("histogram"), "line {lineno}");
+            assert_eq!(
+                types.get(b).map(String::as_str),
+                Some("histogram"),
+                "line {lineno}"
+            );
             let source = labels
                 .iter()
                 .find(|(k, _)| k == "source")
@@ -238,7 +269,11 @@ fn assert_valid_prometheus(body: &str) {
             hist_counts.insert((b.to_owned(), source), val as u64);
             continue;
         } else if let Some(b) = name.strip_suffix("_sum") {
-            assert_eq!(types.get(b).map(String::as_str), Some("histogram"), "line {lineno}");
+            assert_eq!(
+                types.get(b).map(String::as_str),
+                Some("histogram"),
+                "line {lineno}"
+            );
             let source = labels
                 .iter()
                 .find(|(k, _)| k == "source")
@@ -249,18 +284,29 @@ fn assert_valid_prometheus(body: &str) {
         } else {
             name
         };
-        assert!(types.contains_key(base), "line {lineno}: missing TYPE for {base}");
+        assert!(
+            types.contains_key(base),
+            "line {lineno}: missing TYPE for {base}"
+        );
     }
 
     assert!(sample_count > 10, "expected metrics samples");
     for (key, buckets) in &hist_buckets {
         assert!(!buckets.is_empty());
-        assert_eq!(buckets.last().unwrap().0, f64::INFINITY, "missing +Inf bucket for {key:?}");
+        assert_eq!(
+            buckets.last().unwrap().0,
+            f64::INFINITY,
+            "missing +Inf bucket for {key:?}"
+        );
         for w in buckets.windows(2) {
             assert!(w[0].0 < w[1].0, "buckets not ordered for {key:?}");
             assert!(w[0].1 <= w[1].1, "cumulative counts decreased for {key:?}");
         }
-        assert_eq!(Some(&buckets.last().unwrap().1), hist_counts.get(key), "count mismatch for {key:?}");
+        assert_eq!(
+            Some(&buckets.last().unwrap().1),
+            hist_counts.get(key),
+            "count mismatch for {key:?}"
+        );
         assert!(hist_sums.contains_key(key), "missing _sum for {key:?}");
     }
 }
@@ -288,7 +334,10 @@ fn parse_labels(inner: &str, lineno: usize) -> Vec<(String, String)> {
             "line {lineno}: bad label key {key}"
         );
         i += eq + 1;
-        assert_eq!(bytes[i], b'"', "line {lineno}: label value must start with quote");
+        assert_eq!(
+            bytes[i], b'"',
+            "line {lineno}: label value must start with quote"
+        );
         i += 1;
         let mut val = String::new();
         while i < bytes.len() {
@@ -307,7 +356,10 @@ fn parse_labels(inner: &str, lineno: usize) -> Vec<(String, String)> {
         }
         out.push((key.to_owned(), val));
         if i < bytes.len() {
-            assert_eq!(bytes[i], b',', "line {lineno}: expected comma between labels");
+            assert_eq!(
+                bytes[i], b',',
+                "line {lineno}: expected comma between labels"
+            );
             i += 1;
         }
     }
@@ -332,7 +384,12 @@ async fn metrics_access_control_format_and_drain_state(pool: PgPool) {
     assert_eq!(st_pub, 404);
 
     let (st_missing, _, _) = http_get(replica.admin, "/metrics", None).await;
-    let (st_wrong, _, _) = http_get(replica.admin, "/metrics", Some("wrong-token-value-123456789012")).await;
+    let (st_wrong, _, _) = http_get(
+        replica.admin,
+        "/metrics",
+        Some("wrong-token-value-123456789012"),
+    )
+    .await;
     assert_eq!(st_missing, 401);
     assert_eq!(st_wrong, 401);
 
@@ -347,7 +404,10 @@ async fn metrics_access_control_format_and_drain_state(pool: PgPool) {
     assert!(body.contains("zero_host_stopping 0\n"), "{body}");
     assert!(body.contains("zero_host_shared_up 1\n"), "{body}");
     assert!(body.contains("zero_host_shared_stored_files "), "{body}");
-    assert!(body.contains("zero_host_shared_component_up{component=\"database\"} 1\n"), "{body}");
+    assert!(
+        body.contains("zero_host_shared_component_up{component=\"database\"} 1\n"),
+        "{body}"
+    );
 
     // 3. During shutdown drain, `/metrics` keeps answering 200 with zero_host_stopping 1.
     // Open a slow download connection on public port so shutdown stays in drain momentarily,
@@ -374,7 +434,10 @@ async fn metrics_access_control_format_and_drain_state(pool: PgPool) {
     let (st_draining, _, draining_body) =
         http_get(replica.admin, "/metrics", Some(METRICS_TOKEN)).await;
     assert_eq!(st_draining, 200);
-    assert!(draining_body.contains("zero_host_stopping 1\n"), "{draining_body}");
+    assert!(
+        draining_body.contains("zero_host_stopping 1\n"),
+        "{draining_body}"
+    );
     drop(upload_conn);
 }
 
@@ -382,10 +445,8 @@ async fn metrics_access_control_format_and_drain_state(pool: PgPool) {
 async fn metrics_and_logs_never_leak_filenames_urls_tokens_or_ips(pool: PgPool) {
     let site = Site::new(&pool).await;
     let staff = Staff::new(pool.clone());
-    let limiter = zero_host::limits::Limiter::new(
-        pool.clone(),
-        zero_host::limits::LimitConfig::default(),
-    );
+    let limiter =
+        zero_host::limits::Limiter::new(pool.clone(), zero_host::limits::LimitConfig::default());
     let login = staff
         .login(
             &limiter,
@@ -446,7 +507,8 @@ async fn metrics_and_logs_never_leak_filenames_urls_tokens_or_ips(pool: PgPool) 
     assert_valid_prometheus(&metrics_body);
     assert!(metrics_body.contains("zero_host_uploads_total{source=\"file\",outcome=\"ok\"} 1\n"));
     assert!(
-        metrics_body.contains("zero_host_uploads_total{source=\"url\",outcome=\"url_not_allowed\"} 1\n"),
+        metrics_body
+            .contains("zero_host_uploads_total{source=\"url\",outcome=\"url_not_allowed\"} 1\n"),
         "{metrics_body}"
     );
     assert!(metrics_body.contains("zero_host_upload_bytes_total{source=\"file\"} 19\n"));
@@ -456,8 +518,17 @@ async fn metrics_and_logs_never_leak_filenames_urls_tokens_or_ips(pool: PgPool) 
     let mut logs = String::new();
     stderr.read_to_string(&mut logs).unwrap();
 
-    for secret in [odd_filename, "private-path-secret-url-777", &fetch_tok, METRICS_TOKEN, odd_ip] {
-        assert!(!metrics_body.contains(secret), "leaked in /metrics: {secret}");
+    for secret in [
+        odd_filename,
+        "private-path-secret-url-777",
+        &fetch_tok,
+        METRICS_TOKEN,
+        odd_ip,
+    ] {
+        assert!(
+            !metrics_body.contains(secret),
+            "leaked in /metrics: {secret}"
+        );
         assert!(!logs.contains(secret), "leaked in logs: {secret}\n{logs}");
     }
 }

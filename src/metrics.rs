@@ -138,13 +138,7 @@ enum StatusClass {
 }
 
 impl StatusClass {
-    const ALL: [Self; 5] = [
-        Self::S2xx,
-        Self::S3xx,
-        Self::S4xx,
-        Self::S5xx,
-        Self::Other,
-    ];
+    const ALL: [Self; 5] = [Self::S2xx, Self::S3xx, Self::S4xx, Self::S5xx, Self::Other];
 
     fn from_code(code: u16) -> Self {
         match code {
@@ -258,11 +252,7 @@ impl DurationHistogram {
             "{name}_sum{{source=\"{}\"}} {sum_secs:.9}",
             source.as_str()
         );
-        let _ = writeln!(
-            out,
-            "{name}_count{{source=\"{}\"}} {cum}",
-            source.as_str()
-        );
+        let _ = writeln!(out, "{name}_count{{source=\"{}\"}} {cum}", source.as_str());
     }
 }
 
@@ -320,7 +310,10 @@ impl Metrics {
         let mut out = String::with_capacity(4096);
 
         let version = escape_label_value(env!("CARGO_PKG_VERSION"));
-        let _ = writeln!(out, "# HELP zero_host_info Version information for this copy.");
+        let _ = writeln!(
+            out,
+            "# HELP zero_host_info Version information for this copy."
+        );
         let _ = writeln!(out, "# TYPE zero_host_info gauge");
         let _ = writeln!(out, "zero_host_info{{version=\"{version}\"}} 1");
 
@@ -402,8 +395,8 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE zero_host_http_requests_total counter");
         for listener in HttpListener::ALL {
             for class in StatusClass::ALL {
-                let v =
-                    self.http_requests_total[listener as usize][class as usize].load(Ordering::Relaxed);
+                let v = self.http_requests_total[listener as usize][class as usize]
+                    .load(Ordering::Relaxed);
                 let _ = writeln!(
                     out,
                     "zero_host_http_requests_total{{listener=\"{}\",status=\"{}\"}} {v}",
@@ -496,9 +489,9 @@ fn render_shared(out: &mut String, report: &StatusReport) {
         );
         let _ = writeln!(out, "# TYPE zero_host_shared_job_wait_seconds gauge");
         for job in jobs {
-            let wait = job
-                .waiting_since
-                .map_or(0, |since| (report.counts.counted_at - since).num_seconds().max(0));
+            let wait = job.waiting_since.map_or(0, |since| {
+                (report.counts.counted_at - since).num_seconds().max(0)
+            });
             let _ = writeln!(
                 out,
                 "zero_host_shared_job_wait_seconds{{kind=\"{}\"}} {wait}",

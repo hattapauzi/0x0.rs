@@ -151,7 +151,10 @@ pub(crate) type TestFetcher = Arc<
                 dyn Future<
                         Output = (
                             zero_host::limits::Permit,
-                            Result<(zero_host::catalog::Staged, Option<Vec<u8>>), zero_host::fetch::FetchError>,
+                            Result<
+                                (zero_host::catalog::Staged, Option<Vec<u8>>),
+                                zero_host::fetch::FetchError,
+                            >,
                         ),
                     > + Send,
             >,
@@ -187,8 +190,8 @@ impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
         let access = AccessSettings::default();
         let metrics = Arc::new(Metrics::default());
-        let limiter =
-            Limiter::new(catalog.pool().clone(), access.limit_config()).with_metrics(Arc::clone(&metrics));
+        let limiter = Limiter::new(catalog.pool().clone(), access.limit_config())
+            .with_metrics(Arc::clone(&metrics));
         let staff = Staff::new(catalog.pool().clone());
         Self {
             staff,
@@ -387,7 +390,13 @@ pub fn internal_with_staff_and_shutdown(
     staff_state: Option<staff::StaffState>,
     shutdown: ShutdownTracker,
 ) -> Router {
-    internal_with_all(pool, staff_state, shutdown, Arc::new(Metrics::default()), None)
+    internal_with_all(
+        pool,
+        staff_state,
+        shutdown,
+        Arc::new(Metrics::default()),
+        None,
+    )
 }
 
 fn internal_with_all(
@@ -536,13 +545,16 @@ pub async fn serve(
         None => None,
     };
 
-    let metrics_endpoint = state.metrics_token.as_ref().map(|token| MetricsEndpointState {
-        pool: pool.clone(),
-        shutdown: state.shutdown.clone(),
-        metrics: Arc::clone(&state.metrics),
-        status: Arc::clone(status_monitor.as_ref().expect("status monitor")),
-        token: token.clone(),
-    });
+    let metrics_endpoint = state
+        .metrics_token
+        .as_ref()
+        .map(|token| MetricsEndpointState {
+            pool: pool.clone(),
+            shutdown: state.shutdown.clone(),
+            metrics: Arc::clone(&state.metrics),
+            status: Arc::clone(status_monitor.as_ref().expect("status monitor")),
+            token: token.clone(),
+        });
 
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
@@ -1295,7 +1307,8 @@ mod tests {
         let (public_stop, _) = watch::channel(false);
         let (admin_stop, admin_rx) = watch::channel(false);
         let (scan_stop, _) = watch::channel(false);
-        let public_server = tokio::spawn(async { Err(io::Error::other("injected listener failure")) });
+        let public_server =
+            tokio::spawn(async { Err(io::Error::other("injected listener failure")) });
         let admin_server = tokio::spawn(async move {
             axum::serve(sibling_listener, Router::new())
                 .with_graceful_shutdown(wait_for_stop(admin_rx))
@@ -1482,7 +1495,9 @@ mod tests {
             )
             .layer(axum::middleware::from_fn_with_state(
                 shutdown.clone(),
-                |State(shutdown): State<ShutdownTracker>, req: axum::extract::Request, next: Next| async move {
+                |State(shutdown): State<ShutdownTracker>,
+                 req: axum::extract::Request,
+                 next: Next| async move {
                     if shutdown.is_stopping() {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -1495,9 +1510,10 @@ mod tests {
             ))
             .with_state(shutdown.clone());
 
-        let inflight = tokio::spawn(app.clone().oneshot(
-            Request::builder().uri("/slow").body(Body::empty()).unwrap(),
-        ));
+        let inflight = tokio::spawn(
+            app.clone()
+                .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap()),
+        );
         entered_rx.await.unwrap();
 
         shutdown.set_stopping();
