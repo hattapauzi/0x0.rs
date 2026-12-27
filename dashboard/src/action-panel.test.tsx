@@ -34,7 +34,7 @@ test('what a network action would do, with the first names as text', () => {
     requires_bulk_consent: true,
   };
   const html = renderToStaticMarkup(<ImpactText target={{ network: 'n' }} impact={impact} />);
-  expect(html).toContain('only the first 100 links are included');
+  expect(html).toContain('only its oldest 100 that are not yet blocked this way are included');
   expect(html).toContain('Only the chosen links.');
   expect(html).toContain('&lt;b&gt;x&lt;/b&gt;');
   expect(html).toContain('a\\u202eb');

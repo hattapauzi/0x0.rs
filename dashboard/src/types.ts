@@ -14,17 +14,6 @@ export interface Me {
 /** `POST /sessions`. */
 export type Login = Omit<Me, 'version'>;
 
-/** Every refusal; `reason` comes with `no preview` alone, which has no `status`. */
-export interface ErrorBody {
-  status?: number;
-  error: string;
-  reason?: string;
-}
-
-export interface Ok {
-  ok: boolean;
-}
-
 export interface Account {
   id: string;
   name: string;
@@ -56,11 +45,6 @@ export interface TokenList {
   next_after: string | null;
 }
 
-export interface TokenRevoked {
-  id: string;
-  revoked: boolean;
-}
-
 export interface Network {
   id: string;
   network: string;
@@ -73,11 +57,6 @@ export interface Network {
 export interface NetworkList {
   networks: Network[];
   next_after: string | null;
-}
-
-export interface NetworkRemoved {
-  id: string;
-  removed: boolean;
 }
 
 /** A link; also the answer to `GET /files?link=`. */

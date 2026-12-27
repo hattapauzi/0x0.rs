@@ -21,7 +21,7 @@ const titles = {
   tokens: 'Tokens',
 } as const;
 
-const pages: Partial<Record<keyof typeof titles, (props: { route: Route }) => ReactNode>> = {
+const pages: Record<keyof typeof titles, (props: { route: Route }) => ReactNode> = {
   review: Review,
   files: Review,
   status: StatusPage,
@@ -75,7 +75,7 @@ export function Shell() {
         </nav>
         <Find />
       </header>
-      <main className="page">{Page ? <Page route={route} /> : <h1>{titles[page]}</h1>}</main>
+      <main className="page"><Page route={route} /></main>
     </>
   );
 }

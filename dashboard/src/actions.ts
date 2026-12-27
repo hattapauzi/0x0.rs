@@ -248,8 +248,8 @@ export function impactLines(target: Target, impact: Impact, action?: Action): st
   return [
     `Acts on ${count(affected.targets.length, noun)}.`,
     `Affects ${count(affected.alias_count, 'link')}.`,
-    // The server takes the first 100 links, which may be fewer files.
-    affected.more && 'The network has more links than one action takes: only the first 100 links are included.',
+    // The server takes the oldest 100 links, not the newest that the page lists; they may be fewer files.
+    affected.more && 'The network has more links than one action takes: only its oldest 100 that are not yet blocked this way are included.',
     said(SCOPES, impact.scope),
     impact.reversible ? 'Can be undone.' : 'Cannot be undone.',
     impact.permanent && 'Does not end by itself.',

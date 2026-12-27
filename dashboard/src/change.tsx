@@ -1,4 +1,4 @@
-// A change to an account or a token: sent once, and what became of it.
+// A change to an account, a token or a network, or a purge retry: sent once, and what became of it.
 import { useEffect, useRef, useState } from 'react';
 import { ApiError } from './api';
 import { useSession } from './session';
