@@ -13,6 +13,9 @@ export function watch(hooks: typeof watcher) {
   watcher = hooks;
 }
 
+/** The one answer to "is this session still the live one?": false from the moment it ends. */
+export const isLive = (csrf: string) => token === csrf;
+
 export function openSession(csrf: string) {
   token = csrf;
 }
@@ -44,6 +47,8 @@ async function send<T>(method: string, path: string, body: unknown, options: Opt
   const { change = false, signal, seconds = 120, bare = false } = options;
   const mine = life.signal;
   const sent = token;
+  // Without its token a request would run on whatever cookie the browser holds by now.
+  if (sent === null && !bare && path !== '/sessions') throw new ApiError('signed-out');
   const late = new AbortController();
   const timer = setTimeout(() => late.abort(), seconds * 1000);
   const headers: Record<string, string> = {};
@@ -108,7 +113,8 @@ export const api = {
 
 /** Who the cookie is, whatever token this page holds. */
 export function readMe<T>(): Promise<T> {
-  return send<T>('GET', '/me', undefined, { bare: true });
+  // Short: the page is hidden while this is asked.
+  return send<T>('GET', '/me', undefined, { bare: true, seconds: 15 });
 }
 
 /** Ends the session here if the browser's cookie is no longer the one this page signed in with. */
@@ -125,16 +131,18 @@ export async function checkSession(): Promise<'same' | 'ended' | 'unreachable'> 
   }
 }
 
-/** Sends the sign-out of a session this page has already dropped. False if it may still be active. */
-export async function endSession(csrf: string): Promise<boolean> {
+/** Sends the sign-out of a session this page has already dropped. `failed`: it may still be active. */
+export async function endSession(csrf: string): Promise<'done' | 'replaced' | 'failed'> {
   try {
     const response = await fetch('/api/v1/sessions/current', {
       method: 'DELETE',
       headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(5_000),
     });
-    return response.ok || response.status === 401;
+    if (response.ok || response.status === 401) return 'done';
+    // The cookie is another sign-in's by now, so asking again cannot work.
+    return response.status === 403 ? 'replaced' : 'failed';
   } catch {
-    return false;
+    return 'failed';
   }
 }

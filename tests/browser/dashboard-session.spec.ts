@@ -77,6 +77,7 @@ test('a wrong password says so', async ({ page }) => {
   await submit(page, { name: 'admin', password: 'not the password' });
   await expect(page.getByRole('alert')).toHaveText('Wrong name or password.');
   await expect(page.getByLabel('Password')).toHaveValue('');
+  await expect(page.getByLabel('Password')).toBeFocused();
   await expect(signInHeading(page)).toBeVisible();
 });
 
@@ -87,6 +88,24 @@ test('a sign-in whose /me fails leaves no session behind', async ({ page }) => {
   await submit(page, server.admin);
   await expect(page.getByRole('alert')).toContainText('cannot be reached');
   await expect.poll(openSessions).toBe('');
+});
+
+test('a 401 of /me after a right password is not called a wrong password', async ({ page }) => {
+  await page.goto(server.origin);
+  await expect(signInHeading(page)).toBeVisible();
+  await page.route('**/api/v1/me', (route) => route.fulfill({ status: 401, json: { error: 'unauthenticated' } }));
+  await submit(page, server.admin);
+  await expect(page.getByRole('alert')).toHaveText('Your session has ended.');
+  await expect(page.getByText('session has ended')).toHaveCount(1);
+});
+
+test('signing out says so until the server has answered', async ({ page }) => {
+  await signIn(page);
+  const answer = await hold(page, '**/api/v1/sessions/current');
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('status')).toHaveText('Signing out…');
+  answer();
+  await expect(page.getByRole('status')).toHaveCount(0);
 });
 
 test('a reload stays signed in, on the same page', async ({ page }) => {
@@ -128,6 +147,7 @@ test('a 401 on any request clears the page', async ({ page }) => {
   await page.getByRole('link', { name: 'Review' }).click();
   await cleared(page);
   await expect(page.getByRole('status')).toContainText('session has ended');
+  await expect(page.getByLabel('Name')).toBeFocused();
 });
 
 test('the page clears itself when the session expires', async ({ page }) => {
@@ -136,6 +156,36 @@ test('the page clears itself when the session expires', async ({ page }) => {
   await page.clock.fastForward('07:59:00');
   await expect(review(page)).toBeVisible();
   await page.clock.fastForward('02:00');
+  await cleared(page);
+});
+
+test('a tab that becomes visible as the overdue timer fires ends on the sign-in page', async ({ page }) => {
+  await page.addInitScript(() => {
+    const later = window.setTimeout;
+    window.setTimeout = ((run: () => void, wait?: number) => {
+      if (wait! > 3_600_000) Object.assign(window, { expiry: run });
+      return later(run, wait);
+    }) as typeof window.setTimeout;
+  });
+  await signIn(page);
+  server.sql('UPDATE fhost.staff_sessions SET revoked_at = now()');
+  // One task, as when a phone resumes: the page has not been drawn again between the two.
+  await page.evaluate(() => {
+    (window as unknown as { expiry(): void }).expiry();
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await cleared(page);
+  await expect(page.locator('dialog')).toHaveCount(0);
+  await submit(page, server.admin);
+  await expect(review(page)).toBeVisible();
+});
+
+test('a page whose timer slept through the expiry clears itself within 30 seconds', async ({ page }) => {
+  await page.clock.install();
+  await signIn(page);
+  // The clock moves, the long timer does not: as after sleep.
+  await page.clock.setSystemTime(Date.now() + 9 * 3_600_000);
+  await page.clock.runFor(31_000);
   await cleared(page);
 });
 
@@ -188,20 +238,30 @@ test('a page brought back by the back button is checked before it shows', async 
     await signIn(page);
     await page.goto(`${server.origin}/healthz`);
     server.sql('UPDATE fhost.staff_sessions SET revoked_at = now()');
+    let answer = await hold(page, '**/api/v1/me');
     await page.goBack({ waitUntil: 'commit' });
     const persisted = await page.evaluate(() => (window as { persisted?: boolean }).persisted);
-    if (!persisted) {
+    if (persisted) {
+      await expect(review(page)).toBeHidden();
+      answer();
+    } else {
       const reasons = await page.evaluate(() =>
         JSON.stringify((performance.getEntriesByType('navigation')[0] as { notRestoredReasons?: unknown }).notRestoredReasons),
       );
       test.info().annotations.push({ type: 'back-forward cache not used', description: reasons });
-      // The browser did not keep the page, so the event is sent by hand.
+      // The browser did not keep the page, so the events are sent by hand.
+      answer();
+      await page.unroute('**/api/v1/me');
       await signIn(page);
       server.sql('UPDATE fhost.staff_sessions SET revoked_at = now()');
-      await page.evaluate(() => {
-        dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
-        dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
-      });
+      await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+      // What the browser would paint when it brings the page back.
+      await expect(review(page)).toBeHidden();
+      answer = await hold(page, '**/api/v1/me');
+      await page.evaluate(() => dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+      await expect(page.getByText('Checking your session')).toBeVisible();
+      await expect(review(page)).toBeHidden();
+      answer();
     }
     await cleared(page);
   } finally {
@@ -251,7 +311,9 @@ test('another sign-in in a second tab: an action of the first is not applied to 
   const second = await twoPeople(page);
   await page.getByRole('button', { name: 'Sign out' }).click();
   await cleared(page);
-  await expect(page.getByRole('alert')).toContainText('may still be active');
+  await expect(page.getByRole('alert')).toContainText('Another sign-in');
+  await expect(page.getByRole('button', { name: 'Try signing out again' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeEnabled();
   expect(openSessions()).toContain('moderator');
   await second.getByRole('link', { name: 'Audit' }).click();
   await second.reload();
@@ -290,6 +352,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await page.goto(server.origin);
     await expect(signInHeading(page)).toBeVisible();
     expect(await findings()).toEqual([]);
+    await expect(page.getByLabel('Name')).toHaveCSS('font-size', '16px');
     await submit(page, server.admin);
     await expect(page.getByText('Flagged')).toBeVisible();
     expect(await findings()).toEqual([]);

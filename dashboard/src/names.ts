@@ -12,10 +12,13 @@ const HIDDEN =
 
 /** Text from outside with what could hide or reorder it written out, as `\u202e`. */
 export function visible(text: string): string {
-  return text.replace(HIDDEN, (char) => {
-    const code = char.codePointAt(0)!;
-    return code <= 0xffff ? `\\u${code.toString(16).padStart(4, '0')}` : `\\u{${code.toString(16)}}`;
-  });
+  // As there, a third and later combining mark on one character is written out: a pile of them paints over rows.
+  return text.replace(HIDDEN, written).replace(/(?<=[\p{Mn}\p{Me}]{2})[\p{Mn}\p{Me}]/gu, written);
+}
+
+function written(char: string): string {
+  const code = char.codePointAt(0)!;
+  return code <= 0xffff ? `\\u${code.toString(16).padStart(4, '0')}` : `\\u{${code.toString(16)}}`;
 }
 
 /** A name in two parts: the start may be cut off on screen, the ending stays. */

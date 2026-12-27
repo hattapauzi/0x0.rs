@@ -2,6 +2,7 @@ import { useEffect, useState, type MouseEvent } from 'react';
 import { ApiError, api } from './api';
 import { go, path, useRoute, type Route } from './route';
 import { useSession } from './session';
+import type { Status } from './types';
 
 const titles = {
   review: 'Review',
@@ -69,20 +70,14 @@ export function Shell() {
   );
 }
 
-interface Counts {
-  flagged: number | null;
-  unchecked: number | null;
-  blocked: number | null;
-}
-
 // The counts of the three lists; the lists themselves are not built yet.
 function Review() {
-  const [counts, setCounts] = useState<Counts>();
+  const [counts, setCounts] = useState<Status['lists']>();
   const [problem, setProblem] = useState<string>();
 
   useEffect(() => {
     const leaving = new AbortController();
-    api.get<{ lists: Counts }>('/status', leaving.signal).then(
+    api.get<Status>('/status', leaving.signal).then(
       (status) => setCounts(status.lists),
       (error: ApiError) => leaving.signal.aborted || setProblem(error.message),
     );

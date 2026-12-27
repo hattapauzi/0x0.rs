@@ -394,7 +394,7 @@ pub(super) fn client_ip(extensions: &axum::http::Extensions) -> Result<IpAddr, S
         .ok_or(StaffHttpError::Unavailable(1))
 }
 
-pub(super) async fn authenticate_session(
+async fn authenticate_session(
     state: &StaffState,
     headers: &HeaderMap,
 ) -> Result<Principal, StaffHttpError> {

@@ -9,6 +9,7 @@ import {
   previewBody,
   reasonsFor,
   restorable,
+  seconds,
   type Action,
 } from './actions';
 import type { Impact, Outcome, Restriction, Role } from './types';
@@ -114,7 +115,7 @@ test('hold times', () => {
   expect(parseHold('0d')).toEqual({ error: 'Duration must be greater than zero' });
   expect(parseHold('999999999999999999d')).toEqual({ error: 'Duration is too long' });
   expect(parseHold('99999999999999999999')).toHaveProperty('error');
-  for (const bad of ['', 'not-a-hold', '1.5h', '-1', 'h', '2027-01-01', '2027-01-01T00:00:00', '2027-13-01T00:00:00Z']) {
+  for (const bad of ['', 'not-a-hold', '1.5h', '-1', 'h', '2027-01-01', '2027-01-01T00:00:00', '2027-13-01T00:00:00Z', '2027-02-30T00:00:00Z', '2027-01-01T24:00:00Z']) {
     expect(parseHold(bad), bad).toEqual({ error: 'Enter a duration such as 3600, 24h or 7d, or a time such as 2027-01-01T00:00:00Z' });
   }
   expect(holdFor('quarantine')).toBe('optional');
@@ -192,4 +193,9 @@ test('apply repeats the previewed body with its confirmation', () => {
     confirm_bulk: false,
   });
   expect(applyBody(body, { ...impact, requires_bulk_consent: true }).confirm_bulk).toBe(true);
+});
+
+test('allow and restore may take as long as in the terminal interface', () => {
+  expect((['allow', 'restore'] as Action[]).map(seconds)).toEqual([360, 360]);
+  expect((['purge', 'quarantine', 'recheck'] as Action[]).map(seconds)).toEqual([120, 120, 120]);
 });
