@@ -23,6 +23,11 @@ export interface StaffServer {
   admin: Account;
   moderator: Account;
   sql(query: string): string;
+  /**
+   * Cuts the connection instead of passing on the first answer to a change at `path`, after the server has given it.
+   * The list fills with the status of every answer the server gave to such a change.
+   */
+  cutFirstAnswer(path: string): number[];
   stop(): Promise<void>;
 }
 
@@ -94,6 +99,7 @@ export async function spawnStaff(env: Record<string, string> = {}): Promise<Staf
   let server: SpawnedServer | undefined;
   let target = '';
   let proxy: https.Server | undefined;
+  let cut: { path: string; statuses: number[] } | undefined;
 
   const stop = async () => {
     proxy?.closeAllConnections();
@@ -116,6 +122,10 @@ export async function spawnStaff(env: Record<string, string> = {}): Promise<Staf
           headers: { ...request.headers, 'x-forwarded-for': request.socket.remoteAddress },
         },
         (answer) => {
+          if (request.method !== 'GET' && request.url === cut?.path && cut.statuses.push(answer.statusCode!) === 1) {
+            answer.resume().on('end', () => request.socket.destroy());
+            return;
+          }
           response.writeHead(answer.statusCode!, answer.headers);
           answer.pipe(response);
         },
@@ -151,7 +161,9 @@ export async function spawnStaff(env: Record<string, string> = {}): Promise<Staf
       { ...moderator, role: 'moderator' },
     );
 
-    return { origin, publicOrigin: server.origin, admin, moderator, sql: (query) => psql(database, query), stop };
+    const cutFirstAnswer = (path: string) => (cut = { path, statuses: [] }).statuses;
+    const sql = (query: string) => psql(database, query);
+    return { origin, publicOrigin: server.origin, admin, moderator, sql, cutFirstAnswer, stop };
   } catch (error) {
     // A clean-up that fails too must not take the place of what went wrong.
     await stop().catch((also) => console.error(also));

@@ -210,6 +210,8 @@ test('what a refused or lost apply means', () => {
   expect(afterApply('ban', 'unknown')).toBe('unknown');
   expect(afterApply('purge', 'conflict')).toBe('unknown');
   expect(afterApply('ban', 'conflict')).toBe('again');
+  expect(afterApply('ban', 'conflict', 'confirmation is stale; preview again')).toBe('again');
+  expect(afterApply('ban', 'conflict', 'confirmation was already used or is not known any more')).toBe('unknown');
   for (const kind of ['signed-out', 'forbidden', 'gone', 'busy', 'invalid'] as const) {
     expect(afterApply('purge', kind), kind).toBe('refused');
   }
@@ -233,7 +235,7 @@ test('a network is one target: bulk phrase, first links only, and named without 
   expect(impactLines(target, many)).toContain(more);
   // A block acts on files: 100 links of the network can be 37 of them.
   expect(impactLines(target, { ...many, scope: 'digest' })).toEqual(expect.arrayContaining([more, 'Acts on 2 files.']));
-  expect(describe('quarantine', target)).toBe('Quarantine: the links of a network');
+  expect(describe('quarantine', { ...target, label: '192.0.2.0/24' })).toBe('Quarantine: the links of network block n');
 });
 
 test('the impact in sentences', () => {
@@ -285,7 +287,9 @@ test('what to say after an action', () => {
   expect(doneLine('ban', blocked(true), 3)).toBe('Ban: 3 files. Done.');
   expect(doneLine('allow', blocked(true))).toBe('Allow: done. Another block still applies.');
   expect(doneLine('restore', blocked(false))).toBe('Restore: done.');
-  expect(doneLine('purge', { ...blocked(true), purge_status: 'pending' })).toContain('the purge is pending');
+  expect(doneLine('purge', { ...blocked(true), purge_status: 'pending' })).toBe(
+    'Purge: done. The purge is pending: it completes once every stored copy is confirmed gone, 15 minutes after it started at the earliest.',
+  );
 });
 
 test('the next row after some have left', () => {
@@ -294,4 +298,31 @@ test('the next row after some have left', () => {
   expect(nextRow(['a', 'b'], ['b'])).toBeUndefined();
   expect(nextRow(['a', 'b'], ['elsewhere'])).toBeUndefined();
   expect(nextRow(['a', 'b'], [])).toBeUndefined();
+});
+
+test('a longer hold than the server takes is named', () => {
+  const error = { error: 'The longest is 3650 days' };
+  expect(parseHold('3650d')).toEqual({ hold_seconds: 3650 * 86_400 });
+  expect(parseHold('3651d')).toEqual(error);
+  expect(parseHold('9999-01-01T00:00:00Z')).toEqual(error);
+});
+
+test('what a confirmation says about holds and about earlier decisions', () => {
+  const later = { hold_until: '2999-01-01T00:00:00+00:00', content: [{ subject: 't', hold_until: '2999-02-01T00:00:00+00:00' }] };
+  const shorter = 'A shorter hold does not shorten the present one.';
+  expect(impactLines({ files: ['t'] }, { ...impact, deadlines: later })).toContain(shorter);
+  expect(impactLines({ files: ['t'] }, { ...impact, deadlines: { ...later, content: [] } })).not.toContain(shorter);
+  const withdrawn = 'Any earlier NSFW allowance and reviewed mark are withdrawn. Restoring the block does not bring them back.';
+  for (const action of ['quarantine', 'ban'] as const) {
+    expect(impactLines({ files: ['t'] }, impact, action)).toContain(withdrawn);
+  }
+  for (const action of ['remove_link', 'set_hold', 'allow'] as const) {
+    expect(impactLines({ files: ['t'] }, impact, action)).not.toContain(withdrawn);
+  }
+});
+
+test('a moderator cannot restore a malware block, so not a choice that holds one', () => {
+  const both = restrictions([restriction('manual', 'ban'), restriction('scanner', 'malware')]);
+  expect(offered('moderator', both)).toEqual([]);
+  expect(offered('admin', both)).toEqual(['restore']);
 });

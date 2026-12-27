@@ -156,6 +156,11 @@ async fn confirmation_scope(pool: PgPool) {
     assert_eq!(body["results"][0]["link_restricted"], true);
     let (status, body) = apply(addr, &moderator, &action, "abuse", &impact, false).await;
     assert_eq!(status, 409, "replay: {body}");
+    // Clients read this as "may have been applied": the dashboard matches the words.
+    assert_eq!(
+        body["error"],
+        "confirmation was already used or is not known any more"
+    );
 
     // Multi-target selections need explicit consent.
     let bulk = json!({ "type": "ban", "subjects": [two, site.link_subject(&third).await] });
@@ -183,6 +188,7 @@ async fn confirmation_scope(pool: PgPool) {
     .unwrap();
     let (status, body) = apply(addr, &moderator, &action, "abuse", &impact, false).await;
     assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "confirmation is stale; preview again");
 
     // Malformed, unknown and oversized requests.
     let many: Vec<String> = (0..101).map(|_| Uuid::new_v4().to_string()).collect();
@@ -550,7 +556,15 @@ async fn replicas_and_atomic_batches(pool: PgPool) {
     let mut statuses = [one.0, two.0];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 409], "{} {}", one.1, two.1);
-    let body = if one.0 == 200 { one.1 } else { two.1 };
+    let (body, lost) = if one.0 == 200 {
+        (one.1, two.1)
+    } else {
+        (two.1, one.1)
+    };
+    assert_eq!(
+        lost["error"],
+        "confirmation was already used or is not known any more"
+    );
     assert_eq!(site.blocked_payloads().await, 0);
     assert!(
         body["results"]

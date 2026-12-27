@@ -11,7 +11,7 @@ use zero_host::{
     catalog::{HoldDeadline, ModerationError, Outcome, PurgeRecord},
     staff::{
         AuditReason,
-        impact::{self, ActionError, ActionKind, Impact, Request, Selection},
+        impact::{self, ActionError, ActionKind, CONFIRMATION_USED, Impact, Request, Selection},
     },
 };
 
@@ -105,6 +105,7 @@ impl From<ActionError> for StaffHttpError {
             }
             ActionError::Mismatch => Self::Conflict("request does not match confirmation"),
             ActionError::Stale => Self::Conflict("confirmation is stale; preview again"),
+            ActionError::Used => Self::Conflict(CONFIRMATION_USED),
             ActionError::Moderation(err) => match err {
                 ModerationError::InvalidInput => Self::UnprocessableEntity("invalid hold"),
                 ModerationError::Unauthenticated => Self::Unauthenticated,

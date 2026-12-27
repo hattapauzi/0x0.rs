@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   LABELS,
+  PURGE_PENDING,
   afterApply,
   applyBody,
   describe,
@@ -25,7 +26,7 @@ import { useChange, useUnseen } from './change';
 import { Dialog } from './dialog';
 import { visible, when } from './names';
 import { useSession } from './session';
-import type { ApplyResult, Impact, Link, Purge, Restriction } from './types';
+import type { Alias, ApplyResult, Impact, Link, Purge, Restriction } from './types';
 import './action-panel.css';
 
 /** At most as many as one action takes. */
@@ -109,9 +110,12 @@ export function ActionPanel(props: Props) {
       setStep('confirm');
     } catch (error) {
       if (mine.signal.aborted) return;
-      const { message } = error as ApiError;
+      const { kind, message } = error as ApiError;
       setProblem((before) => (before ? `${before} ${message}` : message));
       setStep('choose');
+      // What the page behind shows is not how things stand. Not on a list for a conflict:
+      // that would drop the whole selection.
+      if (kind === 'gone' || (kind === 'conflict' && picks)) latest.current.onDone(asked.action, asked.target);
     }
   }
 
@@ -144,7 +148,8 @@ export function ActionPanel(props: Props) {
   }
 
   const required = shown && phrase(shown.impact);
-  const ready = armed && step === 'confirm' && (!required || typed === required);
+  // A phone keyboard adds a space.
+  const ready = armed && step === 'confirm' && (!required || typed.trim() === required);
 
   async function apply(event: FormEvent) {
     event.preventDefault();
@@ -158,12 +163,13 @@ export function ActionPanel(props: Props) {
     try {
       result = await api.change<ApplyResult>('POST', '/actions/apply', applyBody(body, impact), seconds(action));
     } catch (error) {
-      const { kind, message } = error as ApiError;
-      const next = afterApply(action, kind);
+      const { kind, message, reason } = error as ApiError;
+      // Mentioned after signing in, if the session is over. In a live one this does nothing.
+      lost(describe(action, target));
+      const next = afterApply(action, kind, reason);
       if (next === 'unknown') {
         unseen.current = describe(action, target);
         setStep('unknown');
-        lost(unseen.current);
         latest.current.onDone(action, target);
         return;
       }
@@ -223,6 +229,11 @@ export function ActionPanel(props: Props) {
               ))}
             </select>
           </label>
+          {picks?.more && (
+            <p className="soft">
+              Only removing or restoring on the links shown on the page is offered: load more there first.
+            </p>
+          )}
           {picks && (action === 'remove_link' || action === 'restore') && (
             <fieldset>
               <legend>{action === 'restore' ? 'Blocks to lift' : 'Links to remove'}</legend>
@@ -244,9 +255,6 @@ export function ActionPanel(props: Props) {
                       {!restorable(me.role, entry, picks.purged) && ' (cannot be restored by you)'}
                     </Pick>
                   ))}
-              {action === 'remove_link' && picks.more && (
-                <p className="soft">Only the links shown on the page are listed: load more there first.</p>
-              )}
             </fieldset>
           )}
           {action && (
@@ -289,6 +297,11 @@ export function ActionPanel(props: Props) {
             {LABELS[shown.action]}: check, then confirm
           </h3>
           <p>Reason: {words(shown.body.reason)}</p>
+          {'network' in shown.target && (
+            <p>
+              Network: <bdi>{shown.target.label ?? shown.target.network}</bdi>
+            </p>
+          )}
           {'restrictions' in shown.target && (
             <ul>
               {shown.target.restrictions.map((entry) => (
@@ -298,7 +311,7 @@ export function ActionPanel(props: Props) {
               ))}
             </ul>
           )}
-          <ImpactText target={shown.target} impact={shown.impact} />
+          <ImpactText target={shown.target} impact={shown.impact} action={shown.action} />
           {required && (
             <label>
               Type <b>{required}</b> to confirm
@@ -339,6 +352,12 @@ export function ActionPanel(props: Props) {
             Unknown result. {describe(shown.action, shown.target)}. It may or may not have been done.
           </p>
           <p>Nothing is sent again by itself. Check how things stand now, read again behind this panel.</p>
+          {shown.impact.affected.aliases.length > 1 && (
+            <>
+              <p>Links to check:</p>
+              <Links of={shown.impact.affected.aliases} count={shown.impact.affected.alias_count} />
+            </>
+          )}
         </div>
       )}
     </Dialog>
@@ -388,27 +407,45 @@ function Block({ of, links }: { of: Restriction; links?: Link[] }) {
   );
 }
 
-export function ImpactText({ target, impact }: { target: Target; impact: Impact }) {
+// `count` may be more than the links given.
+function Links({ of, count }: { of: Alias[]; count: number }) {
+  return (
+    <ul>
+      {of.map((link) => (
+        <li key={link.subject}>
+          <bdi>/{visible(link.id + link.extension)}</bdi> <bdi>{visible(link.canonical_name)}</bdi> ({standing(link)})
+        </li>
+      ))}
+      {count > of.length && <li>and {count - of.length} more</li>}
+    </ul>
+  );
+}
+
+/** A link's state and expiry. An expired one can still be called active. */
+function standing({ state, restricted, expires_at }: Alias): string {
+  const expired = expires_at !== null && Date.parse(expires_at) <= Date.now();
+  return [
+    !(expired && state === 'active') && visible(state),
+    restricted && 'restricted',
+    expires_at !== null && `${expired ? 'expired' : 'expires'} ${when(expires_at)}`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+}
+
+export function ImpactText({ target, impact, action }: { target: Target; impact: Impact; action?: Action }) {
   const { aliases, alias_count } = impact.affected;
-  const names = aliases.slice(0, 5);
   return (
     <>
       <ul>
-        {impactLines(target, impact).map((line) => (
+        {impactLines(target, impact, action).map((line) => (
           <li key={line}>{line}</li>
         ))}
       </ul>
-      {names.length > 0 && (
+      {aliases.length > 0 && (
         <>
           <p>Links affected:</p>
-          <ul>
-            {names.map((link) => (
-              <li key={link.subject}>
-                <bdi>/{visible(link.id + link.extension)}</bdi> <bdi>{visible(link.canonical_name)}</bdi>
-              </li>
-            ))}
-            {alias_count > names.length && <li>and {alias_count - names.length} more</li>}
-          </ul>
+          <Links of={aliases.slice(0, 5)} count={alias_count} />
         </>
       )}
       <p className="soft">This confirmation expires {when(impact.expires_at)}.</p>
@@ -471,7 +508,7 @@ export function RetryPurge(props: { subject: string; onClose(): void; onDone(): 
       {change.busy && <p role="status">Deleting…</p>}
       {result && (
         <p role="status">
-          {result.status === 'complete' ? 'The purge is complete.' : 'The purge is still pending.'}
+          {result.status === 'complete' ? 'The purge is complete.' : PURGE_PENDING}
         </p>
       )}
       {change.unknown && (

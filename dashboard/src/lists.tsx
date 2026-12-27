@@ -6,7 +6,7 @@ import { api } from './api';
 import { FilePage } from './file';
 import { size } from './format';
 import { Load, useLoad } from './load';
-import { listReason, nameParts, visible } from './names';
+import { listReason, nameParts, visible, zoned } from './names';
 import { follow, go, path, plain, type List, type Route } from './route';
 import type { ApplyResult, FileList, FileSummary, Status } from './types';
 import './lists.css';
@@ -151,13 +151,14 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
   }
 
   const told = subject !== undefined && done?.file === subject ? done : undefined;
-  const next = told?.left ? told.next : undefined;
+  // A reload may have shown that the next file has left the list meanwhile.
+  const next = told?.left && list.rows.some((row) => row.subject === told.next) ? told.next : undefined;
 
   return (
     <div className={subject ? 'browse open' : 'browse'}>
       <section className="list-pane" aria-label="List">
         <h1>{kind === 'newest' ? 'Files' : 'Review'}</h1>
-        {kind !== 'newest' && <Tabs kind={kind} counts={status.data?.lists} problem={status.problem} />}
+        {kind !== 'newest' && <Tabs kind={kind} status={status.data} problem={status.problem} />}
         <button className="btn" disabled={list.load.busy} onClick={reload}>
           Reload
         </button>
@@ -236,7 +237,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
   );
 }
 
-function Tabs({ kind, counts, problem }: { kind: List; counts?: Status['lists']; problem?: string }) {
+function Tabs({ kind, status, problem }: { kind: List; status?: Status | null; problem?: string }) {
   return (
     <>
       <nav className="tabs" aria-label="Lists">
@@ -249,11 +250,13 @@ function Tabs({ kind, counts, problem }: { kind: List; counts?: Status['lists'];
               aria-current={kind === list ? 'page' : undefined}
               onClick={(event) => follow(event, to)}
             >
-              {title} {counts?.[list] ?? ''}
+              {title} {status?.lists[list] ?? ''}
             </a>
           );
         })}
       </nav>
+      {/* The server counts at most once a minute: the list below can be newer. */}
+      {status && <p className="soft">Counted {zoned(status.counted_at)}</p>}
       {problem && <p role="alert">No counts. {problem}</p>}
     </>
   );

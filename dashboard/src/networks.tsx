@@ -164,7 +164,7 @@ function Remove({ network, reload, onClose }: { network: Network; reload(): Prom
   return (
     <Dialog title={`Remove the block on ${visible(network.network)}`} busy={change.busy} onClose={onClose}>
       <p>
-        {words(network.reason)}, {until(network)}. Uploads from there are taken again.
+        {words(network.reason)}, {until(network)}. Uploads from there are taken again, unless another block covers them.
       </p>
       <Outcome of={change} what="removing a network block" check="Check the list and the audit log before trying again." />
       {!change.unknown && (
@@ -248,7 +248,7 @@ function Links({ id }: { id: string }) {
         </ul>
       </Load>
       {acting && (
-        <ActionPanel target={{ network: id }} onClose={() => setActing(false)} onDone={() => void links.reload()} />
+        <ActionPanel target={{ network: id, label: block.data ? visible(block.data.network) : undefined }} onClose={() => setActing(false)} onDone={() => void links.reload()} />
       )}
     </>
   );

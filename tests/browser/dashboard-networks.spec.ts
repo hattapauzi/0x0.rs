@@ -263,3 +263,16 @@ for (const scheme of ['light', 'dark'] as const) {
     await check();
   });
 }
+
+test('a network blocked through a cut connection shows every block that was made', async ({ page, browserName }) => {
+  await open(page);
+  await expect(page.getByRole('button', { name: 'Block a network' })).toBeVisible();
+  await press(page, 'Block a network');
+  await panel(page).getByLabel('Address or network').fill('192.0.2.77');
+  const statuses = server.cutFirstAnswer('/api/v1/networks');
+  await panel(page).getByRole('button', { name: 'Block', exact: true }).click();
+  if (browserName !== 'chromium') return;
+  await expect(panel(page)).toHaveCount(0);
+  expect(statuses).toEqual([201, 201]);
+  await expect(row(page, '192.0.2.77/32')).toHaveCount(2);
+});

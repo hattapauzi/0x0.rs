@@ -500,3 +500,37 @@ for (const scheme of ['light', 'dark'] as const) {
     await check();
   });
 }
+
+test('an account created through a cut connection is not reported as not done', async ({ page, browserName }) => {
+  await open(page, '/accounts', 'Accounts');
+  const statuses = server.cutFirstAnswer('/api/v1/accounts');
+  await createAccount(page, 'cut-account');
+  const alert = panel(page).getByRole('alert');
+  if (browserName === 'chromium') {
+    await expect(alert).toContainText('exists already, possibly from this attempt');
+    expect(statuses).toEqual([201, 409]);
+  } else await expect(alert).toBeVisible();
+  await expect(row(page, 'cut-account')).toHaveCount(1);
+});
+
+test('a token issued through a cut connection shows both in the list, and marks the new one', async ({
+  page,
+  browserName,
+}) => {
+  // Past one page: the twin would otherwise be out of sight.
+  server.sql(
+    `INSERT INTO fhost.api_tokens (id, name, scope, verifier_hash, created_by)
+     SELECT gen_random_uuid(), 'filler', 'fetch', sha256(gen_random_uuid()::text::bytea), id
+     FROM fhost.staff_accounts, generate_series(1, 120) WHERE name = 'admin'`,
+  );
+  await open(page, '/tokens', 'Tokens');
+  await expect(rows(page)).toHaveCount(100);
+  await press(page, 'New token');
+  await panel(page).getByLabel('Name').fill('cut-token');
+  server.cutFirstAnswer('/api/v1/tokens');
+  await panel(page).getByRole('button', { name: 'Issue token' }).click();
+  if (browserName !== 'chromium') return;
+  await expect(panel(page)).toContainText('Copy the secret now.');
+  await expect(row(page, 'cut-token')).toHaveCount(2);
+  await expect(row(page, 'cut-token').filter({ hasText: 'just issued' })).toHaveCount(1);
+});

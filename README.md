@@ -756,11 +756,11 @@ A file's page shows its preview, score against the threshold, reasons, restricti
 
 **Which visits write audit records.** Lists, Audit and Status write none.
 
-- A file's page writes `attribution_read` each time it loads the file from the server and an uploader's address is shown on it: on opening, on reload, back and forward, on **Reload file**, on loading more of its links, and when it reloads after an action. The next file never opens by itself.
+- A file's page writes `attribution_read` each time it loads the file from the server and an uploader's address is shown on it: on opening, on reload, back and forward, on **Reload file**, on loading more of its links, and when it reloads after an action or a refused one. The next file never opens by itself.
 - Showing the links of a network writes `attribution_read`, and so does asking what an action on them would affect.
 - **Show preview** writes `content_preview`. A preview that the server refuses at once writes none.
 
-**Actions** show what the server says they affect before anything changes. One target that can be undone takes a button; otherwise type `apply`, or `apply bulk <count>` for several, where `<count>` is the number of links. If the target changed meanwhile, the server refuses, and the page shows the new state for a new decision. Restoring a block and removing a single link are done on a file's page. If an answer is lost after a confirmation, the page says that the result is unknown, reloads, and sends nothing again by itself: check the file and the audit log before trying again. A new token is shown once, with a copy button; copying leaves it in your clipboard.
+**Actions** show what the server says they affect before anything changes. One target that can be undone takes a button; otherwise type `apply`, or `apply bulk <count>` for several, where `<count>` is the number of links. If the target changed meanwhile, the server refuses, and the page shows the new state for a new decision. A browser may send a request again by itself when the connection is cut: a second confirmation is answered as already used, which the dashboard and the terminal interface report as an unknown result. A network block or a token asked for that way can be made twice; the list then shows both. Restoring a block and removing a single link are done on a file's page. If an answer is lost after a confirmation, the page says that the result is unknown, reloads, and sends nothing again by itself: check the file and the audit log before trying again. A new token is shown once, with a copy button; copying leaves it in your clipboard.
 
 **Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, apart from the session cookie, which its code cannot read. It clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
 
@@ -944,6 +944,8 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - The [dashboard](#dashboard) shows no larger pictures than the previews above.
+- A reload of one of the dashboard's lists drops the further pages that were loaded: after an action whose rows cannot be changed in place, the list starts again at its first 100.
+- The dashboard's review counts can lag the lists by up to a minute; they show when they were counted.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
 - Network bulk previews cover at most 100 links at a time.

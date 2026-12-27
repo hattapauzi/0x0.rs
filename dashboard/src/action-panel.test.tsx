@@ -41,3 +41,28 @@ test('what a network action would do, with the first names as text', () => {
   expect(html).not.toContain('six');
   expect(html).toContain('and 1 more');
 });
+
+test('each affected link says its state and expiry', () => {
+  const links = [
+    { ...alias(1, 'old'), expires_at: '2000-01-01T00:00:00+00:00' },
+    { ...alias(2, 'new'), expires_at: '2999-01-01T00:00:00+00:00' },
+    { ...alias(3, 'gone'), state: 'removed', restricted: true },
+  ];
+  const impact: Impact = {
+    confirmation: 'c',
+    expires_at: '2027-01-01T00:05:00+00:00',
+    affected: { targets: ['a'], aliases: links, alias_count: 3, more: false },
+    scope: 'digest',
+    reversible: true,
+    permanent: true,
+    rename_bypass: false,
+    irreversible: [],
+    deadlines: { hold_until: null, content: [] },
+    future_uploads: 'identical_bytes_blocked',
+    requires_bulk_consent: false,
+  };
+  const html = renderToStaticMarkup(<ImpactText target={{ files: ['a'] }} impact={impact} />);
+  expect(html).toContain('(expired 1 Jan 2000');
+  expect(html).toContain('(active, expires 1 Jan 2999');
+  expect(html).toContain('(removed, restricted)');
+});
