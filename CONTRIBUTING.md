@@ -9,7 +9,9 @@ Before approving or merging any pull request, reviewers must verify and record e
 1. **Independent authorship:** All source code, configuration, documentation, build scripts, and packaging must be authored independently. Do not copy, reuse, or translate code, templates, fixtures, or service unit files from EUPL-1.2-licensed projects or other incompatible sources.
 2. **Fixture origin:** Test fixtures and sample inputs must be synthetic and disposable, created specifically for the test suite without real user data, third-party copyrighted material, or real credentials.
 3. **Third-party licenses and notices:** Any new or updated Rust crate in `Cargo.lock` must use a reviewed, MIT-compatible SPDX license explicitly listed in `deny.toml` (no blanket exceptions). Changes to `deny.toml` require reviewing `cargo deny list --layout crate`.
-4. **Runtime and media container image audit:** `Dockerfile` builds on `debian:bookworm-slim` and drops privileges to `10001:10001`:
+   - npm packages (`dashboard/`, `tests/browser/`) need a licence listed in `dashboard/licenses.json`: `shipped` for what a page bundles, `tools` for what only builds or tests. See [Dashboard](#dashboard).
+4. **Runtime and media container image audit:** The final images of `Dockerfile` build on `debian:bookworm-slim` and drop privileges to `10001:10001`:
+   - The dashboard's pages are built in a `node:24.24.0-bookworm-slim` stage. Only the built files reach the program; Node.js stays in that stage.
    - The `runtime` stage installs only **`ca-certificates`** and **`curl`** (`--no-install-recommends`), with **no** `ffmpeg`, Node.js, or Playwright.
    - The `media` sidecar stage installs only **`ffmpeg`** (`--no-install-recommends`, Debian Bookworm candidate **`7:5.1.9-0+deb12u1`**; provides `ffmpeg` and `ffprobe`), isolated in a read-only, networkless, secretless container. For native host deployments on Debian Bookworm, **`bubblewrap`** (`0.12.0-1~deb12u1`) provides `bwrap` namespace isolation (verified on host with `bubblewrap 0.13.1` and `ffmpeg n9.1`).
    - **FFmpeg GPL/LGPL corresponding-source obligation:** Debian's `ffmpeg` binary package is compiled with optional GPLv2+/GPLv3+/LGPLv2.1+ libraries (such as `libx264`). It is executed solely as an external isolated subprocess in the separate `media` container/process (never linked into the MIT-licensed `0x0` Rust binary). Anyone redistributing a built `media` container image must comply with Debian's `/usr/share/doc/ffmpeg/copyright` and the applicable GPL/LGPL corresponding-source obligations.
@@ -26,6 +28,7 @@ CI runs `cargo-deny` (`0.22.3`) against `deny.toml` to verify resolved `Cargo.lo
 `cargo-deny` **cannot** verify:
 
 - **Human provenance or independent authorship** (it does not detect copied or translated logic).
+- **npm packages**: `node dashboard/check-licenses.mjs` checks their licences.
 - **Non-Rust OS packages or container base images** installed in `Dockerfile` (such as `ca-certificates` and `curl`).
 - **Runtime configuration, secret handling, or network/privilege boundaries** (tested separately via Rust tests and `tests/compose.sh`).
 - **Upstream manifest accuracy** if a third-party crate misdeclares its SPDX metadata relative to its actual `LICENSE` text.
@@ -33,6 +36,27 @@ CI runs `cargo-deny` (`0.22.3`) against `deny.toml` to verify resolved `Cargo.lo
 ## `cargo-deny` Version Pin (`0.22.3`)
 
 CI and local gates pin `cargo-deny` `0.22.3` (`cargo install cargo-deny --version 0.22.3 --locked`). Older `0.18.x` releases (such as `0.18.5`) fail to parse current RustSec advisories that use CVSS 4.0 (e.g., `RUSTSEC-2026-0552`, `unsupported CVSS version: 4.0`). Note that in `0.22.3`, `--config` is a top-level flag placed before `check`.
+
+## Dashboard
+
+The staff dashboard is a React and TypeScript program in `dashboard/`. Node.js 24 and Vite build it into `dashboard/dist`, which `build.rs` puts into the `0x0` binary and which is not in Git (only an empty `.gitkeep`).
+
+```bash
+cd dashboard
+npm ci --ignore-scripts
+npm run check   # types and unit tests
+npm run build
+```
+
+A plain `cargo build` works without these steps and gives a program without a dashboard. Build the pages first to run or test it, and again after changing them.
+
+**Adding or updating a package.** Only React and React DOM run in the browser: no component, state or router library and no CSS framework. Install with an exact version and without install scripts (`npm install --ignore-scripts --save-exact`, with `--save-dev` for a tool), commit the lock file, and run the licence check:
+
+```bash
+node dashboard/check-licenses.mjs dashboard/package-lock.json tests/browser/package-lock.json
+```
+
+What a page imports is bundled, also if npm calls the package a tool. CI compares the packages named in the built `licenses.txt` with a fixed list (`react`, `react-dom`, `scheduler`), so a new shipped package needs a change there and a review.
 
 ## Vendored Frontend Asset: Mermaid
 
@@ -53,6 +77,8 @@ sha256sum assets/vendor/mermaid/mermaid.min.js assets/vendor/mermaid/LICENSE
 Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; supply `DATABASE_URL` only to test commands rather than storing `.env` or exposing it to `clippy`/`build`:
 
 ```bash
+(cd dashboard && npm ci --ignore-scripts && npm run check && npm run build)
+node dashboard/check-licenses.mjs dashboard/package-lock.json tests/browser/package-lock.json
 cargo fmt --all -- --check
 env -u DATABASE_URL -u DATABASE_URL_FILE cargo clippy --locked --all-targets -- -D warnings
 env -u DATABASE_URL -u DATABASE_URL_FILE cargo build --locked
@@ -70,6 +96,7 @@ bash tests/tui-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/maintenance-contract.sh
 bash tests/clamd.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/scan-contract.sh
+npm ci --ignore-scripts --prefix tests/browser
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost npm test --prefix tests/browser
 git diff --check main...HEAD
 ```
@@ -85,6 +112,10 @@ git diff --check main...HEAD
 `tests/nsfw-model.sh` builds the `nsfw` image, installs the pinned model and scores generated pictures; it needs Docker and Python 3. It downloads the model (88 MB) unless `NSFW_MODEL_FILE` names a local copy. `tests/compose.sh` takes `NSFW_MODEL_FILE` too: without it, its first `up` downloads the model.
 
 `tests/nsfw-contract.sh` needs Docker with Compose, OpenSSL, curl and Python 3, but no `DATABASE_URL`. It starts the Compose services (server, worker, scorer, `frames` and a throwaway PostgreSQL) in a project of its own with the real model, takes `NSFW_MODEL_FILE` like the two above, uploads generated pictures and a test video, drives the staff CLI from the built image, and removes what it created. It needs an x86-64 or ARM64 Linux host that can run the image's binary (glibc 2.36 or later).
+
+The browser tests run the built `0x0` program, so build the pages and then the program first. The dashboard's tests also need `psql`, OpenSSL and a `DATABASE_URL` whose role may create databases, and Playwright's browsers (`npx --prefix tests/browser playwright install`).
+
+`tests/compose.sh` takes the staff host's Nginx example from the README and runs it as written, so the README must hold exactly one Nginx block with that `server_name`.
 
 `tests/compose.sh` does not depend on the signature download: it expects an upload with the scanner to answer `200`, or `503` while the signatures are not current.
 

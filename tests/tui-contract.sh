@@ -709,7 +709,7 @@ expect "preview looked at"
 k NPage
 k 5
 expect "[5]Status"
-expect "server version 0.7.0"
+expect "server version 0.7.1"
 k "?"
 expect "Esc      Back / close"
 esc "Esc      Back / close"

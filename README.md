@@ -1,8 +1,8 @@
 # 0x0.rs
 
-Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
+Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.7.0).** Do **not** deploy v0.7.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.7 limits](#v07-limits).
+> **Warning — NOT production-ready (v0.7.1).** Do **not** deploy v0.7.1 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.7 limits](#v07-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -348,6 +348,7 @@ Debian 12 or later, x86-64 or ARM64. Create the `zero-host` user as for the [sys
 
 ```bash
 sudo apt install ffmpeg curl
+# A server with the dashboard: build its pages first, see "Running Natively".
 cargo build --locked --release && sudo install -m 0755 target/release/0x0 /usr/local/bin/0x0
 
 arch=x64 sum=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
@@ -406,7 +407,15 @@ Do **not** expose `127.0.0.1:8082` (the private admin listener) through a public
 
 ## Running Natively
 
-Build with Cargo (`cargo build --locked --release`, binary at `target/release/0x0`):
+Build with Cargo, binary at `target/release/0x0`. The [dashboard](#dashboard)'s pages are built first, with Node.js 24, and Cargo puts them into the binary:
+
+```bash
+npm ci --ignore-scripts --prefix dashboard
+npm run build --prefix dashboard
+cargo build --locked --release
+```
+
+Cargo never runs `npm`. Without `dashboard/dist` it builds a working program whose staff host says that this build has no dashboard. It takes the pages that are there, old ones too, so build them again after every `git pull`. With `ZERO_HOST_REQUIRE_DASHBOARD=1` the build stops if the pages are missing. The Docker images need none of these steps: their build makes the pages, and the final images contain no Node.js.
 
 ```bash
 0x0 check     # Validate configuration without opening listeners
@@ -465,6 +474,7 @@ If your server already runs under another user, set `User=` and `Group=` in the 
 If your server already stores files elsewhere, use that real absolute path, both in the settings file and in `ReadWritePaths=`. The same goes for a scratch directory it already has: point `STORAGE_SCRATCH` and `ReadWritePaths=` at it, because the skipped `install -d` line would have created the unit's.
 
 ```bash
+# A server with the dashboard: build its pages first, see "Running Natively".
 cargo build --locked --release
 sudo install -m 0755 target/release/0x0 /usr/local/bin/0x0
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin zero-host
@@ -564,6 +574,15 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.7
+
+v0.7.1 adds the [dashboard](#dashboard). There is no database migration and no new setting.
+
+- **Change your proxy if it forwards only `/api/v1/` to the staff host**, as the v0.7 example did: otherwise there is no dashboard. Use the [new example](#host-separation-tls-and-proxy-trust), which forwards `/` and refuses `/healthz` and `/readyz`. The commands and `0x0 staff tui` work with either.
+- The dashboard is served wherever the staff API is on. No setting turns it off separately.
+- With Compose, `git pull` and `docker compose up -d --build`. The build now also pulls a Node.js image and the packages of the pages from the npm registry.
+- Natively, [build the pages](#running-natively) before the program, then replace the binary and restart the server and the workers.
+
 ### Upgrading from v0.6.1
 
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup. With Compose:
@@ -579,7 +598,7 @@ Natively: replace the binary, run `0x0 migrate`, restart the server and the work
 - **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads wait while the indexes are built. Upgrade at a quiet time and avoid staff actions until it is done; if `migrate` or a staff action fails during the upgrade, run it again. An upload can fail once too, from a lock conflict with the migration; sending it again works.
 - Do not leave a v0.6.1 server or worker running next to v0.7 for longer than the upgrade: it does not remove a [reviewed](#reviewed-files) mark when it blocks a file.
 - Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1400m`; if `.env` sets it, raise it by 384 MiB. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
-- Add `proxy_read_timeout 660s;` to the [staff host of your proxy](#host-separation-tls-and-proxy-trust).
+- Change the [staff host of your proxy](#host-separation-tls-and-proxy-trust) as in the example there, which includes `proxy_read_timeout 660s;`.
 - `0x0 staff tui` needs a v0.7 server. Older `0x0 staff` commands keep working.
 
 ### Upgrading from v0.6
@@ -651,7 +670,7 @@ The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in up
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `trusted_proxies` | none | Comma-separated (TOML: array) IPs or CIDRs of proxies allowed to set `X-Forwarded-For`; CIDRs with host bits (`10.0.0.1/8`) are rejected. |
-| `staff_origin` | unset | Origin of the private staff API. Needs its own hostname (not just another port, even on loopback: `127.0.0.1` vs `localhost`), no credentials or path, and HTTPS unless `development` is true and the host is loopback. |
+| `staff_origin` | unset | Origin of the private staff API and [dashboard](#dashboard). Needs its own hostname (not just another port, even on loopback: `127.0.0.1` vs `localhost`), no credentials or path, and HTTPS unless `development` is true and the host is loopback. |
 | `development` | `false` | Allows an HTTP loopback `staff_origin`. |
 | `attribution_days` | `7` | Days to keep upload attribution; `0` disables it (maximum `3650`). |
 | `login_attempts`, `login_window_minutes`, `account_login_attempts` | `10`, `15`, `10` | Failed staff sign-ins allowed per client and per account in each window. Successful sign-ins do not count. |
@@ -670,13 +689,14 @@ Compose passes these settings through when they are set in the shell or `.env`, 
 
 ## Staff API and CLI
 
-Named staff inspect and restrict uploads through a private API on the internal listener, and `0x0 staff` is its client. The API stays disabled until `staff_origin` is set; restrictions already in place are enforced either way.
+Named staff inspect and restrict uploads through a private API on the internal listener. Its clients are the [dashboard](#dashboard) in a browser, the [terminal interface](#terminal-interface) and the [`0x0 staff` commands](#using-the-cli). The API and the dashboard stay disabled until `staff_origin` is set; restrictions already in place are enforced either way. The public listener serves neither.
 
 ### Host separation, TLS and proxy trust
 
 - Give the staff origin its own hostname, never the public one, and reach it only over a private network or VPN.
-- Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API rejects any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
+- Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API and the dashboard reject any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
 - Never route the public hostname to the admin port.
+- Forward `/`, for the dashboard and the API, but not `/healthz` or `/readyz`: they have no host check. Containers and monitoring ask the admin port directly.
 - Keep the proxy's access log: the app does not record failed sign-ins, so this is where password guessing shows (`POST /api/v1/sessions` answered `401` or `429`).
 - The `log_format` below covers only the access log: nginx's error log still records full request lines, link IDs included.
 
@@ -690,13 +710,15 @@ server {
     ssl_certificate /etc/nginx/staff.pem;
     ssl_certificate_key /etc/nginx/staff.key;
     access_log /var/log/nginx/staff.access.log staff;
-    location /api/v1/ {
+    location / {
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         # Longer than a preview or a 6-minute malware restore; nginx gives up after 60 s.
         proxy_read_timeout 660s;
         proxy_pass http://127.0.0.1:8082;
     }
+    location = /healthz { return 404; }
+    location = /readyz { return 404; }
 }
 ```
 
@@ -714,6 +736,35 @@ Bootstrap is the only staff command that talks to the database. It works once, o
 docker compose run --rm -T app staff bootstrap --name admin --password-stdin < admin-password
 # natively: DATABASE_URL_FILE=/path/to/url 0x0 staff bootstrap --name admin --password-stdin
 ```
+
+### Dashboard
+
+Open the staff origin in a browser, such as `https://staff.internal.example/`, and sign in with a staff account. The dashboard is a client of the same API as the terminal interface, so roles, confirmations and the audit log are the same. It is made for phones and computers alike, from 360 pixels wide, and follows the system's light or dark setting.
+
+| Page | Content |
+| --- | --- |
+| Review | Opens after signing in. Flagged (highest score first), not checked and blocked files, with counts |
+| Files | Stored files, newest first |
+| Networks | Blocked networks: add and remove them, show the links one of them uploaded (the first 100) and act on them |
+| Audit | The audit log, newest first |
+| Status | Policy, coverage, background jobs, components, storage and settings; problems first. Settings are read only |
+| Accounts, Tokens | Admins only |
+
+A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. The field at the top of every page finds a file from its public link or `<id><ext>`. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
+
+**Previews** are the [same as in the terminal interface](#previews), and larger on screen, not in detail: the server makes pictures of at most 384 × 384 pixels, and the page shows them at no more than twice that size. There are no larger pictures, no playback and no download of the file. Nothing is previewed until you press **Show preview**, which is recorded in the audit log. Pictures arrive blurred; **Remove blur** and **Blur again** act on that file only, and the next file starts blurred. Text is shown as plain text, not blurred.
+
+**Which visits write audit records.** Lists, Audit and Status write none.
+
+- Opening a file's page writes `attribution_read` when the server shows an uploader's address on it. That includes reload, back and forward to the page, **Reload file**, and loading more of its links. The next file never opens by itself.
+- Showing the links of a network writes `attribution_read`, and so does asking what an action on them would affect.
+- **Show preview** writes `content_preview`. A preview that the server refuses at once writes none.
+
+**Actions** show what the server says they affect before anything changes. One target that can be undone takes a button; otherwise type `apply`, or `apply bulk <count>` for several, where `<count>` is the number of links. If the target changed meanwhile, the server refuses, and the page shows the new state for a new decision. Restoring a block and removing a single link are done on a file's page. If an answer is lost after a confirmation, the page says that the result is unknown, reloads, and sends nothing again by itself: check the file and the audit log before trying again. A new token is shown once, with a copy button; copying leaves it in your clipboard.
+
+**Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, and clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
+
+Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.7 limits](#v07-limits).
 
 ### Terminal interface
 
@@ -757,7 +808,7 @@ A pasted link or password goes into the field that is open, or nowhere: pasted l
 
 #### Previews
 
-`v` shows a file. It never opens by itself, and each preview is written to the audit log before anything is shown. The server never sends the original bytes:
+`v` in the terminal interface, and **Show preview** in the [dashboard](#dashboard), show a file. It never opens by itself, and each preview is written to the audit log before anything is shown. The server never sends the original bytes:
 
 - **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 384 × 384 pixels, several for an animation (the moments that the NSFW check flagged, if any), on white and on black for a transparent one.
 - **MP4 and WebM:** up to `preview_pictures` pictures with their times, spread over the moments that the NSFW check flagged, or over the video. When the time runs out, those made so far are shown, possibly none, and marked as incomplete.
@@ -766,7 +817,7 @@ A pasted link or password goes into the field that is open, or nowhere: pasted l
 
 The terminal draws pictures with coloured half blocks, so they are coarse: enough to recognise the subject, not details. Without true colour it uses 256 colours, and with `NO_COLOR` grey characters. There is no sound, no playback and no download of the file.
 
-Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address.
+Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address. The dashboard says why there is no preview, too.
 
 `preview_seconds` limits the taking of the pictures. With a sidecar it includes waiting for a slot there and copying the file to it, so moments late in very long videos may be missing, and the preview is then marked incomplete. It does not follow `SCAN_NSFW_DECODE_SECONDS`: if you raise that so that longer videos are checked, raise both.
 
@@ -778,7 +829,7 @@ A file that cannot be checked would stay in the "not checked" list for ever. The
 
 #### Status screen
 
-The status screen reloads by itself every `status_seconds`. It shows the settings of the server that answered and the policy stored in the database. Settings that only the worker or Compose knows, such as `MAINTENANCE_EXPIRED_LINK_DAYS` and memory limits, are not shown, and neither are secrets or addresses of the database and storage. A part that cannot be read shows as unknown.
+The status screen reloads by itself every `status_seconds`, and so does the dashboard's Status page while it is open and visible. It shows the settings of the server that answered and the policy stored in the database. Settings that only the worker or Compose knows, such as `MAINTENANCE_EXPIRED_LINK_DAYS` and memory limits, are not shown, and neither are secrets or addresses of the database and storage. A part that cannot be read shows as unknown.
 
 In `GET /api/v1/status`, `healthy` is `null` when the malware or NSFW counts could not be read, and so is that part. Beside `true` or `false`, `"nsfw": null` means that the NSFW check is off, and `"malware": null` that no scan policy is stored, which counts as unhealthy.
 
@@ -892,19 +943,20 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
-- There is no web dashboard yet; it comes with v0.7.1.
+- The [dashboard](#dashboard) shows no larger pictures than the previews above.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
 - Network bulk previews cover at most 100 links at a time.
 - Files are searched by exact link only, not by name or uploader address.
 - [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
+- The dashboard is tested with Playwright's Chromium, Firefox and WebKit on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
 ## ARM64
 
-Linux on ARM64 is **tested, not supported** until v1.0. CI runs on `ubuntu-26.04-arm`: formatting, lint, the Rust test suite with PostgreSQL, the media sandbox test, the Compose smoke test and the NSFW test with the real model.
+Linux on ARM64 is **tested, not supported** until v1.0. CI runs on `ubuntu-26.04-arm`: formatting, lint, the Rust test suite with PostgreSQL, the media sandbox test, the Compose smoke test and the NSFW test with the real model. The Compose smoke test builds the dashboard's pages there and fetches them through the Nginx example.
 
-Not run on ARM64, only because these scripts are wired into the x86-64 jobs alone: the S3 storage contract (`storage-s3.sh`), the staff, terminal interface and maintenance contracts, the ClamAV tests (`clamd.sh`, `scan-contract.sh`), the public contract (`public-contract.sh`), the NSFW contract (`nsfw-contract.sh`) and the Playwright browser tests.
+Not run on ARM64, only because these scripts are wired into the x86-64 jobs alone: the S3 storage contract (`storage-s3.sh`), the staff, terminal interface and maintenance contracts, the ClamAV tests (`clamd.sh`, `scan-contract.sh`), the public contract (`public-contract.sh`), the NSFW contract (`nsfw-contract.sh`), the dashboard's own checks (`npm run check`) and the Playwright browser tests, the dashboard's included.
 
 ## Storage, Permissions, and Media Isolation
 
@@ -931,5 +983,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rul
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The dashboard's pages contain React, React DOM and Scheduler (MIT); their licence texts are served at `/licenses.txt` on the staff host.
 
 The `nsfw` image contains [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT); its licence and third-party notices are in `/usr/share/doc/onnxruntime/`. The [NSFW model](https://huggingface.co/AdamCodd/vit-base-nsfw-detector) is Apache-2.0 and is downloaded from its publisher, not distributed here.
