@@ -264,7 +264,7 @@ function Restrictions({ list, links }: { list: Restriction[]; links: Link[] }) {
           const link = links.find((one) => one.subject === entry.link_subject);
           return (
             <li key={entry.id}>
-              <span>{sentence(words(entry.kind))}</span>
+              <span>{words(entry.kind)}</span>
               <span>
                 {entry.scope === 'digest' ? 'whole file' : 'one link'}
                 {link && (
@@ -295,7 +295,7 @@ function LinkEntry({ link, block }: { link: Link; block(address: string): void }
       <bdi>/{visible(link.id + link.extension)}</bdi>
       <Name name={link.canonical_name} />
       <span>
-        {sentence(words(link.state))}
+        {words(link.state)}
         {link.restricted && ', restricted'}
         {link.expires_at === null ? ', no expiry' : `, expires ${when(link.expires_at)}`}
       </span>

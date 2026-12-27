@@ -231,7 +231,7 @@ test('a network is one target: bulk phrase, first links only, and named without 
   };
   expect(phrase(many)).toBe('apply bulk 2');
   expect(impactLines(target, many)).toContain('Acts on 2 links.');
-  const more = 'The network has more links than one action takes: only the first 100 links are included.';
+  const more = 'The network has more links than one action takes: only its oldest 100 that are not yet blocked this way are included.';
   expect(impactLines(target, many)).toContain(more);
   // A block acts on files: 100 links of the network can be 37 of them.
   expect(impactLines(target, { ...many, scope: 'digest' })).toEqual(expect.arrayContaining([more, 'Acts on 2 files.']));

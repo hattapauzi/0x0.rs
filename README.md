@@ -745,7 +745,7 @@ Open the staff origin in a browser, such as `https://staff.internal.example/`, a
 | --- | --- |
 | Review | Opens after signing in. Flagged (highest score first), not checked and blocked files, with counts |
 | Files | Stored files, newest first |
-| Networks | Blocked networks: add and remove them, show the links one of them uploaded (the first 100) and act on them |
+| Networks | Blocked networks: add and remove them, show the links one of them uploaded (the newest 100) and act on them (each action takes the oldest 100 not yet blocked that way, which may not be the ones shown) |
 | Audit | The audit log, newest first |
 | Status | Policy, coverage, background jobs, components, storage and settings; problems first. Settings are read only |
 | Accounts, Tokens | Admins only. Create accounts, enable or disable them, change roles and set passwords; issue, list and revoke fetch tokens |
@@ -760,7 +760,7 @@ A file's page shows its preview, score against the threshold, reasons, restricti
 - Showing the links of a network writes `attribution_read`, and so does asking what an action on them would affect.
 - **Show preview** writes `content_preview`. A preview that the server refuses at once writes none.
 
-**Actions** show what the server says they affect before anything changes. One target that can be undone takes a button; otherwise type `apply`, or `apply bulk <count>` for several, where `<count>` is the number of links. If the target changed meanwhile, the server refuses, and the page shows the new state for a new decision. A browser may send a request again by itself when the connection is cut: a second confirmation is answered as already used, which the dashboard and the terminal interface report as an unknown result. A network block or a token asked for that way can be made twice; the list then shows both. Restoring a block and removing a single link are done on a file's page. If an answer is lost after a confirmation, the page says that the result is unknown, reloads, and sends nothing again by itself: check the file and the audit log before trying again. A new token is shown once, with a copy button; copying leaves it in your clipboard.
+**Actions** show what the server says they affect before anything changes. One target that can be undone takes a button; otherwise type `apply`, or `apply bulk <count>` for several, where `<count>` is the number of links. If the target changed meanwhile, the server refuses, and the page shows the new state for a new decision. A browser may send a request again by itself when the connection is cut: a second confirmation is answered as already used, which the dashboard and the terminal interface report as an unknown result. A network block or a token asked for that way can be made twice; the list then shows both. Remove every block of that network. Revoke the token that is not marked as just issued before you leave the page, because the mark goes with it. Restoring a block and removing a single link are done on a file's page. If an answer is lost after a confirmation, the page says that the result is unknown, reloads, and sends nothing again by itself: check the file and the audit log before trying again. A new token is shown once, with a copy button; copying leaves it in your clipboard.
 
 **Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, apart from the session cookie, which its code cannot read. It clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
 
@@ -952,7 +952,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - Files are searched by exact link only, not by name or uploader address.
 - [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
-- The dashboard is tested with Playwright's Chromium, and its sign-in, previews and actions also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
+- The dashboard is tested with Playwright's Chromium, and signing in and out, previews and two actions (allow and quarantine) also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
 ## ARM64
 

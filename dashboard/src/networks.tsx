@@ -1,7 +1,7 @@
 // Blocked networks: the list, adding and removing, and the links one of them uploaded.
 import { useRef, useState, type FormEvent } from 'react';
 import { ActionPanel } from './action-panel';
-import { parseHold, reasonsFor, words } from './actions';
+import { doneLine, parseHold, reasonsFor, words } from './actions';
 import { api } from './api';
 import { Outcome, useChange } from './change';
 import { Dialog } from './dialog';
@@ -205,6 +205,7 @@ function Links({ id }: { id: string }) {
   const links = useLoad((signal) => api.get<NetworkLinks>(`/networks/${id}/links`, signal));
   const block = useLoad((signal) => find(id, signal));
   const [acting, setActing] = useState(false);
+  const [done, setDone] = useState<string>();
   const data = links.data;
   const label = block.data ? visible(block.data.network) : 'this block';
   const all: Route = { page: 'networks' };
@@ -223,9 +224,10 @@ function Links({ id }: { id: string }) {
           Reload
         </button>
       </p>
+      {done && <p role="status">{done}</p>}
       <Load of={links}>
         {data?.links.length === 0 && <p>No links.</p>}
-        {data && data.links.length >= MOST_LINKS && <p>Only the first {MOST_LINKS} links are shown.</p>}
+        {data && data.links.length >= MOST_LINKS && <p>Only the newest {MOST_LINKS} links are shown.</p>}
         {data && data.links.length > 0 && (
           <p>
             <button className="btn main" aria-disabled={!fresh} onClick={() => fresh && setActing(true)}>
@@ -262,7 +264,14 @@ function Links({ id }: { id: string }) {
         </ul>
       </Load>
       {acting && (
-        <ActionPanel target={{ network: id, label: block.data ? visible(block.data.network) : undefined }} onClose={() => setActing(false)} onDone={() => void links.reload()} />
+        <ActionPanel
+          target={{ network: id, label: block.data ? visible(block.data.network) : undefined }}
+          onClose={() => setActing(false)}
+          onDone={(action, _target, result) => {
+            setDone(result && doneLine(action, result));
+            void links.reload();
+          }}
+        />
       )}
     </>
   );

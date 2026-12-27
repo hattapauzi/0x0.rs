@@ -45,7 +45,7 @@ const TASKS: [task: string, spec: string, title: string][] = [
   ['3: Networks; n: block one', 'networks', 'a network is added with a reason and a duration, once, and is then refused'],
   ['d: remove a block', 'networks', 'removing a block is confirmed first, and then uploads are taken again'],
   ['PageDown: further blocks', 'networks', 'more than a page of blocks is loaded with a button'],
-  ['Enter: the links of a block', 'networks', 'the links of a block: the first 100, by name and state'],
+  ['Enter: the links of a block', 'networks', 'the links of a block: the newest 100, while an action takes the oldest 100'],
   ['a: act on all links of a block', 'networks', 'on all links of a block needs the bulk phrase and is applied'],
   ['4: Audit', 'admin', 'the audit log names actions and links only those on files'],
   ['PageDown: further records', 'admin', 'the audit log loads further pages, and a failed reload keeps them, marked as old'],
@@ -65,6 +65,7 @@ test('each task of the terminal interface names a test that runs at 1280 and 390
       // A title with the width in it sets its own window, once for each of the two.
       .some(
         (line) =>
+          /^\s*test\(/.test(line) &&
           line.includes(title) &&
           (title.includes('${width}') || line.includes("tag: '@phone'") || PHONE_PREVIEWS.test(`dashboard-${spec}.spec.ts ${title}`)),
       );
@@ -677,7 +678,7 @@ test('quarantine with a hold blocks and holds in one action', { tag: '@phone' },
   await chooseAction(page, 'Quarantine');
   await panel(page).getByLabel('Hold for').fill('24h');
   await press(page, 'Continue');
-  await expect(panel(page)).toContainText('New hold until');
+  await expect(panel(page)).toContainText('Requested hold until');
   const phrase = panel(page).getByRole('textbox');
   if (await phrase.count()) await phrase.fill('apply');
   await panel(page).getByRole('button', { name: 'Quarantine', exact: true }).click();

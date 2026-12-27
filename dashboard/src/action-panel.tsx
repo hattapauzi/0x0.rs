@@ -463,8 +463,6 @@ export function RetryPurge(props: { subject: string; onClose(): void; onDone(): 
   const change = useChange(reload);
   const [result, setResult] = useState<Purge>();
   const armed = useArmed('retry');
-  const unseen = useUnseen();
-  if (change.unknown) unseen.current = what;
 
   async function retry() {
     const answered = await change.send(what, () =>
@@ -490,10 +488,7 @@ export function RetryPurge(props: { subject: string; onClose(): void; onDone(): 
     <Dialog
       title="Retry the purge"
       busy={change.busy}
-      onClose={() => {
-        unseen.current = undefined;
-        props.onClose();
-      }}
+      onClose={props.onClose}
     >
       {!settled && (
         <>

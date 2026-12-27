@@ -156,29 +156,36 @@ test('more than a page of blocks is loaded with a button', { tag: '@phone' }, as
   server.sql("DELETE FROM fhost.network_bans WHERE network <<= '10.9.0.0/16'");
 });
 
-test('the links of a block: the first 100, by name and state', { tag: '@phone' }, async ({ page }) => {
+test('the links of a block: the newest 100, while an action takes the oldest 100', { tag: '@phone' }, async ({ page }) => {
   test.setTimeout(120_000);
-  for (let n = 0; n < 101; n++) await uploaded('192.0.2.100', `many-${n}`);
+  const files: Awaited<ReturnType<typeof uploaded>>[] = [];
+  for (let n = 0; n < 101; n++) files.push(await uploaded('192.0.2.100', `many-${n}`));
   const id = block('192.0.2.100/32');
   await open(page);
   await page.getByRole('link', { name: 'Show links: 192.0.2.100/32' }).click();
   await expect(page.getByRole('heading', { name: 'Links uploaded from 192.0.2.100/32' })).toBeVisible();
   await expect(rows(page)).toHaveCount(100);
-  await expect(page.getByText('Only the first 100 links are shown.')).toBeVisible();
-  await expect(rows(page).first()).toContainText('.txt');
+  await expect(page.getByText('Only the newest 100 links are shown.')).toBeVisible();
+  await expect(rows(page).first()).toContainText('many-100.txt');
+  await expect(rows(page).last()).toContainText('many-1.txt');
   expect(new URL(page.url()).pathname).toBe(`/networks/${id}`);
   await page.reload();
   await expect(rows(page)).toHaveCount(100);
+
+  await act(page, 'Ban', 'spam', 100, 'only its oldest 100');
+  await expect(page.getByText('Ban: done.')).toBeVisible();
+  expect(await status(files[0]!.link)).toBe(451);
+  expect(await status(files[100]!.link)).toBe(200);
 });
 
 /** Chooses an action on all links, reads what it would do, types the phrase and confirms. */
-async function act(page: Page, action: string, reason: string) {
+async function act(page: Page, action: string, reason: string, links = 2, says = 'to confirm') {
   await press(page, 'Act on these links');
   await panel(page).getByLabel('Action').selectOption({ label: action });
   await panel(page).getByLabel('Reason').selectOption(reason);
   await press(page, 'Continue');
-  await expect(panel(page)).toContainText('to confirm');
-  await panel(page).getByLabel('to confirm').fill('apply bulk 2');
+  await expect(panel(page)).toContainText(says);
+  await panel(page).getByLabel('to confirm').fill(`apply bulk ${links}`);
   await panel(page).getByRole('button', { name: action, exact: true }).click();
   await expect(panel(page)).toHaveCount(0);
 }
@@ -196,7 +203,11 @@ for (const [action, ip, check] of [
     expect(await status(files[0]!.link)).toBe(200);
     await act(page, action, 'spam');
     for (const file of files) expect(await status(file.link)).not.toBe(200);
-    expect(server.sql(`SELECT count(*) FROM fhost.restrictions WHERE ${check} AND lifted_at IS NULL`)).toBe('2');
+    const own = files.map((file) => `'${file.subject}'`).join(', ');
+    expect(
+      server.sql(`SELECT count(*) FROM fhost.restrictions WHERE ${check} AND lifted_at IS NULL
+                  AND digest IN (SELECT digest FROM fhost.payloads WHERE subject_id IN (${own}))`),
+    ).toBe('2');
     // Only a link's own removal marks it; a block of the file does not.
     if (action === 'Remove link') await expect(rows(page).first()).toContainText('restricted');
   });
