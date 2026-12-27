@@ -99,12 +99,14 @@ export async function spawnStaff(): Promise<StaffServer> {
     proxy?.closeAllConnections();
     proxy?.close();
     await server?.stop();
-    psql(base, `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
     fs.rmSync(tmp, { recursive: true, force: true });
+    psql(base, `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   };
 
   try {
     psql(base, `CREATE DATABASE ${name}`);
+    // Commits need not reach the disk here: a slow one held requests back for seconds.
+    psql(base, `ALTER DATABASE ${name} SET synchronous_commit = off`);
 
     proxy = https.createServer(certificate(tmp), (request, response) => {
       const upstream = http.request(
