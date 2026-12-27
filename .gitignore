@@ -5,3 +5,6 @@
 /tests/browser/node_modules/
 /tests/browser/test-results/
 /tests/browser/playwright-report/
+/dashboard/node_modules/
+/dashboard/dist/*
+!/dashboard/dist/.gitkeep

@@ -1,0 +1,46 @@
+:root {
+  color-scheme: light dark;
+  --bg: #e9edf1;
+  --panel: #fff;
+  --ink: #17222d;
+  --soft: #566473;
+  --line: #cbd4dc;
+  --blue: #0f4c81;
+  --onblue: #fff;
+  --pick: #dce9f5;
+  --bad: #a3262a;
+  --warn: #7d5300;
+  --good: #21683f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15202a;
+    --panel: #1d2a36;
+    --ink: #e8eef3;
+    --soft: #a3b2bf;
+    --line: #364756;
+    --blue: #7db8ec;
+    --onblue: #0c1822;
+    --pick: #28405a;
+    --bad: #ff9c97;
+    --warn: #f0c06a;
+    --good: #86d3a3;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.45 "Segoe UI", Ubuntu, "Noto Sans", system-ui, sans-serif;
+}
+
+h1 {
+  margin: 24px 20px;
+  font-size: 22px;
+}
