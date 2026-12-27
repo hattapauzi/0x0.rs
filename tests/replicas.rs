@@ -303,7 +303,10 @@ async fn same_file_through_two_replicas_stores_and_scans_once(pool: PgPool) {
 #[sqlx::test]
 async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool: PgPool) {
     let site = Site::new(&pool).await;
-    let payload: Vec<u8> = (0..64 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+    // Larger than loopback TCP buffers so the download stays open across SIGTERM.
+    let payload: Vec<u8> = (0..8 * 1024 * 1024)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
     let leaked = Box::leak(payload.into_boxed_slice());
     let link = site.publish(leaked, "large").await;
     let dl_path = format!("/download/{}{}", link.id, link.extension);
@@ -317,7 +320,7 @@ async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool:
     .await;
     let b = replica_with_settings(&site, &scratch, &[]).await;
 
-    // 1. Slow download that reads only headers and pauses.
+    // 1. Slow download that reads only the first 64 bytes and pauses.
     let mut dl_stream = TcpStream::connect(a.public).await.unwrap();
     let dl_req = format!("GET {dl_path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", a.public);
     dl_stream.write_all(dl_req.as_bytes()).await.unwrap();
@@ -334,21 +337,29 @@ async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool:
     sleep(Duration::from_millis(100)).await;
     a.signal(libc::SIGTERM);
 
-    // Staff /healthz = 200, /readyz = 503, new staff API request = 503 with Retry-After.
+    // Public port stops accepting connections at once.
+    assert!(
+        TcpStream::connect(a.public).await.is_err(),
+        "public listener must stop accepting on SIGTERM"
+    );
+
+    // Staff /healthz = 200, /readyz = 503, new staff API & dashboard requests = 503 with Retry-After.
     let (health_st, _) = raw(a.admin, "GET", "/healthz", &[], "").await;
     let (ready_st, _) = raw(a.admin, "GET", "/readyz", &[], "").await;
     assert_eq!(health_st, 200);
     assert_eq!(ready_st, 503);
 
-    let (api_st, api_body) = raw(
-        a.admin,
-        "GET",
-        "/api/v1/status",
-        &[("Host", HOST)],
-        "",
-    )
-    .await;
-    assert_eq!(api_st, 503, "{api_body}");
+    for path in ["/api/v1/status", "/"] {
+        let mut s = TcpStream::connect(a.admin).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let (st, head, body) = read_http_response(&mut s).await;
+        assert_eq!(st, 503, "{path}: {body}");
+        assert!(
+            head.to_ascii_lowercase().contains("retry-after:"),
+            "{path}: {head}"
+        );
+    }
 
     // Wait past the 10s ordinary drain window; replica A must STILL be running for the upload.
     sleep(Duration::from_secs(11)).await;
@@ -382,7 +393,9 @@ async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool:
 #[sqlx::test]
 async fn slow_download_alone_does_not_hold_shutdown_past_ordinary_drain(pool: PgPool) {
     let site = Site::new(&pool).await;
-    let link = site.publish(b"slow-download-body", "dl").await;
+    // Larger than loopback TCP buffers so the connection stays open through the 10s window.
+    let payload: &'static [u8] = Box::leak(vec![b'd'; 8 * 1024 * 1024].into_boxed_slice());
+    let link = site.publish(payload, "dl").await;
     let scratch = site.dir.path().join("scratch");
     let mut a = replica_with_settings(&site, &scratch, &[("SERVER_DRAIN_SECONDS", "60")]).await;
 
@@ -408,11 +421,15 @@ async fn slow_download_alone_does_not_hold_shutdown_past_ordinary_drain(pool: Pg
     .await
     .expect("slow download held shutdown past ordinary drain");
     assert!(status.success(), "expected exit 0, got {status}");
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(16),
-        "shutdown took {:?} instead of ~10s",
-        started.elapsed()
+        elapsed >= Duration::from_secs(9) && elapsed < Duration::from_secs(16),
+        "shutdown took {elapsed:?}, expected ~10s ordinary drain"
     );
+    // Download was cut off when the process exited, well short of 8 MiB.
+    let mut rest = Vec::new();
+    let _ = dl_stream.read_to_end(&mut rest).await;
+    assert!(rest.len() < payload.len());
 }
 
 #[sqlx::test]

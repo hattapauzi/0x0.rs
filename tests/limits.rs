@@ -601,6 +601,40 @@ async fn refund_returns_only_its_own_window(pool: PgPool) {
     assert!(ended);
 }
 
+#[sqlx::test]
+async fn keep_alive_renews_idle_permit_until_dropped(pool: PgPool) {
+    let cfg = LimitConfig {
+        uploads_per_client: 1,
+        uploads_global: 1,
+        upload_lease_ttl: Duration::from_millis(180),
+        ..test_config()
+    };
+    let limiter = Limiter::new(pool.clone(), cfg);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+    let permit = limiter
+        .reserve(RateKey::client(ip), Class::Upload)
+        .await
+        .unwrap();
+    let keep = permit.keep_alive().expect("upload permit has lease");
+
+    // Longer than 180ms TTL without any charge() or renew() calls: slot stays held.
+    sleep(Duration::from_millis(300)).await;
+    assert!(matches!(
+        limiter.reserve(RateKey::client(ip), Class::Upload).await,
+        Err(LimitError::ClientRateLimited { .. })
+    ));
+
+    // Dropping keep_alive stops renewal, so the lease expires after TTL.
+    drop(keep);
+    sleep(Duration::from_millis(250)).await;
+    let next = limiter
+        .reserve(RateKey::client(ip), Class::Upload)
+        .await
+        .unwrap();
+    next.release().await.unwrap();
+    permit.release().await.unwrap();
+}
+
 /// A reservation reads the clock before it can see the row a concurrent refund is emptying.
 /// Its charge must still open a live window rather than join the one being ended.
 #[sqlx::test]
