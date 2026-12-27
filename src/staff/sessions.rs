@@ -33,6 +33,7 @@ pub struct Principal {
     auth_revision: i64,
     name: String,
     csrf_token: Zeroizing<String>,
+    expires_at: DateTime<Utc>,
 }
 
 impl Principal {
@@ -43,6 +44,7 @@ impl Principal {
         auth_revision: i64,
         name: String,
         csrf_token: String,
+        expires_at: DateTime<Utc>,
     ) -> Self {
         Self {
             account_id,
@@ -51,6 +53,7 @@ impl Principal {
             auth_revision,
             name,
             csrf_token: Zeroizing::new(csrf_token),
+            expires_at,
         }
     }
 
@@ -76,6 +79,11 @@ impl Principal {
 
     pub fn csrf_token(&self) -> &str {
         &self.csrf_token
+    }
+
+    /// When the session ends, however much it is used.
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
     }
 
     /// Enforces that this principal's role grants `permission`.
@@ -314,6 +322,7 @@ pub(crate) async fn login(
         auth_revision,
         normalized,
         csrf_hex.to_string(),
+        expires_at,
     );
 
     Ok(LoginResult {
@@ -344,6 +353,7 @@ pub(crate) async fn authenticate(
                 s.account_id,
                 s.csrf_token,
                 s.auth_revision,
+                s.expires_at,
                 a.name,
                 a.role
          FROM fhost.staff_sessions s
@@ -373,6 +383,7 @@ pub(crate) async fn authenticate(
         row.get("auth_revision"),
         row.get("name"),
         row.get("csrf_token"),
+        row.get("expires_at"),
     ))
 }
 

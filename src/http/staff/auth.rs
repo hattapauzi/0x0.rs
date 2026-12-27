@@ -11,7 +11,7 @@ use zero_host::staff::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_mutation, authenticate_session, client_ip,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_read, client_ip,
     ensure_empty_body, json_response, parse_page_query, read_json_body, reject_unexpected_query,
 };
 
@@ -37,6 +37,7 @@ struct MeResponse {
     name: String,
     role: &'static str,
     csrf_token: String,
+    expires_at: String,
     version: &'static str,
 }
 
@@ -165,12 +166,13 @@ async fn handle_me(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     reject_unexpected_query(uri)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let body = MeResponse {
         account_id: principal.account_id().to_string(),
         name: principal.name().to_owned(),
         role: principal.role().as_str(),
         csrf_token: principal.csrf_token().to_owned(),
+        expires_at: principal.expires_at().to_rfc3339(),
         version: env!("CARGO_PKG_VERSION"),
     };
     json_response(StatusCode::OK, &body)
@@ -275,7 +277,7 @@ async fn handle_list_tokens(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     let (after, limit) = parse_page_query(uri, MAX_TOKEN_PAGE_LIMIT, MAX_TOKEN_PAGE_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = state
         .staff
         .list_tokens(&principal, after, limit)

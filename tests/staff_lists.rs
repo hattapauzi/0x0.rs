@@ -1199,3 +1199,65 @@ async fn file_history_includes_links_restrictions_system_and_actor_names(pool: P
         401
     );
 }
+
+#[sqlx::test]
+async fn file_answer_tells_when_the_content_last_scanned_clean(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    let link = site.publish(b"clean-at-bytes", "c").await;
+    let path = format!("/api/v1/files/{}", site.content_subject(&link).await);
+    let digest = sha(b"clean-at-bytes");
+    let file = async || {
+        let (status, file) = get(addr, &admin, &path).await;
+        assert_eq!(status, 200, "{file}");
+        file
+    };
+
+    let never = file().await;
+    assert_eq!(never.get("clean_at"), Some(&serde_json::Value::Null));
+    assert!(never["scan_failure"].is_null(), "{never}");
+
+    sqlx::query(
+        "INSERT INTO fhost.scans (digest, clean_at, clean_revision, engine, signatures)
+         VALUES ($1, '2026-01-02T03:04:05Z', 1, 'test', 1)",
+    )
+    .bind(&digest)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clean = file().await;
+    assert_eq!(clean["clean_at"], "2026-01-02T03:04:05+00:00");
+    assert!(clean["scan_failure"].is_null(), "{clean}");
+
+    sqlx::query("UPDATE fhost.scans SET failure = 'scanner', failures = 1 WHERE digest = $1")
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failing = file().await;
+    assert_eq!(failing["clean_at"], clean["clean_at"]);
+    assert_eq!(failing["scan_failure"]["failure"], "scanner");
+
+    sqlx::query(
+        "UPDATE fhost.scans SET infected_at = now(), detection = 'Test.Signature'
+         WHERE digest = $1",
+    )
+    .bind(&digest)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fhost.restrictions
+             (id, scope, digest, source, kind, reason, created_by_kind)
+         VALUES (gen_random_uuid(), 'digest', $1, 'scanner', 'malware', 'malware', 'system')",
+    )
+    .bind(&digest)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let infected = file().await;
+    assert_eq!(infected["clean_at"], clean["clean_at"]);
+    assert_eq!(infected["malware"]["detection"], "Test.Signature");
+}
