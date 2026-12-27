@@ -1062,6 +1062,15 @@ async fn read_picture_records<R: AsyncRead + Unpin>(
     collected: Arc<std::sync::Mutex<Vec<Picture>>>,
 ) -> Result<(), MediaError> {
     let mut reader = tokio::io::BufReader::new(reader);
+    // A worker that refuses the file writes nothing: its exit status says why.
+    if reader
+        .fill_buf()
+        .await
+        .map_err(|_| MediaError::Unavailable)?
+        .is_empty()
+    {
+        return Ok(());
+    }
     let mut header = [0u8; 8];
     reader
         .read_exact(&mut header)

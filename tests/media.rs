@@ -1036,6 +1036,15 @@ async fn raster_decode_valid_formats_and_busy_limit() {
         Err(MediaError::TooLarge)
     );
 
+    // The pictures mode reports the same refusal, not a damaged file.
+    let pick = media::Pick::At(vec![0]);
+    assert_eq!(
+        media::pictures(&mut huge_scratch, &format_facts("png"), pick, &cfg)
+            .await
+            .err(),
+        Some(MediaError::TooLarge)
+    );
+
     // Bounded concurrency: 4 slow workers saturate slots, 5th returns MediaError::Busy.
     let worker = dir.path().join("slow-decode-worker.sh");
     fs::write(&worker, "#!/bin/sh\nsleep 0.5\nprintf '1x1\\n'\n").unwrap();

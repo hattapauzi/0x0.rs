@@ -3494,6 +3494,28 @@ mod tests {
     }
 
     #[test]
+    fn an_outdated_list_keeps_showing_its_rows_when_the_reload_fails() {
+        let (mut app, reqs) = App::new(admin_me());
+        let [s1, s2] = [(); 2].map(|()| Uuid::new_v4());
+        for request in reqs {
+            let _ = app.answer(
+                request,
+                Ok(
+                    json!({ "files": [file_json(s1, "a.jpg"), file_json(s2, "stays.jpg")],
+                    "next_after": null }),
+                ),
+            );
+        }
+        let _ = app.event(key(KeyCode::Enter));
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s1]));
+        let _ = app.apply_action_success(ActionKind::Ban, &json!({ "results": [] }));
+        for request in app.event(key(KeyCode::Esc)) {
+            let _ = app.answer(request, Err(Failure::Offline));
+        }
+        assert!(shown(&app).contains("stays.jpg"), "{}", shown(&app));
+    }
+
+    #[test]
     fn a_pasted_password_fills_the_sign_in_again_field() {
         let (mut app, reqs) = App::new(admin_me());
         let _ = app.answer(reqs[0].clone(), Err(Failure::Unauthenticated));

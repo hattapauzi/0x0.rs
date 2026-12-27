@@ -195,7 +195,8 @@ fn draw_files(app: &App, area: Rect, frame: &mut Frame) {
 }
 
 fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
-    if !list.loaded {
+    // An outdated list keeps what it shows while it loads again: keys still act on its rows.
+    if !list.loaded && list.rows.is_empty() {
         frame.render_widget(Paragraph::new(" Loading..."), area);
         return;
     }
