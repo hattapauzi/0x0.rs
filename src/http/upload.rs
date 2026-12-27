@@ -522,10 +522,6 @@ async fn finish_staged_upload(
         validation?;
     }
 
-    if let Some(bearer) = fetch_bearer {
-        verify_fetch_token(state, bearer).await?;
-    }
-
     let context = UploadContext::new(ip, state.access.attribution_days);
     let media = nsfw::is_media(&facts.class, name.extension());
     let mut rechecks = 0;

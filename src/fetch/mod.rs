@@ -138,7 +138,11 @@ pub async fn fetch_to_catalog(
     let (mut response, declared_len) = loop {
         let remaining_before_lookup = deadline.saturating_duration_since(Instant::now());
         if remaining_before_lookup.is_zero() {
-            return Err(FetchError::UrlNotAllowed);
+            return Err(if redirects > 0 {
+                FetchError::GatewayTimeout
+            } else {
+                FetchError::UrlNotAllowed
+            });
         }
         let lookup_budget = options.connect_timeout.min(remaining_before_lookup);
         let (host, _port, checked_addrs) = options
@@ -163,6 +167,7 @@ pub async fn fetch_to_catalog(
             addrs: checked_addrs.clone(),
         };
         let client = reqwest::Client::builder()
+            .http1_only()
             .no_proxy()
             .redirect(redirect::Policy::none())
             .user_agent(concat!("0x0/", env!("CARGO_PKG_VERSION")))
@@ -723,5 +728,59 @@ mod tests {
         .unwrap();
         assert_eq!(staged.size(), 4);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[sqlx::test]
+    async fn refuses_redirects_to_disallowed_destinations(pool: PgPool) {
+        let (_dir, catalog) = test_catalog(&pool);
+        let limiter = Limiter::new(pool, LimitConfig::default());
+
+        let (addr, _srv) = spawn_raw_server(|mut s| {
+            Box::pin(async move {
+                let req = read_req(&mut s).await;
+                let port = s.local_addr().unwrap().port();
+                let target = if req.contains("/to-deny") {
+                    format!("http://127.0.0.10:{port}/blocked.txt")
+                } else if req.contains("/to-port") {
+                    "http://127.0.0.1:8080/blocked.txt".to_owned()
+                } else if req.contains("/to-scheme") {
+                    "ftp://127.0.0.1/blocked.txt".to_owned()
+                } else if req.contains("/to-own") {
+                    format!("http://files.example.test:{port}/blocked.txt")
+                } else {
+                    "https://127.0.0.1/ok".to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            })
+        })
+        .await;
+
+        let mut opt = opts(addr.port(), 256);
+        opt.policy = DestinationPolicy::new(
+            vec![addr.port()],
+            vec!["127.0.0.10/32".parse().unwrap()],
+            "https://files.example.test",
+            None,
+        );
+
+        for path in ["/to-deny", "/to-port", "/to-scheme", "/to-own"] {
+            let mut permit = limiter
+                .reserve(RateKey::token(Uuid::new_v4()), Class::Fetch)
+                .await
+                .unwrap();
+            let err = fetch_to_catalog(
+                &format!("http://127.0.0.1:{}{path}", addr.port()),
+                &opt,
+                &catalog,
+                &mut permit,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(matches!(err, FetchError::UrlNotAllowed), "{path}: {err:?}");
+        }
     }
 }
