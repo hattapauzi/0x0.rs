@@ -16,4 +16,11 @@ describe('ApiError', () => {
     expect(error.message).toContain('Try again in 7 s.');
     expect(error).toMatchObject({ kind: 'busy', reason: 'too many requests', retryAfter: 7 });
   });
+
+  test('an unknown result never suggests trying again', () => {
+    const error = new ApiError('unknown', 'service unavailable', 5);
+    expect(error.message).toContain('Reason: service unavailable.');
+    expect(error.message).not.toContain('Try again');
+    expect(error.retryAfter).toBeUndefined();
+  });
 });

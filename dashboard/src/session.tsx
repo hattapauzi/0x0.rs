@@ -89,7 +89,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     // Only the newest check may show the page again.
     if (mine !== newest.current || found === 'ended') return;
     flushSync(() => setCover(found === 'same' ? null : 'unreachable'));
-    if (found === 'same') (focused.current as HTMLElement | null)?.focus();
+    if (found !== 'same') return;
+    (focused.current as HTMLElement | null)?.focus();
+    focused.current = null;
   }
 
   useEffect(() => {
@@ -119,7 +121,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setLeaving(null);
       setMe(found);
     } catch (error) {
-      closeSession();
+      // The cookie is set already: without this a reload would be signed in.
+      const token = closeSession();
+      if (token !== null) void leave(token);
       throw error;
     }
   }

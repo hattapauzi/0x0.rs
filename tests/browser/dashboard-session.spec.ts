@@ -80,6 +80,15 @@ test('a wrong password says so', async ({ page }) => {
   await expect(signInHeading(page)).toBeVisible();
 });
 
+test('a sign-in whose /me fails leaves no session behind', async ({ page }) => {
+  await page.goto(server.origin);
+  await expect(signInHeading(page)).toBeVisible();
+  await page.route('**/api/v1/me', (route) => route.abort());
+  await submit(page, server.admin);
+  await expect(page.getByRole('alert')).toContainText('cannot be reached');
+  await expect.poll(openSessions).toBe('');
+});
+
 test('a reload stays signed in, on the same page', async ({ page }) => {
   await signIn(page);
   await page.getByRole('link', { name: 'Audit' }).click();

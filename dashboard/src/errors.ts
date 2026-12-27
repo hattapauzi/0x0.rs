@@ -25,6 +25,8 @@ export class ApiError extends Error {
   readonly retryAfter?: number;
 
   constructor(kind: ErrorKind, reason?: string, retryAfter?: number) {
+    // A wait would invite repeating a change that may have been made.
+    if (kind === 'unknown') retryAfter = undefined;
     let message = sentences[kind];
     if (reason) message += ` Reason: ${reason}.`;
     if (retryAfter !== undefined) message += ` Try again in ${retryAfter} s.`;
