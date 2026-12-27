@@ -867,3 +867,22 @@ fn a_long_link_keeps_its_state_and_expiry_on_the_file_page_at_80_columns() {
     assert!(shown.contains("active"), "{shown}");
     assert!(shown.contains("2027-12-27"), "{shown}");
 }
+
+#[test]
+fn the_list_says_why_a_file_is_listed_in_full_at_80_columns() {
+    let (mut app, requests) = App::new(me(Role::Admin));
+    let row = |name: &str, block: Value, unchecked: Value| {
+        json!({ "subject": Uuid::new_v4().to_string(), "name": name, "blocked": false,
+            "stored": true, "link_count": 1, "restriction_count": 0, "block": block,
+            "unchecked": unchecked })
+    };
+    let page = json!({ "next_after": null, "files": [
+        row("a.png", json!({ "kind": "quarantine", "source": "manual", "created_at": "x" }),
+            json!([])),
+        row("b.png", Value::Null, json!([{ "check": "nsfw", "failure": "unsupported" }])),
+    ] });
+    app.answer(requests[0].clone(), Ok(page));
+    let shown = screen(&app);
+    assert!(shown.contains("blocked: quarantine (manual)"), "{shown}");
+    assert!(shown.contains("not checked: nsfw unsupported"), "{shown}");
+}

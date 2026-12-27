@@ -213,8 +213,8 @@ fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
     let width = area.width as usize;
     let kind_col = 12usize;
     let size_col = 8usize;
-    let detail_col = 24usize;
-    // prefix(3) + name + sep(2) + kind(12) + sep(2) + size(8) + sep(2) + detail(24)
+    let detail_col = 29usize; // "not checked: nsfw unsupported"
+    // prefix(3) + name + sep(2) + kind(12) + sep(2) + size(8) + sep(2) + detail(29)
     let fixed = 3 + 2 + kind_col + 2 + size_col + 2 + detail_col;
     let name_col = width.saturating_sub(fixed).max(12);
 
