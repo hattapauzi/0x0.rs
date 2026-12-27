@@ -38,6 +38,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     admin_bind: Option<String>,
     #[arg(long, global = true)]
+    server_drain_seconds: Option<u32>,
+    #[arg(long, global = true)]
     public_origin: Option<String>,
     #[arg(long, global = true)]
     public_ui: Option<bool>,
@@ -67,6 +69,10 @@ pub struct Cli {
     media_sandbox_socket: Option<String>,
     #[arg(long, global = true)]
     scan_clamd_socket: Option<String>,
+    #[arg(long, global = true)]
+    scan_wait_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    scan_uploads: Option<u32>,
     #[arg(long, global = true)]
     scan_nsfw_scorer_socket: Option<String>,
     #[arg(long, global = true)]
@@ -111,6 +117,10 @@ pub struct Cli {
     access_uploads_global: Option<u32>,
     #[arg(long, global = true)]
     access_costly_jobs_global: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    access_upload_idle_seconds: Option<u32>,
     #[arg(long, global = true)]
     access_previews: Option<u32>,
     #[arg(long, global = true)]
@@ -541,6 +551,7 @@ impl fmt::Debug for DatabaseSettings {
 pub struct Settings {
     pub public_bind: SocketAddr,
     pub admin_bind: SocketAddr,
+    pub server_drain: Duration,
     pub database: PgConnectOptions,
     pub database_max_connections: u32,
     pub public: PublicSettings,
@@ -548,6 +559,8 @@ pub struct Settings {
     pub media_sandbox_socket: Option<PathBuf>,
     pub scan_clamd_socket: Option<PathBuf>,
     pub scan_max_bytes: u64,
+    pub scan_wait: Duration,
+    pub scan_uploads: usize,
     pub scan_nsfw_scorer_socket: Option<PathBuf>,
     /// The frame sidecar, apart from the poster sidecar; without it videos need `bwrap`.
     pub scan_nsfw_frames_socket: Option<PathBuf>,
@@ -587,6 +600,7 @@ impl Settings {
             public::StorageSettings::S3 { .. } => "s3",
         };
         ServerSettings {
+            server_drain_seconds: self.server_drain.as_secs(),
             database_max_connections: self.database_max_connections,
             public_origin: self.public.origin.clone(),
             public_ui: self.public.ui,
@@ -604,6 +618,8 @@ impl Settings {
             access_costly_jobs_per_client: self.access.costly_jobs_per_client,
             access_uploads_global: self.access.uploads_global,
             access_costly_jobs_global: self.access.costly_jobs_global,
+            access_upload_seconds: self.access.upload_seconds,
+            access_upload_idle_seconds: self.access.upload_idle_seconds,
             access_previews: self.access.preview.previews,
             access_preview_seconds: self.access.preview.seconds,
             access_preview_pictures: self.access.preview.pictures,
@@ -611,6 +627,8 @@ impl Settings {
             access_preview_max_bytes: self.access.preview.max_bytes,
             access_status_seconds: self.access.status_seconds,
             scan_max_bytes: self.scan_max_bytes,
+            scan_wait_seconds: self.scan_wait.as_secs(),
+            scan_uploads: self.scan_uploads,
             scan_nsfw_score_seconds: self.scan_nsfw_per_frame.as_secs(),
             scan_nsfw_decode_seconds: self.scan_nsfw_decode.as_secs(),
             scan_nsfw_decoders: self.scan_nsfw_decoders,
@@ -670,6 +688,8 @@ struct MediaFileConfig {
 #[serde(deny_unknown_fields)]
 struct ScanFileConfig {
     clamd_socket: Option<String>,
+    wait_seconds: Option<u32>,
+    uploads: Option<u32>,
     nsfw_scorer_socket: Option<String>,
     nsfw_frames_socket: Option<String>,
     max_bytes: Option<u64>,
@@ -698,6 +718,7 @@ struct DatabaseConfig {
 struct ServerConfig {
     public_bind: Option<String>,
     admin_bind: Option<String>,
+    drain_seconds: Option<u32>,
 }
 
 impl Settings {
@@ -862,6 +883,16 @@ impl Settings {
             ));
         }
 
+        let server_drain = load_range_duration(
+            cli.server_drain_seconds,
+            lookup("SERVER_DRAIN_SECONDS"),
+            file.server.drain_seconds,
+            120,
+            10,
+            3600,
+            "server: SERVER_DRAIN_SECONDS must be between 10 and 3600",
+        )?;
+
         let database = load_database(
             lookup("DATABASE_URL"),
             lookup("DATABASE_URL_FILE"),
@@ -912,6 +943,24 @@ impl Settings {
             "scan: clamd_socket must be a non-empty valid path",
         )?;
         let scan_max_bytes = load_scan_max_bytes(lookup("SCAN_MAX_BYTES"), file.scan.max_bytes)?;
+        let scan_wait = load_range_duration(
+            cli.scan_wait_seconds,
+            lookup("SCAN_WAIT_SECONDS"),
+            file.scan.wait_seconds,
+            300,
+            30,
+            3600,
+            "scan: SCAN_WAIT_SECONDS must be between 30 and 3600",
+        )?;
+        let scan_uploads = load_range_usize(
+            cli.scan_uploads,
+            lookup("SCAN_UPLOADS"),
+            file.scan.uploads,
+            4,
+            1,
+            16,
+            "scan: SCAN_UPLOADS must be between 1 and 16",
+        )?;
         if scan_clamd_socket.is_some() && public.max_bytes > scan_max_bytes {
             return Err(ConfigError(
                 "scan: public max_bytes must not exceed scan max_bytes",
@@ -920,6 +969,7 @@ impl Settings {
         Ok(Self {
             public_bind,
             admin_bind,
+            server_drain,
             database,
             database_max_connections,
             public,
@@ -927,6 +977,8 @@ impl Settings {
             media_sandbox_socket,
             scan_clamd_socket,
             scan_max_bytes,
+            scan_wait,
+            scan_uploads,
             scan_nsfw_scorer_socket,
             scan_nsfw_frames_socket,
             scan_nsfw_per_frame,
@@ -972,6 +1024,38 @@ fn load_expired_link_days(
         return Err(ConfigError(GUIDANCE));
     }
     Ok(days)
+}
+
+fn load_range_duration(
+    cli: Option<u32>,
+    env: Option<String>,
+    file: Option<u32>,
+    default: u32,
+    min: u32,
+    max: u32,
+    guidance: &'static str,
+) -> Result<Duration, ConfigError> {
+    let seconds = access::number(cli, env, file, default, guidance)?;
+    if !(min..=max).contains(&seconds) {
+        return Err(ConfigError(guidance));
+    }
+    Ok(Duration::from_secs(seconds.into()))
+}
+
+fn load_range_usize(
+    cli: Option<u32>,
+    env: Option<String>,
+    file: Option<u32>,
+    default: u32,
+    min: u32,
+    max: u32,
+    guidance: &'static str,
+) -> Result<usize, ConfigError> {
+    let count = access::number(cli, env, file, default, guidance)?;
+    if !(min..=max).contains(&count) {
+        return Err(ConfigError(guidance));
+    }
+    Ok(count as usize)
 }
 
 fn load_scan_nsfw_per_frame(
@@ -1911,6 +1995,78 @@ mod tests {
             assert!(
                 err.is_err(),
                 "should reject non-loopback HTTP {remote_http}"
+            );
+        }
+    }
+
+    #[test]
+    fn v08_drain_and_scan_limit_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let defaults = load(&path, &["check"], fixture_database).unwrap();
+        assert_eq!(defaults.server_drain, Duration::from_secs(120));
+        assert_eq!(defaults.scan_wait, Duration::from_secs(300));
+        assert_eq!(defaults.scan_uploads, 4);
+        assert_eq!(defaults.access.upload_seconds, 900);
+        assert_eq!(defaults.access.upload_idle_seconds, 30);
+
+        let min = load(
+            &path,
+            &["check"],
+            |key| match key {
+                "SERVER_DRAIN_SECONDS" => Some("10".into()),
+                "SCAN_WAIT_SECONDS" => Some("30".into()),
+                "SCAN_UPLOADS" => Some("1".into()),
+                "ACCESS_UPLOAD_SECONDS" => Some("60".into()),
+                "ACCESS_UPLOAD_IDLE_SECONDS" => Some("5".into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert_eq!(min.server_drain, Duration::from_secs(10));
+        assert_eq!(min.scan_wait, Duration::from_secs(30));
+        assert_eq!(min.scan_uploads, 1);
+
+        let max = load(
+            &path,
+            &["check"],
+            |key| match key {
+                "SERVER_DRAIN_SECONDS" => Some("3600".into()),
+                "SCAN_WAIT_SECONDS" => Some("3600".into()),
+                "SCAN_UPLOADS" => Some("16".into()),
+                "ACCESS_UPLOAD_SECONDS" => Some("86400".into()),
+                "ACCESS_UPLOAD_IDLE_SECONDS" => Some("600".into()),
+                _ => fixture_database(key),
+            },
+        )
+        .unwrap();
+        assert_eq!(max.server_drain, Duration::from_secs(3600));
+        assert_eq!(max.scan_wait, Duration::from_secs(3600));
+        assert_eq!(max.scan_uploads, 16);
+
+        for (key, bad) in [
+            ("SERVER_DRAIN_SECONDS", "9"),
+            ("SERVER_DRAIN_SECONDS", "3601"),
+            ("SCAN_WAIT_SECONDS", "29"),
+            ("SCAN_WAIT_SECONDS", "3601"),
+            ("SCAN_UPLOADS", "0"),
+            ("SCAN_UPLOADS", "17"),
+            ("ACCESS_UPLOAD_SECONDS", "59"),
+            ("ACCESS_UPLOAD_SECONDS", "86401"),
+            ("ACCESS_UPLOAD_IDLE_SECONDS", "4"),
+            ("ACCESS_UPLOAD_IDLE_SECONDS", "601"),
+        ] {
+            assert!(
+                load(&path, &["check"], |k| {
+                    if k == key {
+                        Some(bad.into())
+                    } else {
+                        fixture_database(k)
+                    }
+                })
+                .is_err(),
+                "{key}={bad}"
             );
         }
     }

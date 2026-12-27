@@ -713,6 +713,16 @@ impl Limiter {
     }
 }
 
+pub struct PermitKeepAlive {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PermitKeepAlive {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub struct Permit {
     inner: Option<PermitInner>,
 }
@@ -808,6 +818,37 @@ impl Permit {
             Some(inner) => inner.maybe_renew_lease().await,
             None => Err(LimitError::Unavailable),
         }
+    }
+
+    /// Spawns a background timer that keeps this concurrency lease alive until dropped.
+    pub fn keep_alive(&self) -> Option<PermitKeepAlive> {
+        let inner = self.inner.as_ref()?;
+        let (slot_id, lease_ttl) = (inner.slot_id?, inner.lease_ttl?);
+        let pool = inner.limiter.pool.clone();
+        let interval = (lease_ttl / 3)
+            .min(Duration::from_secs(10))
+            .max(Duration::from_millis(20));
+        let task = tokio::spawn(async move {
+            let Ok(lease_ms) = to_millis(lease_ttl) else {
+                return;
+            };
+            loop {
+                tokio::time::sleep(interval).await;
+                let res = sqlx::query(
+                    "UPDATE fhost.rate_leases
+                     SET expires_at = clock_timestamp() + $2::bigint * interval '1 millisecond'
+                     WHERE slot_id = $1 AND expires_at > clock_timestamp()",
+                )
+                .bind(slot_id)
+                .bind(lease_ms)
+                .execute(&pool)
+                .await;
+                if matches!(res, Ok(done) if done.rows_affected() == 0) {
+                    break;
+                }
+            }
+        });
+        Some(PermitKeepAlive { task })
     }
 
     /// Settles unused pre-reserved credit and releases the concurrency slot.

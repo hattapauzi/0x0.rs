@@ -1,6 +1,13 @@
 //! The scan policy and the scan results, shared by every server through PostgreSQL.
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::Ordering,
+    },
+    time::Duration,
+};
 
 use futures_util::FutureExt;
 use sqlx::{
@@ -384,6 +391,17 @@ impl Catalog {
         engine: Engine,
         slot: OwnedSemaphorePermit,
     ) -> Option<Result<(), ScanGate>> {
+        struct ScanGuard<'a>(&'a Catalog);
+        impl Drop for ScanGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.active_scans.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.0.scans_idle.notify_waiters();
+                }
+            }
+        }
+        self.active_scans.fetch_add(1, Ordering::AcqRel);
+        let _guard = ScanGuard(self);
+
         let (token, revision) = match self.take_lease(staged.digest, &engine).await {
             Ok(lease) => lease?,
             Err(_) => return Some(Err(ScanGate::Unavailable)),
@@ -397,7 +415,25 @@ impl Catalog {
                 .map_err(|_| ScanError::Source)?;
             scanner.scan(bytes, staged.size, staged.digest).await
         };
-        let verdict = verdict_of(scan).await;
+        let mut scan_stop = self.scan_stop.clone();
+        let verdict = if *scan_stop.borrow() {
+            drop(slot);
+            let _ = self.release_scan_lease(staged.digest, token).await;
+            return Some(Err(ScanGate::Unavailable));
+        } else {
+            let outcome = tokio::select! {
+                verdict = verdict_of(scan) => Some(verdict),
+                _ = scan_stop.wait_for(|&stopping| stopping) => None,
+            };
+            match outcome {
+                Some(verdict) => verdict,
+                None => {
+                    drop(slot);
+                    let _ = self.release_scan_lease(staged.digest, token).await;
+                    return Some(Err(ScanGate::Unavailable));
+                }
+            }
+        };
         if let Err(error) = &verdict {
             tracing::warn!(%error, "upload scan gave no verdict");
         }

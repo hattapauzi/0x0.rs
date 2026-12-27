@@ -33,7 +33,7 @@ use zero_host::{
     staff::{Staff, StaffError, preview::Previews, status::StatusMonitor},
 };
 
-use crate::http::client::ClientIp;
+use crate::http::{ShutdownTracker, client::ClientIp};
 
 use credentials::{authenticate_mutation, authenticate_read};
 
@@ -72,6 +72,7 @@ pub struct StaffState {
     pub attribution_days: u32,
     pub previews: Previews,
     pub status: Arc<StatusMonitor>,
+    pub shutdown: ShutdownTracker,
     origin: Arc<OriginAuthority>,
 }
 
@@ -106,12 +107,18 @@ impl StaffState {
             attribution_days,
             previews,
             status,
+            shutdown: ShutdownTracker::default(),
             origin: Arc::new(origin),
         })
     }
 
     pub fn with_status(mut self, status: StatusMonitor) -> Self {
         self.status = Arc::new(status);
+        self
+    }
+
+    pub fn with_shutdown(mut self, shutdown: ShutdownTracker) -> Self {
+        self.shutdown = shutdown;
         self
     }
 }
@@ -259,6 +266,9 @@ async fn enforce_staff_boundary(
     req: Request,
     next: Next,
 ) -> Response {
+    if state.shutdown.is_stopping() {
+        return with_security_headers(StaffHttpError::Unavailable(1).into_response());
+    }
     if let Err(err) = check_request_boundary(&state, req.method(), req.uri(), req.headers()) {
         return with_security_headers(err.into_response());
     }

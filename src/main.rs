@@ -786,7 +786,9 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         .public
         .catalog(pool.clone())
         .map_err(|_| "storage: failed to initialize catalog")?;
-    let catalog = with_scorer(catalog, scoring).with_score_slots(settings.scan_nsfw_uploads);
+    let catalog = with_scorer(catalog, scoring)
+        .with_scan_slots(settings.scan_uploads)
+        .with_score_slots(settings.scan_nsfw_uploads);
     let media_config = Arc::new(SandboxConfig::with_socket_and_scratch(
         settings.media_sandbox_socket,
         settings.public.max_bytes,
@@ -812,6 +814,9 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         scanner,
         status_settings,
         status_sockets,
+        server_drain: settings.server_drain,
+        scan_wait: settings.scan_wait,
+        shutdown: http::ShutdownTracker::default(),
     };
     http::serve(
         settings.public_bind,

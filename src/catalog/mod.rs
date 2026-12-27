@@ -29,11 +29,21 @@ pub(crate) use read::{PreviewDbFacts, decode_preview_facts};
 pub(crate) use scan::{DuePhase, Rescan};
 pub use scan::{Policy, ScanGate};
 
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
+
+pub use ingest::verified_lease_ms;
 
 use crate::{
     media::sandbox::SandboxConfig,
@@ -79,19 +89,16 @@ pub struct Catalog {
     // shortcut: one client can fill every slot, and a video that waits for the frame sidecar
     // keeps its own, holding up pictures. Cap running scorings per client if it bites.
     score_slots: Arc<Semaphore>,
+    /// Signals in-flight upload scans to abort and release their scan leases during shutdown.
+    scan_stop: watch::Receiver<bool>,
+    active_scans: Arc<AtomicUsize>,
+    scans_idle: Arc<Notify>,
 }
 
 impl Catalog {
     pub fn new(pool: PgPool, store: Store, limits: Limits) -> Result<Self, Error> {
-        let stage_lease_ms = ingest::stage_lease_ms(limits.total).ok_or(Error::Unavailable)?;
-        if limits.bytes == 0
-            || limits.bytes > i64::MAX as u64
-            || limits.idle.is_zero()
-            || limits.total.is_zero()
-            || std::time::Instant::now().checked_add(limits.idle).is_none()
-        {
-            return Err(Error::Unavailable);
-        }
+        let stage_lease_ms = ingest::validate_limits(limits)?;
+        let (_tx, scan_stop) = watch::channel(false);
         Ok(Self {
             origin: Arc::new(()),
             pool,
@@ -103,6 +110,9 @@ impl Catalog {
             scoring: None,
             scan_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
             score_slots: Arc::new(Semaphore::new(scan::SCAN_SLOTS)),
+            scan_stop,
+            active_scans: Arc::new(AtomicUsize::new(0)),
+            scans_idle: Arc::new(Notify::new()),
         })
     }
 
@@ -116,10 +126,36 @@ impl Catalog {
         self
     }
 
+    /// How many uploads this server scans at once; four unless set.
+    pub fn with_scan_slots(mut self, slots: usize) -> Self {
+        self.scan_slots = Arc::new(Semaphore::new(slots.max(1)));
+        self
+    }
+
     /// How many uploads this server scores at once; four unless set.
     pub fn with_score_slots(mut self, slots: usize) -> Self {
         self.score_slots = Arc::new(Semaphore::new(slots));
         self
+    }
+
+    /// Watches a shutdown abort signal so cut-off upload scans release their scan leases.
+    pub fn with_scan_stop(mut self, scan_stop: watch::Receiver<bool>) -> Self {
+        self.scan_stop = scan_stop;
+        self
+    }
+
+    pub fn active_scans(&self) -> usize {
+        self.active_scans.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_scans_idle(&self) {
+        while self.active_scans() > 0 {
+            let notified = self.scans_idle.notified();
+            if self.active_scans() == 0 {
+                break;
+            }
+            notified.await;
+        }
     }
 
     pub fn pool(&self) -> &PgPool {

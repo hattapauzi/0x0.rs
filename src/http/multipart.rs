@@ -44,13 +44,12 @@ pub(crate) struct MultipartLimits {
 
 impl MultipartLimits {
     pub(crate) fn for_state(state: &PublicState) -> Self {
-        let catalog = Limits::default();
         Self {
             max_payload: state.settings.max_bytes,
             max_framing: MAX_FRAMING_BYTES,
             max_headers: MAX_PART_HEADERS_BYTES,
-            idle: catalog.idle,
-            total: catalog.total,
+            idle: Duration::from_secs(u64::from(state.access.upload_idle_seconds)),
+            total: Duration::from_secs(u64::from(state.access.upload_seconds)),
         }
     }
 }
@@ -123,11 +122,12 @@ pub async fn receive(
     state: &PublicState,
     permit: Option<&mut Permit>,
 ) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
-    receive_with_limits_and_permit(
+    receive_with_limits_and_lease(
         body,
         boundary,
         &state.catalog,
         MultipartLimits::for_state(state),
+        zero_host::catalog::verified_lease_ms(state.scan_wait),
         permit,
     )
     .await
@@ -140,14 +140,23 @@ pub(crate) async fn receive_with_limits(
     catalog: &Catalog,
     limits: MultipartLimits,
 ) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
-    receive_with_limits_and_permit(body, boundary, catalog, limits, None).await
+    receive_with_limits_and_lease(
+        body,
+        boundary,
+        catalog,
+        limits,
+        zero_host::catalog::verified_lease_ms(Duration::from_secs(300)),
+        None,
+    )
+    .await
 }
 
-pub(crate) async fn receive_with_limits_and_permit(
+pub(crate) async fn receive_with_limits_and_lease(
     body: Body,
     boundary: &str,
     catalog: &Catalog,
     limits: MultipartLimits,
+    verified_lease_ms: i64,
     permit: Option<&mut Permit>,
 ) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
     if !is_valid_boundary(boundary.as_bytes()) {
@@ -162,6 +171,11 @@ pub(crate) async fn receive_with_limits_and_permit(
     let (start_tx, start_rx) = oneshot::channel::<()>();
 
     let stage_eof_ok = Arc::clone(&eof_ok);
+    let stage_limits = Limits {
+        bytes: limits.max_payload,
+        idle: limits.idle,
+        total: limits.total,
+    };
     let stage_fut = async move {
         if start_rx.await.is_err() {
             return None;
@@ -174,7 +188,11 @@ pub(crate) async fn receive_with_limits_and_permit(
             }
         })
         .boxed();
-        Some(catalog.stage(input).await)
+        Some(
+            catalog
+                .stage_with(input, stage_limits, verified_lease_ms)
+                .await,
+        )
     };
 
     let parse_fut = parse_single_file(

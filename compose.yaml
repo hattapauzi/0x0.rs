@@ -270,10 +270,13 @@ services:
         condition: service_completed_successfully
       media:
         condition: service_started
+      clamav:
+        condition: service_started
     environment:
       DATABASE_URL_FILE: /run/secrets/database_url
       PUBLIC_BIND: 0.0.0.0:8080
       ADMIN_BIND: 0.0.0.0:8082
+      SERVER_DRAIN_SECONDS:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:${PUBLIC_PORT:-8081}}
       STORAGE_BACKEND: local
       STORAGE_ROOT: /var/lib/0x0/data
@@ -282,6 +285,8 @@ services:
       SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
       # 512 MiB when unset. Keep it equal to the sizes in packaging/clamav/clamd.conf.
       SCAN_MAX_BYTES:
+      SCAN_WAIT_SECONDS:
+      SCAN_UPLOADS:
       SCAN_NSFW_SCORER_SOCKET: /run/0x0-nsfw/scorer.sock
       SCAN_NSFW_FRAMES_SOCKET: /run/0x0-frames/sandbox.sock
       # Built-in values when unset.
@@ -315,6 +320,8 @@ services:
       ACCESS_UPLOADS_GLOBAL:
       ACCESS_COSTLY_JOBS_PER_CLIENT:
       ACCESS_COSTLY_JOBS_GLOBAL:
+      ACCESS_UPLOAD_SECONDS:
+      ACCESS_UPLOAD_IDLE_SECONDS:
       ACCESS_PREVIEW_SOCKET: /run/0x0-previews/sandbox.sock
       ACCESS_PREVIEW_MAX_BYTES: ${SCAN_NSFW_MAX_BYTES:-100663296}
       ACCESS_PREVIEWS:
@@ -336,7 +343,7 @@ services:
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
     secrets:
       - database_url
-    stop_grace_period: 15s
+    stop_grace_period: ${APP_STOP_GRACE:-135s}
     healthcheck:
       test: ["CMD", "curl", "--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8082/readyz"]
       interval: 5s

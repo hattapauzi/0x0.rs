@@ -25,8 +25,6 @@ use super::{
     multipart,
 };
 
-/// The longest wait for the checks' results, from the end of the body.
-const SCAN_WAIT: Duration = Duration::from_secs(300);
 /// Further rounds of the checks for an upload that a policy change overtook.
 const RECHECKS: u32 = 2;
 /// What a client is told to wait when its file cannot be checked now.
@@ -164,7 +162,7 @@ async fn check(
         Some(scanner) => Some(scanner),
         None => required_scanner(state).await?,
     };
-    let left = || SCAN_WAIT.saturating_sub(received.elapsed());
+    let left = || state.scan_wait.saturating_sub(received.elapsed());
     if let Some(scanner) = scanner {
         await_scan(state, scanner, staged, left(), permit).await?;
     }
@@ -176,6 +174,9 @@ async fn check(
 }
 
 async fn handle_upload(state: PublicState, request: Request) -> Result<Response, UploadError> {
+    if state.shutdown.is_stopping() {
+        return Err(UploadError::Unavailable);
+    }
     let ClientIp(ip) = request
         .extensions()
         .get::<ClientIp>()
@@ -215,8 +216,12 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
         .await
         .map_err(map_limit_error)?;
 
+    let upload_guard = state.shutdown.begin_upload();
+    let keep_alive = permit.keep_alive();
     let result = run_upload(&state, request, &boundary, ip, &key, &mut permit).await;
+    drop(keep_alive);
     let _ = permit.release().await;
+    drop(upload_guard);
     result
 }
 
@@ -268,6 +273,7 @@ async fn run_upload(
             .reserve(key.clone(), Class::ExpensiveWork)
             .await
             .map_err(map_limit_error)?;
+        let work_keep_alive = work_permit.keep_alive();
 
         let validation = async {
             if let Ok(stream) = state.catalog.staged_stream(&staged).await
@@ -295,6 +301,7 @@ async fn run_upload(
             Ok::<(), UploadError>(())
         }
         .await;
+        drop(work_keep_alive);
         let _ = work_permit.release().await;
         validation?;
     }
