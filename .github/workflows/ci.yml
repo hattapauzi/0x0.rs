@@ -138,6 +138,9 @@ jobs:
           npm ci --ignore-scripts
           npm run check
           npm run build
+          # Whatever a page imports is bundled, also a package that npm calls a tool.
+          shipped=$(sed -n 's/^## \([^ ]*\).*/\1/p' dist/licenses.txt | sort | tr '\n' ' ')
+          test "$shipped" = "react react-dom scheduler " || { echo "shipped: $shipped" >&2; exit 1; }
 
       - name: Build the program with the dashboard
         run: ZERO_HOST_REQUIRE_DASHBOARD=1 cargo build --locked
@@ -148,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           command -v node npm psql openssl >/dev/null
-          npm ci --prefix tests/browser
+          npm ci --ignore-scripts --prefix tests/browser
           npx --prefix tests/browser playwright install --with-deps chromium
           npm test --prefix tests/browser
 
