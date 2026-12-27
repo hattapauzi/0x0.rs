@@ -40,7 +40,210 @@ body {
   font: 15px/1.45 "Segoe UI", Ubuntu, "Noto Sans", system-ui, sans-serif;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 h1 {
-  margin: 24px 20px;
+  margin: 0 0 12px;
   font-size: 22px;
+}
+
+a {
+  color: var(--blue);
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 2px;
+}
+
+input {
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 10px;
+  border: 1px solid var(--soft);
+  border-radius: 4px;
+  background: var(--panel);
+}
+
+.btn {
+  min-height: 44px;
+  padding: 9px 15px;
+  border: 1px solid var(--soft);
+  border-radius: 4px;
+  background: var(--panel);
+}
+
+.btn.main {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: var(--onblue);
+  font-weight: 600;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.page {
+  padding: 24px 20px;
+  overflow-wrap: anywhere;
+}
+
+.signin {
+  max-width: 360px;
+  margin: 0 auto;
+}
+
+.signin label {
+  display: block;
+  margin-bottom: 14px;
+}
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 10px 20px;
+  background: var(--pick);
+}
+
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 5px 16px;
+  margin: 0;
+}
+
+dt {
+  color: var(--soft);
+}
+
+dd {
+  margin: 0;
+}
+
+.cover {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 24px 20px;
+  border: 0;
+  background: var(--bg);
+  color: var(--ink);
+  text-align: center;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 20px;
+  padding: 4px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.bar nav {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.bar nav a,
+.more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 48px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: none;
+  color: var(--soft);
+  text-decoration: none;
+}
+
+.bar nav [aria-current] {
+  border-bottom-color: var(--blue);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.rest {
+  display: contents;
+}
+
+.account {
+  margin: 0 12px 0 auto;
+  color: var(--soft);
+}
+
+.more {
+  display: none;
+}
+
+.find {
+  width: 230px;
+}
+
+@media (max-width: 760px) {
+  .page {
+    padding-bottom: 80px;
+  }
+
+  .find {
+    flex: 1;
+    min-width: 150px;
+  }
+
+  .bar nav {
+    position: fixed;
+    z-index: 1;
+    inset: auto 0 0;
+    flex-wrap: nowrap;
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+
+  .bar nav > a,
+  .more {
+    display: flex;
+    flex: 1;
+  }
+
+  .rest {
+    display: none;
+    position: absolute;
+    inset: auto 0 100%;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+
+  .rest.open {
+    display: grid;
+  }
+
+  .account {
+    margin: 8px 12px;
+  }
 }
