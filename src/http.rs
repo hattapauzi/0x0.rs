@@ -14,7 +14,16 @@ mod upload;
 #[cfg(test)]
 mod upload_tests;
 
-use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -26,7 +35,12 @@ use axum::{
 };
 use ipnet::IpNet;
 use sqlx::PgPool;
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
 use zero_host::{
     catalog::Catalog,
     csv::CsvCache,
@@ -45,11 +59,67 @@ use crate::{
     db,
 };
 
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for ordinary public requests and downloads during shutdown.
+const ORDINARY_DRAIN: Duration = Duration::from_secs(10);
+/// Extra pause after the last running upload hands over its answer so it can be sent.
+const UPLOAD_FLUSH_GRACE: Duration = Duration::from_secs(1);
+/// Longest wait for the staff listener and database pool to close together.
+const ADMIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for cut-off upload scans to release their scan leases.
+const SCAN_ABORT_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const DEFAULT_SCAN_WAIT: Duration = Duration::from_secs(300);
 /// How often a replica rechecks which cached derivatives it may still hold.
 const DERIVATIVE_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 /// Retries of the storage marker back off from one second up to this.
 const MARKER_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Tracks whether the server is stopping and how many uploads are running.
+#[derive(Clone, Default)]
+pub struct ShutdownTracker {
+    stopping: Arc<AtomicBool>,
+    active_uploads: Arc<AtomicUsize>,
+    idle: Arc<Notify>,
+}
+
+impl ShutdownTracker {
+    pub fn set_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub fn active_uploads(&self) -> usize {
+        self.active_uploads.load(Ordering::Acquire)
+    }
+
+    pub fn begin_upload(&self) -> UploadGuard {
+        self.active_uploads.fetch_add(1, Ordering::AcqRel);
+        UploadGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    pub(crate) fn idle_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.idle.notified()
+    }
+}
+
+pub struct UploadGuard {
+    tracker: ShutdownTracker,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if self.tracker.active_uploads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.idle.notify_waiters();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct PublicState {
@@ -63,6 +133,9 @@ pub struct PublicState {
     pub scanner: Option<Scanner>,
     pub status_settings: ServerSettings,
     pub status_sockets: StatusSockets,
+    pub server_drain: Duration,
+    pub scan_wait: Duration,
+    pub shutdown: ShutdownTracker,
 }
 
 #[cfg(test)]
@@ -85,6 +158,9 @@ impl PublicState {
             scanner: None,
             status_settings: ServerSettings::default(),
             status_sockets: StatusSockets::default(),
+            server_drain: DEFAULT_DRAIN_TIMEOUT,
+            scan_wait: DEFAULT_SCAN_WAIT,
+            shutdown: ShutdownTracker::default(),
         }
     }
 }
@@ -208,16 +284,35 @@ async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Resp
     files::serve_file(&state, &rest, surface, head).await
 }
 
+#[derive(Clone)]
+struct InternalState {
+    pool: PgPool,
+    shutdown: ShutdownTracker,
+}
+
 #[cfg(test)]
 pub fn internal(pool: PgPool) -> Router {
     internal_with_staff(pool, None)
 }
 
+#[cfg(test)]
 pub fn internal_with_staff(pool: PgPool, staff_state: Option<staff::StaffState>) -> Router {
+    let shutdown = staff_state
+        .as_ref()
+        .map(|s| s.shutdown.clone())
+        .unwrap_or_default();
+    internal_with_staff_and_shutdown(pool, staff_state, shutdown)
+}
+
+pub fn internal_with_staff_and_shutdown(
+    pool: PgPool,
+    staff_state: Option<staff::StaffState>,
+    shutdown: ShutdownTracker,
+) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(pool);
+        .with_state(InternalState { pool, shutdown });
     if let Some(staff_state) = staff_state {
         let trusted = staff_state.trusted_proxies.clone();
         router = router.merge(staff::outside_v1(staff_state.clone()));
@@ -236,7 +331,7 @@ pub async fn serve(
     public_bind: SocketAddr,
     admin_bind: SocketAddr,
     pool: PgPool,
-    state: PublicState,
+    mut state: PublicState,
     staff_service: Staff,
 ) -> io::Result<()> {
     if state.settings.validate().is_err() {
@@ -258,6 +353,9 @@ pub async fn serve(
             "invalid access settings",
         ));
     }
+
+    let (scan_stop_tx, scan_stop_rx) = watch::channel(false);
+    state.catalog = state.catalog.with_scan_stop(scan_stop_rx);
 
     let staff_state = match state.access.staff_origin.as_deref() {
         Some(origin) => {
@@ -291,7 +389,8 @@ pub async fn serve(
                 tracing::error!("invalid staff_origin");
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
             })?
-            .with_status(status_monitor);
+            .with_status(status_monitor)
+            .with_shutdown(state.shutdown.clone());
             Some(built)
         }
         None => None,
@@ -302,7 +401,7 @@ pub async fn serve(
         return Err(io::Error::other("database schema is not ready"));
     }
 
-    let shutdown = match shutdown_signal() {
+    let shutdown_sig = match shutdown_signal() {
         Ok(shutdown) => shutdown,
         Err(err) => {
             tracing::error!(error_kind = ?err.kind(), "failed to register shutdown signals");
@@ -330,8 +429,8 @@ pub async fn serve(
     let admin_addr = admin_listener.local_addr()?;
     tracing::info!(%public_addr, %admin_addr, "listeners bound");
 
-    let (stop, _) = watch::channel(false);
-    let mut servers = JoinSet::new();
+    let (public_stop_tx, public_stop_rx) = watch::channel(false);
+    let (admin_stop_tx, admin_stop_rx) = watch::channel(false);
 
     let (catalog, csv, posters) = (
         state.catalog.clone(),
@@ -349,45 +448,65 @@ pub async fn serve(
             wait = (wait * 2).min(MARKER_RETRY_MAX);
         }
     });
+    let sweep_catalog = catalog.clone();
     background.spawn(async move {
         let mut tick = tokio::time::interval(DERIVATIVE_SWEEP_INTERVAL);
         loop {
             tick.tick().await;
-            catalog.retire_derivatives(&csv, &posters).await;
+            sweep_catalog.retire_derivatives(&csv, &posters).await;
         }
     });
 
-    let public_stop = stop.subscribe();
-    servers.spawn(async move {
+    let shutdown = state.shutdown.clone();
+    let drain_total = state.server_drain;
+
+    let public_server = tokio::spawn(async move {
         axum::serve(
             public_listener,
             public(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(wait_for_stop(public_stop))
+        .with_graceful_shutdown(wait_for_stop(public_stop_rx))
         .await
     });
 
-    let admin_stop = stop.subscribe();
     let admin_pool = pool.clone();
-    servers.spawn(async move {
+    let admin_shutdown = shutdown.clone();
+    let admin_server = tokio::spawn(async move {
         axum::serve(
             admin_listener,
-            internal_with_staff(admin_pool, staff_state)
+            internal_with_staff_and_shutdown(admin_pool, staff_state, admin_shutdown)
                 .into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(wait_for_stop(admin_stop))
+        .with_graceful_shutdown(wait_for_stop(admin_stop_rx))
         .await
     });
 
-    supervise(servers, stop, shutdown, pool).await
+    let result = supervise(
+        public_server,
+        admin_server,
+        public_stop_tx,
+        admin_stop_tx,
+        scan_stop_tx,
+        shutdown,
+        catalog,
+        drain_total,
+        shutdown_sig,
+        pool,
+    )
+    .await;
+    background.abort_all();
+    result
 }
 
 async fn healthz() -> Response {
     no_store(StatusCode::OK)
 }
 
-async fn readyz(State(pool): State<PgPool>) -> Response {
-    if db::ready(&pool).await {
+async fn readyz(State(state): State<InternalState>) -> Response {
+    if state.shutdown.is_stopping() {
+        return no_store(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if db::ready(&state.pool).await {
         no_store(StatusCode::OK)
     } else {
         no_store(StatusCode::SERVICE_UNAVAILABLE)
@@ -414,6 +533,15 @@ pub(crate) fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
+            // Keep signal streams alive so a second signal changes nothing.
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = interrupt.recv() => if res.is_none() { break; },
+                        res = terminate.recv() => if res.is_none() { break; },
+                    }
+                }
+            });
         })
     }
 
@@ -428,60 +556,167 @@ pub(crate) fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
     }
 }
 
+fn map_server_result(
+    res: Result<io::Result<()>, tokio::task::JoinError>,
+    label: &str,
+) -> Option<io::Error> {
+    match res {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err),
+        Err(_) => Some(io::Error::other(format!("{label} listener task failed"))),
+    }
+}
+
+fn map_unexpected_exit(
+    res: Result<io::Result<()>, tokio::task::JoinError>,
+    label: &str,
+) -> io::Error {
+    match res {
+        Ok(Err(err)) => err,
+        Ok(Ok(())) => io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{label} listener exited unexpectedly"),
+        ),
+        Err(_) => io::Error::other(format!("{label} listener task failed")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
-    mut servers: JoinSet<io::Result<()>>,
-    stop: watch::Sender<bool>,
-    shutdown: impl Future<Output = ()>,
+    mut public_server: JoinHandle<io::Result<()>>,
+    mut admin_server: JoinHandle<io::Result<()>>,
+    public_stop: watch::Sender<bool>,
+    admin_stop: watch::Sender<bool>,
+    scan_stop: watch::Sender<bool>,
+    shutdown: ShutdownTracker,
+    catalog: Catalog,
+    drain_total: Duration,
+    shutdown_sig: impl Future<Output = ()>,
     pool: PgPool,
 ) -> io::Result<()> {
-    let first_error = tokio::select! {
-        () = shutdown => {
+    let mut public_finished = false;
+    let mut admin_finished = false;
+
+    let mut first_error = tokio::select! {
+        () = shutdown_sig => {
             tracing::info!("shutdown signal received; draining listeners");
             None
         }
-        exited = servers.join_next() => {
-            let error = match exited {
-                Some(Ok(Err(err))) => err,
-                Some(Ok(Ok(()))) => {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "http listener exited unexpectedly")
-                }
-                Some(Err(_)) => io::Error::other("http listener task failed"),
-                None => io::Error::other("no http listeners running"),
-            };
-            tracing::error!(error_kind = ?error.kind(), "http listener stopped unexpectedly; draining");
+        res = &mut public_server => {
+            public_finished = true;
+            let error = map_unexpected_exit(res, "public");
+            tracing::error!(error_kind = ?error.kind(), "public listener stopped unexpectedly; draining");
+            Some(error)
+        }
+        res = &mut admin_server => {
+            admin_finished = true;
+            let error = map_unexpected_exit(res, "admin");
+            tracing::error!(error_kind = ?error.kind(), "admin listener stopped unexpectedly; draining");
             Some(error)
         }
     };
 
-    let _ = stop.send(true);
+    shutdown.set_stopping();
+    let _ = public_stop.send(true);
+    let signal_at = Instant::now();
+    let ordinary_wait = ORDINARY_DRAIN.min(drain_total);
 
-    let drained = tokio::time::timeout(DRAIN_TIMEOUT, async {
-        let mut drain_error = first_error;
-        while let Some(joined) = servers.join_next().await {
-            let err = match joined {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(err),
-                Err(_) => Some(io::Error::other("http listener task failed")),
-            };
-            if drain_error.is_none() {
-                drain_error = err;
+    if !public_finished {
+        match tokio::time::timeout(ordinary_wait, &mut public_server).await {
+            Ok(res) => {
+                public_finished = true;
+                if first_error.is_none() {
+                    first_error = map_server_result(res, "public");
+                }
+            }
+            Err(_) => {
+                // Ordinary requests had their 10s; wait now only while uploads run.
+                let deadline = signal_at + drain_total;
+                let had_uploads_after_ordinary = shutdown.active_uploads() > 0;
+                let mut uploads_drained = false;
+                loop {
+                    if shutdown.active_uploads() == 0 {
+                        uploads_drained = true;
+                        break;
+                    }
+                    let notified = shutdown.idle_notified();
+                    if shutdown.active_uploads() == 0 {
+                        uploads_drained = true;
+                        break;
+                    }
+                    tokio::select! {
+                        res = &mut public_server => {
+                            public_finished = true;
+                            if first_error.is_none() {
+                                first_error = map_server_result(res, "public");
+                            }
+                            break;
+                        }
+                        () = tokio::time::sleep_until(deadline) => break,
+                        () = notified => {}
+                    }
+                }
+                if !public_finished
+                    && uploads_drained
+                    && had_uploads_after_ordinary
+                    && let Ok(res) =
+                        tokio::time::timeout(UPLOAD_FLUSH_GRACE, &mut public_server).await
+                {
+                    public_finished = true;
+                    if first_error.is_none() {
+                        first_error = map_server_result(res, "public");
+                    }
+                }
             }
         }
+    }
+
+    let cut_off = shutdown.active_uploads();
+    if cut_off > 0 || catalog.active_scans() > 0 {
+        let _ = scan_stop.send(true);
+        let _ = tokio::time::timeout(SCAN_ABORT_WAIT, catalog.wait_scans_idle()).await;
+    }
+
+    let _ = admin_stop.send(true);
+    let admin_abort = admin_server.abort_handle();
+    let admin_and_pool = tokio::time::timeout(ADMIN_DRAIN_TIMEOUT, async {
+        let admin_err = if !admin_finished {
+            map_server_result(admin_server.await, "admin")
+        } else {
+            None
+        };
         pool.close().await;
-        drain_error
+        admin_err
     })
     .await;
 
-    match drained {
-        Ok(None) => {
-            tracing::info!("listeners drained and database pool closed");
-            Ok(())
+    if !public_finished {
+        public_server.abort();
+    }
+
+    if cut_off > 0 {
+        if admin_and_pool.is_err() {
+            admin_abort.abort();
         }
-        Ok(Some(err)) => Err(err),
+        tracing::error!(cut_off, "shutdown timed out with active uploads");
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "shutdown drain timed out",
+        ));
+    }
+
+    match admin_and_pool {
+        Ok(admin_err) => {
+            if let Some(err) = first_error.or(admin_err) {
+                Err(err)
+            } else {
+                tracing::info!(cut_off = 0, "listeners drained and database pool closed");
+                Ok(())
+            }
+        }
         Err(_) => {
-            servers.abort_all();
-            drop(servers);
-            tracing::error!("shutdown drain timed out; aborted remaining listeners");
+            admin_abort.abort();
+            tracing::error!("admin shutdown drain timed out; aborted remaining listener");
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "shutdown drain timed out",
@@ -510,7 +745,6 @@ mod tests {
     use tokio::{
         net::TcpListener,
         sync::{oneshot, watch},
-        task::JoinSet,
         time::timeout,
     };
     use tower::ServiceExt;
@@ -901,18 +1135,30 @@ mod tests {
 
     #[sqlx::test]
     async fn listener_error_stops_sibling(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         let sibling_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sibling_addr = sibling_listener.local_addr().unwrap();
-        let (stop, _) = watch::channel(false);
-        let mut servers = JoinSet::new();
-        let sibling_stop = stop.subscribe();
-        servers.spawn(async move {
+        let (public_stop, _) = watch::channel(false);
+        let (admin_stop, admin_rx) = watch::channel(false);
+        let (scan_stop, _) = watch::channel(false);
+        let public_server = tokio::spawn(async { Err(io::Error::other("injected listener failure")) });
+        let admin_server = tokio::spawn(async move {
             axum::serve(sibling_listener, Router::new())
-                .with_graceful_shutdown(wait_for_stop(sibling_stop))
+                .with_graceful_shutdown(wait_for_stop(admin_rx))
                 .await
         });
-        servers.spawn(async { Err(io::Error::other("injected listener failure")) });
-        let supervisor = supervise(servers, stop, std::future::pending(), pool);
+        let supervisor = supervise(
+            public_server,
+            admin_server,
+            public_stop,
+            admin_stop,
+            scan_stop,
+            ShutdownTracker::default(),
+            state.catalog,
+            Duration::from_secs(120),
+            std::future::pending(),
+            pool,
+        );
         assert!(
             timeout(Duration::from_secs(2), supervisor)
                 .await
@@ -924,18 +1170,30 @@ mod tests {
 
     #[sqlx::test]
     async fn unexpected_listener_ok_fails_supervisor(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         let sibling_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sibling_addr = sibling_listener.local_addr().unwrap();
-        let (stop, _) = watch::channel(false);
-        let mut servers = JoinSet::new();
-        let sibling_stop = stop.subscribe();
-        servers.spawn(async move {
+        let (public_stop, _) = watch::channel(false);
+        let (admin_stop, admin_rx) = watch::channel(false);
+        let (scan_stop, _) = watch::channel(false);
+        let public_server = tokio::spawn(async { Ok(()) });
+        let admin_server = tokio::spawn(async move {
             axum::serve(sibling_listener, Router::new())
-                .with_graceful_shutdown(wait_for_stop(sibling_stop))
+                .with_graceful_shutdown(wait_for_stop(admin_rx))
                 .await
         });
-        servers.spawn(async { Ok(()) });
-        let supervisor = supervise(servers, stop, std::future::pending(), pool);
+        let supervisor = supervise(
+            public_server,
+            admin_server,
+            public_stop,
+            admin_stop,
+            scan_stop,
+            ShutdownTracker::default(),
+            state.catalog,
+            Duration::from_secs(120),
+            std::future::pending(),
+            pool,
+        );
         assert!(
             timeout(Duration::from_secs(2), supervisor)
                 .await
@@ -947,20 +1205,31 @@ mod tests {
 
     #[sqlx::test]
     async fn clean_shutdown_stops_listeners(pool: PgPool) {
+        let (state, _dir) = test_public_state(&pool);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (stop, _) = watch::channel(false);
+        let (public_stop, public_rx) = watch::channel(false);
+        let (admin_stop, admin_rx) = watch::channel(false);
+        let (scan_stop, _) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let mut servers = JoinSet::new();
-        let server_stop = stop.subscribe();
-        servers.spawn(async move {
+        let public_server = tokio::spawn(async move {
             axum::serve(listener, Router::new())
-                .with_graceful_shutdown(wait_for_stop(server_stop))
+                .with_graceful_shutdown(wait_for_stop(public_rx))
                 .await
         });
+        let admin_server = tokio::spawn(async move {
+            wait_for_stop(admin_rx).await;
+            Ok(())
+        });
         let supervisor = supervise(
-            servers,
-            stop,
+            public_server,
+            admin_server,
+            public_stop,
+            admin_stop,
+            scan_stop,
+            ShutdownTracker::default(),
+            state.catalog,
+            Duration::from_secs(120),
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -983,19 +1252,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn drain_has_one_deadline() {
+    async fn slow_downloads_do_not_hold_shutdown_past_ordinary_drain() {
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
-        let (stop, stop_rx) = watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(
+            pool.clone(),
+            zero_host::storage::Store::local(dir.path()).unwrap(),
+            zero_host::catalog::Limits::default(),
+        )
+        .unwrap();
+        let (public_stop, public_rx) = watch::channel(false);
+        let (admin_stop, admin_rx) = watch::channel(false);
+        let (scan_stop, _) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let mut servers = JoinSet::new();
-        servers.spawn(async move {
-            wait_for_stop(stop_rx).await;
+        let public_server = tokio::spawn(async move {
+            wait_for_stop(public_rx).await;
             std::future::pending::<()>().await;
             Ok(())
         });
+        let admin_server = tokio::spawn(async move {
+            wait_for_stop(admin_rx).await;
+            Ok(())
+        });
         let draining = tokio::spawn(supervise(
-            servers,
-            stop,
+            public_server,
+            admin_server,
+            public_stop,
+            admin_stop,
+            scan_stop,
+            ShutdownTracker::default(),
+            catalog,
+            Duration::from_secs(120),
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -1009,8 +1296,101 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert!(draining.is_finished());
+        assert!(draining.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_upload_holds_shutdown_until_finish_or_drain_deadline() {
+        let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(
+            pool.clone(),
+            zero_host::storage::Store::local(dir.path()).unwrap(),
+            zero_host::catalog::Limits::default(),
+        )
+        .unwrap();
+        // Finishes before SERVER_DRAIN_SECONDS -> clean exit after 1s flush grace.
+        let shutdown = ShutdownTracker::default();
+        let guard = shutdown.begin_upload();
+        let (public_stop, public_rx) = watch::channel(false);
+        let (admin_stop, admin_rx) = watch::channel(false);
+        let (scan_stop, _) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let public_server = tokio::spawn(async move {
+            wait_for_stop(public_rx).await;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        let admin_server = tokio::spawn(async move {
+            wait_for_stop(admin_rx).await;
+            Ok(())
+        });
+        let draining = tokio::spawn(supervise(
+            public_server,
+            admin_server,
+            public_stop,
+            admin_stop,
+            scan_stop,
+            shutdown.clone(),
+            catalog.clone(),
+            Duration::from_secs(30),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            pool.clone(),
+        ));
+        shutdown_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert!(!draining.is_finished());
+        drop(guard);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(draining.is_finished());
+        assert!(draining.await.unwrap().is_ok());
+
+        // Still running at SERVER_DRAIN_SECONDS -> TimedOut error.
+        let shutdown2 = ShutdownTracker::default();
+        let _guard2 = shutdown2.begin_upload();
+        let (public_stop2, public_rx2) = watch::channel(false);
+        let (admin_stop2, admin_rx2) = watch::channel(false);
+        let (scan_stop2, _) = watch::channel(false);
+        let (shutdown_tx2, shutdown_rx2) = oneshot::channel::<()>();
+        let public_server2 = tokio::spawn(async move {
+            wait_for_stop(public_rx2).await;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        let admin_server2 = tokio::spawn(async move {
+            wait_for_stop(admin_rx2).await;
+            Ok(())
+        });
+        let draining2 = tokio::spawn(supervise(
+            public_server2,
+            admin_server2,
+            public_stop2,
+            admin_stop2,
+            scan_stop2,
+            shutdown2,
+            catalog,
+            Duration::from_secs(20),
+            async move {
+                let _ = shutdown_rx2.await;
+            },
+            pool,
+        ));
+        shutdown_tx2.send(()).unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::task::yield_now().await;
+        assert!(!draining2.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(draining2.is_finished());
         assert_eq!(
-            draining.await.unwrap().unwrap_err().kind(),
+            draining2.await.unwrap().unwrap_err().kind(),
             ErrorKind::TimedOut
         );
     }

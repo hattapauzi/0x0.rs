@@ -5,12 +5,34 @@ use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::{Catalog, Error, Staged};
+use super::{Catalog, Error, Limits, Staged};
 use crate::storage::{ByteStream, Writer};
 
 const ABORT: Duration = Duration::from_secs(2);
 const VERIFIED_LEASE_MS: i64 = 15 * 60 * 1000;
+const VERIFIED_LEASE_EXTRA_SECS: u64 = 10 * 60;
 const SLICE_SIZE: usize = 8 * 1024 * 1024;
+
+/// Lease duration for a staged, checked upload waiting to be published.
+pub fn verified_lease_ms(scan_wait: Duration) -> i64 {
+    let secs = scan_wait
+        .as_secs()
+        .saturating_add(VERIFIED_LEASE_EXTRA_SECS)
+        .max(900);
+    i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)
+}
+
+pub(super) fn validate_limits(limits: Limits) -> Result<i64, Error> {
+    if limits.bytes == 0
+        || limits.bytes > i64::MAX as u64
+        || limits.idle.is_zero()
+        || limits.total.is_zero()
+        || std::time::Instant::now().checked_add(limits.idle).is_none()
+    {
+        return Err(Error::Unavailable);
+    }
+    stage_lease_ms(limits.total).ok_or(Error::Unavailable)
+}
 
 pub(super) fn stage_lease_ms(total: Duration) -> Option<i64> {
     let lease = total.checked_add(ABORT)?;
@@ -21,13 +43,35 @@ pub(super) fn stage_lease_ms(total: Duration) -> Option<i64> {
 
 impl Catalog {
     /// Reserve and verify a private object without making it visible.
-    pub async fn stage(&self, mut input: ByteStream) -> Result<Staged, Error> {
+    pub async fn stage(&self, input: ByteStream) -> Result<Staged, Error> {
+        self.stage_with(input, self.limits, VERIFIED_LEASE_MS).await
+    }
+
+    /// Reserve and verify a private object under per-upload limits and verified lease.
+    pub async fn stage_with(
+        &self,
+        mut input: ByteStream,
+        limits: Limits,
+        verified_lease_ms: i64,
+    ) -> Result<Staged, Error> {
+        let stage_lease_ms = validate_limits(limits)?;
+        if verified_lease_ms <= 0 {
+            return Err(Error::Unavailable);
+        }
         let generation = Uuid::new_v4();
         let owner_token = Uuid::new_v4();
         let mut writer = None;
         let result = timeout(
-            self.limits.total,
-            self.stage_inner(&mut input, &mut writer, generation, owner_token),
+            limits.total,
+            self.stage_inner(
+                &mut input,
+                &mut writer,
+                generation,
+                owner_token,
+                limits,
+                stage_lease_ms,
+                verified_lease_ms,
+            ),
         )
         .await
         .unwrap_or(Err(Error::Timeout));
@@ -52,12 +96,16 @@ impl Catalog {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stage_inner(
         &self,
         input: &mut ByteStream,
         writer: &mut Option<Writer>,
         generation: Uuid,
         owner_token: Uuid,
+        limits: Limits,
+        stage_lease_ms: i64,
+        verified_lease_ms: i64,
     ) -> Result<Staged, Error> {
         // The committed row remains the recovery record even if an object operation
         // is canceled or completes after the caller stops waiting.
@@ -68,14 +116,14 @@ impl Catalog {
         )
         .bind(generation)
         .bind(owner_token)
-        .bind(self.stage_lease_ms)
+        .bind(stage_lease_ms)
         .execute(&self.pool)
         .await?;
 
         let writer_ref = writer.insert(self.store.begin(generation).await?);
         let mut size = 0u64;
         let mut hasher = Sha256::new();
-        while let Some(mut chunk) = timeout(self.limits.idle, async {
+        while let Some(mut chunk) = timeout(limits.idle, async {
             loop {
                 match input.try_next().await? {
                     Some(chunk) if chunk.is_empty() => tokio::task::consume_budget().await,
@@ -89,7 +137,7 @@ impl Catalog {
         {
             size = size
                 .checked_add(chunk.len() as u64)
-                .filter(|size| *size <= self.limits.bytes)
+                .filter(|size| *size <= limits.bytes)
                 .ok_or(Error::TooLarge)?;
             while !chunk.is_empty() {
                 // Give the deadline a polling point even for a ready in-memory stream.
@@ -113,11 +161,11 @@ impl Catalog {
             .finish_in_place(staged.size, staged.digest)
             .await?;
         *writer = None;
-        self.mark_verified(&staged).await?;
+        self.mark_verified(&staged, verified_lease_ms).await?;
         Ok(staged)
     }
 
-    async fn mark_verified(&self, staged: &Staged) -> Result<(), Error> {
+    async fn mark_verified(&self, staged: &Staged, verified_lease_ms: i64) -> Result<(), Error> {
         // Test wall-clock expiry only after locking the matching reservation.
         let updated = sqlx::query(
             "WITH owned AS MATERIALIZED (
@@ -132,12 +180,33 @@ impl Catalog {
         .bind(staged.owner_token)
         .bind(staged.digest.as_slice())
         .bind(staged.size as i64)
-        .bind(VERIFIED_LEASE_MS)
+        .bind(verified_lease_ms)
         .execute(&self.pool)
         .await?;
         if updated.rows_affected() == 0 {
             return Err(Error::Stale);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_lease_fits_scan_wait_bounds() {
+        assert_eq!(verified_lease_ms(Duration::from_secs(30)), 15 * 60 * 1000);
+        assert_eq!(verified_lease_ms(Duration::from_secs(300)), 15 * 60 * 1000);
+        assert_eq!(verified_lease_ms(Duration::from_secs(301)), 901 * 1000);
+        assert_eq!(verified_lease_ms(Duration::from_secs(3600)), 4200 * 1000);
+    }
+
+    #[test]
+    fn stage_lease_fits_max_upload_seconds() {
+        assert_eq!(
+            stage_lease_ms(Duration::from_secs(86_400)),
+            Some(86_402 * 1000)
+        );
     }
 }

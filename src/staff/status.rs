@@ -29,6 +29,7 @@ const READ_LOCK_TIMEOUT: &str = "500ms";
 
 /// Non-secret server and policy settings exposed by `GET /status`.
 pub const ALLOWED_SETTINGS: &[&str] = &[
+    "SERVER_DRAIN_SECONDS",
     "DATABASE_MAX_CONNECTIONS",
     "PUBLIC_ORIGIN",
     "PUBLIC_UI",
@@ -49,6 +50,8 @@ pub const ALLOWED_SETTINGS: &[&str] = &[
     "ACCESS_COSTLY_JOBS_PER_CLIENT",
     "ACCESS_UPLOADS_GLOBAL",
     "ACCESS_COSTLY_JOBS_GLOBAL",
+    "ACCESS_UPLOAD_SECONDS",
+    "ACCESS_UPLOAD_IDLE_SECONDS",
     "ACCESS_PREVIEWS",
     "ACCESS_PREVIEW_SECONDS",
     "ACCESS_PREVIEW_PICTURES",
@@ -56,6 +59,8 @@ pub const ALLOWED_SETTINGS: &[&str] = &[
     "ACCESS_PREVIEW_MAX_BYTES",
     "ACCESS_STATUS_SECONDS",
     "SCAN_MAX_BYTES",
+    "SCAN_WAIT_SECONDS",
+    "SCAN_UPLOADS",
     "SCAN_NSFW_SCORE_SECONDS",
     "SCAN_NSFW_DECODE_SECONDS",
     "SCAN_NSFW_DECODERS",
@@ -111,6 +116,7 @@ pub fn healthy(malware: Option<&scan::Coverage>, nsfw: Option<&nsfw::Coverage>) 
 /// Non-secret server configuration shown in `GET /status`.
 #[derive(Clone, Debug)]
 pub struct ServerSettings {
+    pub server_drain_seconds: u64,
     pub database_max_connections: u32,
     pub public_origin: String,
     pub public_ui: bool,
@@ -128,6 +134,8 @@ pub struct ServerSettings {
     pub access_costly_jobs_per_client: u32,
     pub access_uploads_global: u32,
     pub access_costly_jobs_global: u32,
+    pub access_upload_seconds: u32,
+    pub access_upload_idle_seconds: u32,
     pub access_previews: u32,
     pub access_preview_seconds: u32,
     pub access_preview_pictures: u32,
@@ -135,6 +143,8 @@ pub struct ServerSettings {
     pub access_preview_max_bytes: u64,
     pub access_status_seconds: u32,
     pub scan_max_bytes: u64,
+    pub scan_wait_seconds: u64,
+    pub scan_uploads: usize,
     pub scan_nsfw_score_seconds: u64,
     pub scan_nsfw_decode_seconds: u64,
     pub scan_nsfw_decoders: usize,
@@ -144,6 +154,7 @@ pub struct ServerSettings {
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
+            server_drain_seconds: 120,
             database_max_connections: 16,
             public_origin: "http://127.0.0.1:8080".into(),
             public_ui: true,
@@ -164,6 +175,8 @@ impl Default for ServerSettings {
             access_costly_jobs_per_client: 2,
             access_uploads_global: 64,
             access_costly_jobs_global: 8,
+            access_upload_seconds: 900,
+            access_upload_idle_seconds: 30,
             access_previews: 2,
             access_preview_seconds: 120,
             access_preview_pictures: 6,
@@ -171,6 +184,8 @@ impl Default for ServerSettings {
             access_preview_max_bytes: 96 * 1024 * 1024,
             access_status_seconds: 60,
             scan_max_bytes: 536_870_912,
+            scan_wait_seconds: 300,
+            scan_uploads: 4,
             scan_nsfw_score_seconds: 10,
             scan_nsfw_decode_seconds: 120,
             scan_nsfw_decoders: 1,
@@ -186,6 +201,7 @@ impl ServerSettings {
         nsfw_policy: Option<nsfw::Policy>,
     ) -> Vec<SettingValue> {
         let mut out = vec![
+            SettingValue::new("SERVER_DRAIN_SECONDS", self.server_drain_seconds),
             SettingValue::new("DATABASE_MAX_CONNECTIONS", self.database_max_connections),
             SettingValue::new("PUBLIC_ORIGIN", &self.public_origin),
             SettingValue::new("PUBLIC_UI", self.public_ui),
@@ -233,6 +249,8 @@ impl ServerSettings {
             ),
             SettingValue::new("ACCESS_UPLOADS_GLOBAL", self.access_uploads_global),
             SettingValue::new("ACCESS_COSTLY_JOBS_GLOBAL", self.access_costly_jobs_global),
+            SettingValue::new("ACCESS_UPLOAD_SECONDS", self.access_upload_seconds),
+            SettingValue::new("ACCESS_UPLOAD_IDLE_SECONDS", self.access_upload_idle_seconds),
             SettingValue::new("ACCESS_PREVIEWS", self.access_previews),
             SettingValue::new("ACCESS_PREVIEW_SECONDS", self.access_preview_seconds),
             SettingValue::new("ACCESS_PREVIEW_PICTURES", self.access_preview_pictures),
@@ -240,6 +258,8 @@ impl ServerSettings {
             SettingValue::new("ACCESS_PREVIEW_MAX_BYTES", self.access_preview_max_bytes),
             SettingValue::new("ACCESS_STATUS_SECONDS", self.access_status_seconds),
             SettingValue::new("SCAN_MAX_BYTES", self.scan_max_bytes),
+            SettingValue::new("SCAN_WAIT_SECONDS", self.scan_wait_seconds),
+            SettingValue::new("SCAN_UPLOADS", self.scan_uploads),
             SettingValue::new("SCAN_NSFW_SCORE_SECONDS", self.scan_nsfw_score_seconds),
             SettingValue::new("SCAN_NSFW_DECODE_SECONDS", self.scan_nsfw_decode_seconds),
             SettingValue::new("SCAN_NSFW_DECODERS", self.scan_nsfw_decoders),

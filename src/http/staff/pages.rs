@@ -97,10 +97,13 @@ fn not_found() -> Response {
 
 /// The API's host check, with headers that let the pages load their own files.
 async fn page_boundary(State(state): State<StaffState>, req: Request, next: Next) -> Response {
-    let mut response = match check_request_boundary(&state, req.method(), req.uri(), req.headers())
-    {
-        Ok(()) => next.run(req).await,
-        Err(error) => error.into_response(),
+    let mut response = if state.shutdown.is_stopping() {
+        super::StaffHttpError::Unavailable(1).into_response()
+    } else {
+        match check_request_boundary(&state, req.method(), req.uri(), req.headers()) {
+            Ok(()) => next.run(req).await,
+            Err(error) => error.into_response(),
+        }
     };
     let headers = response.headers_mut();
     headers

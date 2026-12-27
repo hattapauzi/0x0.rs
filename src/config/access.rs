@@ -17,11 +17,17 @@ use super::{
 
 pub const DEFAULT_ATTRIBUTION_DAYS: u32 = 7;
 pub const DEFAULT_STATUS_SECONDS: u32 = 60;
+pub const DEFAULT_UPLOAD_SECONDS: u32 = 900;
+pub const DEFAULT_UPLOAD_IDLE_SECONDS: u32 = 30;
 const MAX_ATTRIBUTION_DAYS: u32 = 3650;
 const MAX_LOGIN_WINDOW_MINUTES: u32 = 1440;
 const DEFAULT_PREVIEW_MAX_BYTES: u64 = 96 * 1024 * 1024;
 const MIN_STATUS_SECONDS: u32 = 10;
 const MAX_STATUS_SECONDS: u32 = 3600;
+const MIN_UPLOAD_SECONDS: u32 = 60;
+const MAX_UPLOAD_SECONDS: u32 = 86_400;
+const MIN_UPLOAD_IDLE_SECONDS: u32 = 5;
+const MAX_UPLOAD_IDLE_SECONDS: u32 = 600;
 
 /// Staff preview concurrency, limits, and optional isolated video sidecar socket.
 #[derive(Clone, PartialEq, Eq)]
@@ -117,6 +123,8 @@ pub struct AccessSettings {
     pub costly_jobs_per_client: u32,
     pub uploads_global: u32,
     pub costly_jobs_global: u32,
+    pub upload_seconds: u32,
+    pub upload_idle_seconds: u32,
     pub preview: PreviewSettings,
     pub status_seconds: u32,
 }
@@ -138,6 +146,8 @@ impl fmt::Debug for AccessSettings {
             .field("costly_jobs_per_client", &self.costly_jobs_per_client)
             .field("uploads_global", &self.uploads_global)
             .field("costly_jobs_global", &self.costly_jobs_global)
+            .field("upload_seconds", &self.upload_seconds)
+            .field("upload_idle_seconds", &self.upload_idle_seconds)
             .field("preview", &self.preview)
             .field("status_seconds", &self.status_seconds)
             .finish()
@@ -160,6 +170,8 @@ impl Default for AccessSettings {
             costly_jobs_per_client: 2,
             uploads_global: 64,
             costly_jobs_global: 8,
+            upload_seconds: DEFAULT_UPLOAD_SECONDS,
+            upload_idle_seconds: DEFAULT_UPLOAD_IDLE_SECONDS,
             preview: PreviewSettings::default(),
             status_seconds: DEFAULT_STATUS_SECONDS,
         }
@@ -182,6 +194,8 @@ pub(super) struct AccessFileConfig {
     costly_jobs_per_client: Option<u32>,
     uploads_global: Option<u32>,
     costly_jobs_global: Option<u32>,
+    upload_seconds: Option<u32>,
+    upload_idle_seconds: Option<u32>,
     previews: Option<u32>,
     preview_seconds: Option<u32>,
     preview_pictures: Option<u32>,
@@ -247,6 +261,16 @@ impl AccessSettings {
         {
             return Err(ConfigError(
                 "access: global concurrency limits must be at least the per-client limits",
+            ));
+        }
+        if !(MIN_UPLOAD_SECONDS..=MAX_UPLOAD_SECONDS).contains(&self.upload_seconds) {
+            return Err(ConfigError(
+                "access: upload_seconds must be between 60 and 86400",
+            ));
+        }
+        if !(MIN_UPLOAD_IDLE_SECONDS..=MAX_UPLOAD_IDLE_SECONDS).contains(&self.upload_idle_seconds) {
+            return Err(ConfigError(
+                "access: upload_idle_seconds must be between 5 and 600",
             ));
         }
         self.preview.validate()?;
@@ -420,6 +444,20 @@ pub(super) fn load_access(
             file.costly_jobs_global,
             defaults.costly_jobs_global,
             "access: costly_jobs_global must be a positive integer",
+        )?,
+        upload_seconds: number(
+            cli.access_upload_seconds,
+            lookup("ACCESS_UPLOAD_SECONDS"),
+            file.upload_seconds,
+            defaults.upload_seconds,
+            "access: upload_seconds must be between 60 and 86400",
+        )?,
+        upload_idle_seconds: number(
+            cli.access_upload_idle_seconds,
+            lookup("ACCESS_UPLOAD_IDLE_SECONDS"),
+            file.upload_idle_seconds,
+            defaults.upload_idle_seconds,
+            "access: upload_idle_seconds must be between 5 and 600",
         )?,
         preview,
         status_seconds: number(
@@ -818,6 +856,14 @@ mod tests {
         assert!(valid(|a| a.status_seconds = 10).is_ok());
         assert!(valid(|a| a.status_seconds = 3600).is_ok());
         assert!(valid(|a| a.status_seconds = 3601).is_err());
+        assert!(valid(|a| a.upload_seconds = 59).is_err());
+        assert!(valid(|a| a.upload_seconds = 60).is_ok());
+        assert!(valid(|a| a.upload_seconds = 86_400).is_ok());
+        assert!(valid(|a| a.upload_seconds = 86_401).is_err());
+        assert!(valid(|a| a.upload_idle_seconds = 4).is_err());
+        assert!(valid(|a| a.upload_idle_seconds = 5).is_ok());
+        assert!(valid(|a| a.upload_idle_seconds = 600).is_ok());
+        assert!(valid(|a| a.upload_idle_seconds = 601).is_err());
     }
 
     #[test]
