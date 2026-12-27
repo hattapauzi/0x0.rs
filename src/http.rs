@@ -561,7 +561,15 @@ mod tests {
     #[sqlx::test]
     async fn private_health_survives_database_loss(pool: PgPool) {
         let (state, _dir) = test_public_state(&pool);
-        for path in ["/healthz", "/readyz", "/metrics", "/admin"] {
+        for path in [
+            "/healthz",
+            "/readyz",
+            "/metrics",
+            "/admin",
+            "/review",
+            "/tokens",
+            "/licenses.txt",
+        ] {
             assert_eq!(
                 status(public_for_test(state.clone()), path).await,
                 StatusCode::NOT_FOUND
