@@ -1,0 +1,45 @@
+dialog.panel {
+  width: min(480px, 100%);
+  padding: 22px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 12px 50px #0007;
+  overflow-wrap: anywhere;
+}
+
+dialog.panel::backdrop {
+  background: #0b1620a6;
+}
+
+.panel h2 {
+  margin: 0 0 10px;
+  font-size: 20px;
+}
+
+.panel label {
+  display: block;
+  margin: 12px 0;
+}
+
+.panel .end {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 18px 0 0;
+}
+
+@media (max-width: 760px) {
+  dialog.panel {
+    width: 100%;
+    max-width: 100%;
+    margin: auto 0 0;
+    border-radius: 12px 12px 0 0;
+  }
+
+  .panel .end .btn {
+    flex: 1;
+  }
+}
