@@ -1,20 +1,35 @@
 // One file: everything the server tells about it. Mounted anew for each file, so late answers have nowhere to go.
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ActionPanel, RetryPurge } from './action-panel';
+import type { Action, Target } from './actions';
 import { api } from './api';
 import { offset, size } from './format';
 import { Name } from './lists';
-import { Load, useLoad } from './load';
+import { Load, useLoad, type Loaded } from './load';
 import { auditName, listReason, malwareLine, visible, when } from './names';
 import { Preview } from './preview';
 import { useSession } from './session';
-import type { AuditList, FileDetail, Link, Nsfw, Purge, Restriction } from './types';
+import type { ApplyResult, AuditList, FileDetail, Link, Nsfw, Purge, Restriction } from './types';
 import './file.css';
 
 /** A code of the server such as `policy_violation`, as words. */
 const words = (code: string) => visible(code).replaceAll('_', ' ');
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-export function FilePage({ subject, back }: { subject: string; back(): void }) {
+/** Read, or only a further page of it failed. */
+const settled = (of: Loaded<unknown>) => !of.busy && (of.problem === undefined || of.again !== undefined);
+
+interface Props {
+  subject: string;
+  back(): void;
+  /** What the last action did. */
+  said?: string;
+  /** Set when it took this file off the list. */
+  next?(): void;
+  acted(action: Action, target: Target, result?: ApplyResult): void;
+}
+
+export function FilePage({ subject, back, said, next, acted }: Props) {
   const { me } = useSession();
   const file = useLoad<FileDetail>((signal) => api.get<FileDetail>(`/files/${subject}`, signal));
   const history = useLoad<AuditList>((signal) => api.get<AuditList>(`/files/${subject}/audit`, signal));
@@ -28,15 +43,15 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
   );
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    if (matchMedia('(max-width: 760px)').matches) heading.current?.focus({ preventScroll: true });
+    // `window`: `history` here is the file's. "Next file" brings the focus with it.
+    if (matchMedia('(max-width: 760px)').matches || window.history.state?.next) heading.current?.focus({ preventScroll: true });
   }, [file.data === undefined]);
 
   const data = file.data;
-  const reload = () => {
-    void file.reload();
-    void history.reload();
-    void purge.reload();
-  };
+  const reload = () => Promise.all([file.reload(), history.reload(), purge.reload()]);
+  // Actions are offered only on what has just been read: after an unknown result, not before that.
+  const fresh = [file, history, purge].every(settled);
+  const [acting, setActing] = useState<'act' | 'retry'>();
 
   const moreLinks = () =>
     file.more(async (signal) => {
@@ -55,7 +70,7 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
       <button className="btn back" onClick={back}>
         Back to the list
       </button>
-      <button className="btn" disabled={file.busy} onClick={reload}>
+      <button className="btn" disabled={file.busy} onClick={() => void reload()}>
         Reload file
       </button>
       <Load of={file}>
@@ -74,7 +89,8 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
                 .filter(Boolean)
                 .join(', ')}
             </p>
-            <Preview subject={subject} />
+            {/* A preview shown earlier closes once its file is malware or no longer stored, as after a purge. */}
+            <Preview key={data.stored && !data.malware ? 'stored' : 'gone'} subject={subject} />
             {data.nsfw && <Score nsfw={data.nsfw} />}
             <Reasons file={data} />
             <Section title="Malware and hold">
@@ -94,7 +110,7 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
                 ))}
               </ul>
               {data.next_after !== null && (
-                <button className="btn" disabled={file.busy} onClick={() => void moreLinks()}>
+                <button className="btn" disabled={!settled(file)} onClick={() => void moreLinks()}>
                   Show more links
                 </button>
               )}
@@ -112,7 +128,11 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
               </p>
             )}
           </Load>
-          {/* Task 6: the retry of a pending purge goes here. */}
+          {purge.data?.status === 'pending' && (
+            <button className="btn" aria-disabled={!fresh} onClick={() => fresh && setActing('retry')}>
+              Retry purge
+            </button>
+          )}
         </Section>
       )}
       <Section title="History">
@@ -129,13 +149,42 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
             ))}
           </ul>
           {history.data && history.data.next_before !== null && (
-            <button className="btn" disabled={history.busy} onClick={() => void older()}>
+            <button className="btn" disabled={!settled(history)} onClick={() => void older()}>
               Show older history
             </button>
           )}
         </Load>
       </Section>
-      {/* Task 6: the action bar goes here, at the bottom edge. */}
+      {data && (
+        <div className="acts">
+          {said && <p role="status">{said}</p>}
+          {next && (
+            <button className="btn" onClick={next}>
+              Next file
+            </button>
+          )}
+          <button className="btn main" aria-disabled={!fresh} onClick={() => fresh && setActing('act')}>
+            Act on this file
+          </button>
+        </div>
+      )}
+      {acting === 'act' && data && (
+        <ActionPanel
+          target={{ files: [subject] }}
+          picks={{
+            links: data.links,
+            restrictions: data.restrictions,
+            purged: purged.current,
+            more: data.next_after !== null,
+          }}
+          onClose={() => setActing(undefined)}
+          onDone={(action, target, result) => {
+            void reload();
+            acted(action, target, result);
+          }}
+        />
+      )}
+      {acting === 'retry' && <RetryPurge subject={subject} onClose={() => setActing(undefined)} onDone={reload} />}
     </>
   );
 }
