@@ -1127,7 +1127,10 @@ fn form_part(name: &str, filename: Option<&str>, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn issue_fetch_token(pool: &PgPool, limiter: &zero_host::limits::Limiter) -> (uuid::Uuid, String) {
+async fn issue_fetch_token(
+    pool: &PgPool,
+    limiter: &zero_host::limits::Limiter,
+) -> (uuid::Uuid, String) {
     use zero_host::staff::{Secret, Staff, TokenScope};
     let staff = Staff::new(pool.clone());
     let _ = staff
@@ -1319,13 +1322,8 @@ async fn url_upload_auth_form_validation_and_destination_refusals(pool: PgPool) 
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-        let body = String::from_utf8(
-            to_bytes(resp.into_body(), 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1024).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("URL not allowed"), "{refused}: {body}");
     }
 }
@@ -1490,7 +1488,10 @@ async fn url_upload_enforces_same_gates_and_token_revocation(pool: PgPool) {
     // 1x1 PNG bytes for NSFW reject gate.
     let mut png_buf = Vec::new();
     image::DynamicImage::new_rgba8(2, 2)
-        .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_buf),
+            image::ImageFormat::Png,
+        )
         .unwrap();
 
     // Local HTTP server serving test payloads for each gate.
@@ -1539,11 +1540,13 @@ async fn url_upload_enforces_same_gates_and_token_revocation(pool: PgPool) {
             let bytes = resp.bytes().await.unwrap();
             permit.charge(bytes.len() as u64).await.unwrap();
             if revoke.load(Ordering::SeqCst) {
-                sqlx::query("UPDATE fhost.api_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
-                    .bind(token_id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                sqlx::query(
+                    "UPDATE fhost.api_tokens SET revoked_at = clock_timestamp() WHERE id = $1",
+                )
+                .bind(token_id)
+                .execute(&pool)
+                .await
+                .unwrap();
             }
             let staged = catalog
                 .stage_with(
@@ -1574,34 +1577,52 @@ async fn url_upload_enforces_same_gates_and_token_revocation(pool: PgPool) {
     };
 
     // Clean URL upload succeeds and uses original URL segment name.
-    let ok = post_url("https://public.example.test/hello.txt").await.unwrap();
+    let ok = post_url("https://public.example.test/hello.txt")
+        .await
+        .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
     assert!(ok.headers().contains_key("x-expires"));
-    let ok_body = String::from_utf8(to_bytes(ok.into_body(), 1024).await.unwrap().to_vec()).unwrap();
+    let ok_body =
+        String::from_utf8(to_bytes(ok.into_body(), 1024).await.unwrap().to_vec()).unwrap();
     assert!(ok_body.trim().ends_with(".txt"), "{ok_body}");
 
     // Same gates: EICAR (451), blocked digest (451), NSFW reject (451), prohibited .exe (415).
     assert_eq!(
-        post_url("https://public.example.test/eicar.txt").await.unwrap().status(),
+        post_url("https://public.example.test/eicar.txt")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
     );
     assert_eq!(
-        post_url("https://public.example.test/blocked.txt").await.unwrap().status(),
+        post_url("https://public.example.test/blocked.txt")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
     );
     assert_eq!(
-        post_url("https://public.example.test/nsfw.png").await.unwrap().status(),
+        post_url("https://public.example.test/nsfw.png")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
     );
     assert_eq!(
-        post_url("https://public.example.test/bad.exe").await.unwrap().status(),
+        post_url("https://public.example.test/bad.exe")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
 
     // Revoking token mid-fetch refuses before publishing (401).
     revoke_on_url.store(true, Ordering::SeqCst);
     assert_eq!(
-        post_url("https://public.example.test/revoked.txt").await.unwrap().status(),
+        post_url("https://public.example.test/revoked.txt")
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAUTHORIZED
     );
 }
@@ -1652,11 +1673,7 @@ async fn url_upload_rate_limit_and_client_disconnect(pool: PgPool) {
             let data = Bytes::from_static(b"fetched-once");
             permit.charge(data.len() as u64).await.unwrap();
             let staged = catalog
-                .stage_with(
-                    stream::iter([Ok(data)]).boxed(),
-                    Limits::default(),
-                    900_000,
-                )
+                .stage_with(stream::iter([Ok(data)]).boxed(), Limits::default(), 900_000)
                 .await
                 .map_err(|_| FetchError::Unavailable);
             (permit, staged.map(|s| (s, original_url_filename(&parsed))))
@@ -1674,7 +1691,11 @@ async fn url_upload_rate_limit_and_client_disconnect(pool: PgPool) {
                     header::CONTENT_TYPE,
                     format!("multipart/form-data; boundary={B}"),
                 )
-                .body(Body::from(form_part("url", None, b"https://public.example.test/one.txt")))
+                .body(Body::from(form_part(
+                    "url",
+                    None,
+                    b"https://public.example.test/one.txt",
+                )))
                 .unwrap(),
         )
         .await
@@ -1691,7 +1712,11 @@ async fn url_upload_rate_limit_and_client_disconnect(pool: PgPool) {
                     header::CONTENT_TYPE,
                     format!("multipart/form-data; boundary={B}"),
                 )
-                .body(Body::from(form_part("url", None, b"https://public.example.test/two.txt")))
+                .body(Body::from(form_part(
+                    "url",
+                    None,
+                    b"https://public.example.test/two.txt",
+                )))
                 .unwrap(),
         )
         .await
@@ -1713,7 +1738,11 @@ async fn url_upload_rate_limit_and_client_disconnect(pool: PgPool) {
                         header::CONTENT_TYPE,
                         format!("multipart/form-data; boundary={B}"),
                     )
-                    .body(Body::from(form_part("url", None, b"https://public.example.test/hang.txt")))
+                    .body(Body::from(form_part(
+                        "url",
+                        None,
+                        b"https://public.example.test/hang.txt",
+                    )))
                     .unwrap(),
             )
             .await;

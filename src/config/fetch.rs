@@ -106,15 +106,12 @@ impl FetchSettings {
             ));
         }
         if !(5..=600).contains(&self.idle_seconds) {
-            return Err(ConfigError(
-                "fetch: idle_seconds must be between 5 and 600",
-            ));
+            return Err(ConfigError("fetch: idle_seconds must be between 5 and 600"));
         }
         if self.redirects > 5 {
             return Err(ConfigError("fetch: redirects must be between 0 and 5"));
         }
-        if self.ports.is_empty() || self.ports.len() > MAX_FETCH_PORTS || self.ports.contains(&0)
-        {
+        if self.ports.is_empty() || self.ports.len() > MAX_FETCH_PORTS || self.ports.contains(&0) {
             return Err(ConfigError(PORTS_GUIDANCE));
         }
         for (i, port) in self.ports.iter().enumerate() {
@@ -219,7 +216,9 @@ pub(super) fn load_fetch(
         file.bytes_per_hour,
     ) {
         (Some(value), _, _) => value,
-        (None, Some(raw), _) => parse_u64(&raw, "fetch: bytes_per_hour must be a positive integer")?,
+        (None, Some(raw), _) => {
+            parse_u64(&raw, "fetch: bytes_per_hour must be a positive integer")?
+        }
         (None, None, Some(value)) => value,
         (None, None, None) => defaults.bytes_per_hour,
     };

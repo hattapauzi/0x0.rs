@@ -288,7 +288,10 @@ impl ServerSettings {
             SettingValue::new("ACCESS_UPLOADS_GLOBAL", self.access_uploads_global),
             SettingValue::new("ACCESS_COSTLY_JOBS_GLOBAL", self.access_costly_jobs_global),
             SettingValue::new("ACCESS_UPLOAD_SECONDS", self.access_upload_seconds),
-            SettingValue::new("ACCESS_UPLOAD_IDLE_SECONDS", self.access_upload_idle_seconds),
+            SettingValue::new(
+                "ACCESS_UPLOAD_IDLE_SECONDS",
+                self.access_upload_idle_seconds,
+            ),
             SettingValue::new("ACCESS_PREVIEWS", self.access_previews),
             SettingValue::new("ACCESS_PREVIEW_SECONDS", self.access_preview_seconds),
             SettingValue::new("ACCESS_PREVIEW_PICTURES", self.access_preview_pictures),
@@ -591,11 +594,7 @@ impl StatusMonitor {
                 });
             }
             let notify = Arc::clone(&guard.notify);
-            (
-                latest_usable.map(|(r, _)| r),
-                false,
-                notify,
-            )
+            (latest_usable.map(|(r, _)| r), false, notify)
         };
         let _ = is_fresh;
         if let Some(report) = usable {
@@ -747,7 +746,11 @@ impl StatusMonitor {
                 if engine.signed_at < now - MAX_SIGNATURE_AGE
                     || engine.signed_at > now + MAX_CLOCK_SKEW
                 {
-                    (ComponentState::Failed, Some(format!("{age} (stale)")), Some(age_secs))
+                    (
+                        ComponentState::Failed,
+                        Some(format!("{age} (stale)")),
+                        Some(age_secs),
+                    )
                 } else {
                     (ComponentState::Ok, Some(age), Some(age_secs))
                 }

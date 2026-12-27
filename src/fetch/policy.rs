@@ -78,7 +78,11 @@ impl DestinationPolicy {
         if self.own_literals.contains(&canonical) || extra_denied.contains(&canonical) {
             return false;
         }
-        if self.deny_networks.iter().any(|net| net.contains(&canonical)) {
+        if self
+            .deny_networks
+            .iter()
+            .any(|net| net.contains(&canonical))
+        {
             return false;
         }
         #[cfg(test)]
@@ -186,11 +190,7 @@ pub fn normalize_host(host: &str) -> String {
 
 /// Parses an initially supplied URL string before any network contact.
 pub fn parse_initial_url(raw: &str) -> Result<Url, DestinationError> {
-    if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(DestinationError::BadUrl);
     }
     let url = Url::parse(raw).map_err(|_| DestinationError::BadUrl)?;
