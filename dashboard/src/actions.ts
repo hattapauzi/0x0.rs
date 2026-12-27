@@ -1,4 +1,6 @@
 // The rules of src/staff_tui/action.rs. The server decides; these only say what to offer.
+import type { ErrorKind } from './errors';
+import { visible, when } from './names';
 import type { ApplyResult, Impact, Restriction, Role } from './types';
 
 export type Action =
@@ -156,4 +158,112 @@ export function previewBody(action: Action, target: Target, reason: string, hold
 
 export function applyBody(body: PreviewBody, impact: Impact): ApplyBody {
   return { ...body, confirmation: impact.confirmation, confirm_bulk: impact.requires_bulk_consent };
+}
+
+export const LABELS: Record<Action, string> = {
+  remove_link: 'Remove link',
+  quarantine: 'Quarantine',
+  ban: 'Ban',
+  set_hold: 'Set hold',
+  release_hold: 'Release hold',
+  restore: 'Restore',
+  purge: 'Purge',
+  allow: 'Allow',
+  recheck: 'Recheck',
+  review: 'Mark reviewed',
+};
+
+/** A code of the server such as `policy_violation`, as words. */
+export function words(code: string): string {
+  const text = code === 'nsfw' ? 'NSFW' : visible(code).replaceAll('_', ' ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+
+/** Names a change, for the notice after its session has ended: IDs, never names. */
+export function describe(action: Action, target: Target): string {
+  let what: string;
+  if ('network' in target) what = 'the links of a network';
+  else if ('links' in target) what = `${count(target.links.length, 'link')} of file ${target.file}`;
+  else if ('restrictions' in target) what = `${count(target.restrictions.length, 'block')} of file ${target.file}`;
+  else what = target.files.length === 1 ? `file ${target.files[0]}` : count(target.files.length, 'file');
+  return `${LABELS[action]}: ${what}`;
+}
+
+/** What a refused or lost apply means. `again`: not applied, and how things stand has to be shown anew. */
+export function afterApply(action: Action, kind: ErrorKind): 'unknown' | 'again' | 'refused' {
+  // A purge's block is recorded before the bytes are deleted, so its 409 can follow the block.
+  if (kind === 'unknown' || (kind === 'conflict' && action === 'purge')) return 'unknown';
+  return kind === 'conflict' ? 'again' : 'refused';
+}
+
+const SCOPES: Record<string, string> = {
+  link: 'Only the chosen links.',
+  digest: 'The whole file, with every link to it.',
+  restriction: 'The chosen blocks.',
+};
+
+const NOTES: Record<string, string> = {
+  expired_links_are_not_revived: 'Expired links do not come back.',
+  link_expiry_continues: 'Links keep expiring while blocked.',
+  only_an_admin_can_end_the_hold_early: 'Only an admin can end the hold early.',
+  bytes_lose_cleanup_and_purge_protection: 'The stored file loses its protection against cleanup and purge.',
+  bytes_and_derivatives_destroyed: 'The stored file and everything made from it are destroyed.',
+  existing_links_retired: 'Its links are retired for good.',
+  detection_record_is_deleted: 'The record of the detection is deleted.',
+  unexpired_links_serve_a_clean_reupload:
+    'Links that have not expired work again if the same file is uploaded and passes the scan.',
+};
+
+const UPLOADS: Record<string, string> = {
+  identical_bytes_blocked: 'Uploads of the same file are refused.',
+  same_name_and_bytes_blocked: 'Uploads of the same file under the same name are refused.',
+  unchanged: 'Later uploads are not affected.',
+  allowed_unless_other_restrictions_remain: 'The same file can be uploaded again, unless another block remains.',
+  scanned_again: 'A new upload of the same file is scanned again.',
+};
+
+/** The server's answer about what an action would do, in sentences. */
+export function impactLines(target: Target, impact: Impact): string[] {
+  const { affected, deadlines } = impact;
+  const noun = 'restrictions' in target ? 'block' : impact.scope === 'link' ? 'link' : 'file';
+  const said = (from: Record<string, string>, code: string) => from[code] ?? words(code);
+  const held = deadlines.content
+    .flatMap(({ hold_until }) => (hold_until === null ? [] : [hold_until]))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const latest = held.at(-1);
+  return [
+    `Acts on ${count(affected.targets.length, noun)}.`,
+    `Affects ${count(affected.alias_count, 'link')}.`,
+    affected.more &&
+      `The network has more links than one action takes: only the first ${affected.targets.length} are included.`,
+    said(SCOPES, impact.scope),
+    impact.reversible ? 'Can be undone.' : 'Cannot be undone.',
+    impact.permanent && 'Does not end by itself.',
+    impact.rename_bypass && 'The same file can still be uploaded under another name.',
+    ...impact.irreversible.map((code) => said(NOTES, code)),
+    said(UPLOADS, impact.future_uploads),
+    deadlines.hold_until !== null && `New hold until ${when(deadlines.hold_until)}.`,
+    latest !== undefined &&
+      (deadlines.content.length === 1
+        ? `Held now until ${when(latest)}.`
+        : `${held.length} of these files are held now, the latest until ${when(latest)}.`),
+  ].filter((line): line is string => typeof line === 'string');
+}
+
+/** What to say once the server has said that it was done. */
+export function doneLine(action: Action, { results, purge_status }: ApplyResult): string {
+  let line = `${LABELS[action]}: done.`;
+  if (purge_status === 'pending') line += ' The stored file is not fully deleted yet: the purge is pending.';
+  if ((action === 'allow' || action === 'restore') && results.some((r) => r.digest_blocked)) {
+    line += ' Another block still applies.';
+  }
+  return line;
+}
+
+/** The row to mark after `gone` have left: none if they were not on the list, or were last. */
+export function nextRow(rows: string[], gone: string[]): string | undefined {
+  const at = rows.findIndex((row) => gone.includes(row));
+  return at < 0 ? undefined : rows.slice(at + 1).find((row) => !gone.includes(row));
 }
