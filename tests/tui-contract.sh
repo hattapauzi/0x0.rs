@@ -293,14 +293,17 @@ sql "INSERT INTO fhost.media_scores (digest, failure, failures, failed_revision)
 
 # ---- the terminal ----------------------------------------------------------------------------
 
-# The pane: terminal settings before and after, stderr and the exit status in files. The shell
+# The pane: terminal settings before and after, stderr (unless the second argument keeps it on
+# the terminal) and the exit status in files. The shell
 # survives the signals, so that it can report; the program gets their default handling.
 cat >"$tmp/pane.sh" <<PANE
 trap : HUP INT TERM
 unset DATABASE_URL DATABASE_URL_FILE NO_COLOR
 export STAFF_ENDPOINT='$staff_origin' STAFF_CA_CERT='$tmp/ca.pem' LC_ALL=C.UTF-8 COLORTERM=truecolor
 stty -g >'$tmp/stty.before'
-sh -c 'echo \$\$ >"\$0"; exec "\$@"' '$tmp/pid' '$bin' staff --login "\$1" tui 2>'$tmp/tui.err'
+err='$tmp/tui.err'
+[ "\$2" != tty ] || err=/dev/tty
+sh -c 'echo \$\$ >"\$0"; exec "\$@"' '$tmp/pid' '$bin' staff --login "\$1" tui 2>"\$err"
 echo \$? >'$tmp/rc'
 stty -g >'$tmp/stty.after' 2>/dev/null
 echo "PANE DONE"
@@ -412,11 +415,11 @@ expect_sessions() {
     done
     fail "expected $1 open sessions, got $(sessions)"
 }
-start_ui() { # login, password
+start_ui() { # login, password, then `tty` to leave stderr on the terminal
     T kill-session -t ui >/dev/null 2>&1 || true
     rm -f "$tmp"/{rc,pid,stty.before,stty.after,tui.err}
     expect_sessions 0
-    T new-session -d -s ui -x 160 -y 50 "bash '$tmp/pane.sh' '$1'"
+    T new-session -d -s ui -x 160 -y 50 "bash '$tmp/pane.sh' '$1' '${3:-}'"
     expect "Password:"
     paste "$2"
     k Enter
@@ -760,6 +763,14 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 kill -0 "$pid" 2>/dev/null && { kill -9 "$pid"; fail "the program survived its terminal"; }
+expect_sessions 0
+
+echo "== a closed terminal that also held stderr"
+# As after a dropped SSH connection: nothing can be written any more, and the session still ends.
+start_ui admin "$admin_password" tty
+T kill-session -t ui
+wait_for test -s "$tmp/rc"
+[[ $(<"$tmp/rc") == 129 ]] || fail "exit status $(<"$tmp/rc"), expected 129"
 expect_sessions 0
 
 echo "== Ctrl-C while a change is in flight"

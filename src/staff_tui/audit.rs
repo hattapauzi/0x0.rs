@@ -60,7 +60,7 @@ fn label(action: AuditAction) -> &'static str {
 }
 
 /// An action this program does not know keeps the server's name.
-fn readable(raw: &str) -> Safe {
+pub(super) fn readable(raw: &str) -> Safe {
     AuditAction::ALL
         .into_iter()
         .find(|action| action.as_str() == raw)

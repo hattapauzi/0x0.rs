@@ -777,6 +777,9 @@ mod tests {
                     attribution: None,
                 },
             ],
+            next_before: None,
+            loading_links: false,
+            loading_history: false,
             next_after: None,
             restrictions: vec![RestrictionInfo {
                 id: Uuid::new_v4(),

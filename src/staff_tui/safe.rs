@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use ratatui::{style::Style, text::Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -17,7 +18,22 @@ impl Safe {
     }
 
     pub fn width(&self) -> usize {
-        self.0.width()
+        clusters(&self.0).iter().map(|(_, width)| width).sum()
+    }
+
+    /// Cut into pieces of at most `columns`; an empty line is one piece.
+    pub fn rows(&self, columns: usize) -> Vec<Safe> {
+        let mut rows = vec![String::new()];
+        let mut used = 0;
+        for (cluster, width) in clusters(&self.0) {
+            if used + width > columns && used > 0 {
+                rows.push(String::new());
+                used = 0;
+            }
+            rows.last_mut().expect("one row").push_str(cluster);
+            used += width;
+        }
+        rows.into_iter().map(Safe).collect()
     }
 
     /// A server time down to the minute: cutting the middle would lose the date.
@@ -143,18 +159,24 @@ fn is_dangerous(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
+            // Line and paragraph separators, and Unicode's default-ignorable characters.
             '\u{00ad}'
                 | '\u{034f}'
                 | '\u{061c}'
-                | '\u{180e}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -168,26 +190,18 @@ fn push_escape(out: &mut String, c: char) {
     }
 }
 
+/// The graphemes and widths that Ratatui draws: a whole string can measure less.
 fn clusters(s: &str) -> Vec<(&str, usize)> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut width = 0usize;
-
-    for (idx, c) in s.char_indices() {
-        let w = c.width().unwrap_or(0);
-        if w == 0 && start.is_some() {
-            continue;
-        }
-        if let Some(prev) = start {
-            out.push((&s[prev..idx], width));
-        }
-        start = Some(idx);
-        width = w;
-    }
-    if let Some(prev) = start {
-        out.push((&s[prev..], width));
-    }
-    out
+    let mut at = 0;
+    Span::raw(s)
+        .styled_graphemes(Style::default())
+        .map(|grapheme| {
+            // No control characters are left, so nothing is skipped and the offsets add up.
+            let cluster = &s[at..at + grapheme.symbol.len()];
+            at += cluster.len();
+            (cluster, cluster.width())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -302,5 +316,20 @@ mod tests {
         assert!(lines[1].as_str().contains("\\u001b"));
         assert!(!lines[2].as_str().contains('\u{2028}'));
         assert!(lines[2].as_str().contains("\\u2028"));
+    }
+
+    #[test]
+    fn width_is_what_is_drawn_and_invisible_characters_are_escaped() {
+        // Lam-alef is one column to the whole-string count and two when it is drawn.
+        let arabic = line(&"\u{644}\u{627}".repeat(20));
+        assert_eq!(arabic.width(), 40);
+        assert_eq!(arabic.shorten(20).width(), 20);
+        for c in [
+            '\u{3164}', '\u{115f}', '\u{1160}', '\u{ffa0}', '\u{180b}', '\u{17b4}', '\u{fff0}',
+            '\u{1d173}',
+        ] {
+            let shown = line(&format!("a{c}b"));
+            assert!(shown.as_str().starts_with("a\\u"), "{c:?}: {shown}");
+        }
     }
 }

@@ -106,8 +106,12 @@ fn report(value: &Value) -> (Vec<Safe>, Vec<Safe>) {
         }
     }
 
+    // A missing part beside a verdict was read and is not set up; without one it was not read.
+    let read = value["healthy"].is_boolean();
     let malware = &value["malware"];
-    if malware.is_null() {
+    if malware.is_null() && read {
+        bad.push("UNHEALTHY  malware: no scan policy stored (run `0x0 policy apply`)".to_owned());
+    } else if malware.is_null() {
         bad.push("UNKNOWN  malware coverage".to_owned());
     } else {
         let line = format!(
@@ -135,7 +139,9 @@ fn report(value: &Value) -> (Vec<Safe>, Vec<Safe>) {
         }
     }
     let nsfw = &value["nsfw"];
-    if nsfw.is_null() {
+    if nsfw.is_null() && read {
+        fine.push("nsfw: off".to_owned());
+    } else if nsfw.is_null() {
         bad.push("UNKNOWN  NSFW coverage".to_owned());
     } else {
         let line = format!(

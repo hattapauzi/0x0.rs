@@ -17,6 +17,7 @@ pub mod tokens;
 use std::{
     fs,
     io::{self, IsTerminal, Stdout, Write},
+    mem::ManuallyDrop,
     os::fd::{AsRawFd, RawFd},
     panic::PanicHookInfo,
     sync::{Arc, Mutex},
@@ -36,6 +37,7 @@ use serde_json::{Value, json};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{mpsc, oneshot},
+    task::AbortHandle,
 };
 use uuid::Uuid;
 use zero_host::staff::{SESSION_COOKIE_NAME, impact::ActionKind};
@@ -62,7 +64,9 @@ fn restore_terminal() {
 type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
 
 struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    /// Never dropped: Ratatui would report a cursor it cannot show with `eprintln!`, which
+    /// panics on a terminal that is gone, before the logout. `restore_terminal` shows it.
+    terminal: ManuallyDrop<Terminal<CrosstermBackend<Stdout>>>,
     prev_hook: Option<PanicHook>,
 }
 
@@ -93,7 +97,7 @@ impl TerminalGuard {
             }
         };
         Ok(Self {
-            terminal,
+            terminal: ManuallyDrop::new(terminal),
             prev_hook: Some(prev),
         })
     }
@@ -256,7 +260,9 @@ async fn run_loop(
     let mut hung_up = hang_up(io::stdin().as_raw_fd());
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    spawn_requests(api, &tx, initial_reqs);
+    // The one request that costs the server enough to be worth giving up.
+    let mut preview = None;
+    spawn_requests(api, &tx, initial_reqs, &mut preview);
 
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -281,13 +287,13 @@ async fn run_loop(
             _ = &mut hung_up => return Err(CliError::Interrupted(129)),
             Some((req, res)) = rx.recv() => {
                 let follow = app.answer(req, res);
-                spawn_requests(api, &tx, follow);
+                spawn_requests(api, &tx, follow, &mut preview);
             }
             maybe_event = events.next() => {
                 match maybe_event {
                     Some(Ok(ev)) => {
                         let follow = app.event(ev);
-                        spawn_requests(api, &tx, follow);
+                        spawn_requests(api, &tx, follow, &mut preview);
                     }
                     Some(Err(_)) | None => return Ok(()),
                 }
@@ -295,13 +301,24 @@ async fn run_loop(
             _ = tick.tick(), if app.needs_tick() => {
                 app.tick();
                 let follow = app.poll();
-                spawn_requests(api, &tx, follow);
+                spawn_requests(api, &tx, follow, &mut preview);
             }
         }
 
+        drop_abandoned(app, &mut preview);
         terminal
             .draw(|f| draw::draw(app, f))
             .map_err(|_| failed("cannot draw terminal"))?;
+    }
+}
+
+/// Stops a preview whose file was left or reloaded: the server then frees its slot.
+fn drop_abandoned(app: &mut App, preview: &mut Option<(u64, AbortHandle)>) {
+    if let Some((id, task)) = preview
+        && app.abandoned(*id)
+    {
+        task.abort();
+        *preview = None;
     }
 }
 
@@ -309,14 +326,20 @@ fn spawn_requests(
     api: &Arc<Mutex<Api>>,
     tx: &mpsc::UnboundedSender<(Request, Result<Value, Failure>)>,
     reqs: Vec<Request>,
+    preview: &mut Option<(u64, AbortHandle)>,
 ) {
     for req in reqs {
         let api = Arc::clone(api);
         let tx = tx.clone();
-        tokio::spawn(async move {
+        let id = req.id;
+        let is_preview = matches!(req.kind, RequestKind::Preview { .. });
+        let task = tokio::spawn(async move {
             let res = execute_request(&api, &req.kind).await;
             let _ = tx.send((req, res));
         });
+        if is_preview {
+            *preview = Some((id, task.abort_handle()));
+        }
     }
 }
 
@@ -549,6 +572,43 @@ fn map_http_response(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn leaving_a_file_or_reloading_it_gives_up_its_preview() {
+        let me = Me {
+            account_id: Uuid::new_v4().to_string(),
+            name: "alice".to_owned(),
+            role: app::Role::Admin,
+            version: Some("0.7.0".to_owned()),
+        };
+        let key = |app: &mut App, code| {
+            app.event(app::Event::Key(app::KeyEvent::new(
+                code,
+                app::KeyModifiers::NONE,
+            )))
+        };
+        for leave in [
+            app::KeyCode::Esc,
+            app::KeyCode::Char('r'),
+            app::KeyCode::Char('2'),
+        ] {
+            let (mut app, reqs) = App::new(me.clone());
+            let _ = app.answer(
+                reqs[0].clone(),
+                Ok(json!({ "files": [{ "subject": Uuid::new_v4().to_string() }] })),
+            );
+            key(&mut app, app::KeyCode::Enter);
+            let asked = key(&mut app, app::KeyCode::Char('v'));
+            let task = tokio::spawn(std::future::pending::<()>());
+            let mut preview = Some((asked[0].id, task.abort_handle()));
+            drop_abandoned(&mut app, &mut preview);
+            assert!(preview.is_some(), "still wanted");
+            key(&mut app, leave);
+            drop_abandoned(&mut app, &mut preview);
+            assert!(preview.is_none());
+            assert!(task.await.unwrap_err().is_cancelled(), "{leave:?}");
+        }
+    }
 
     #[tokio::test]
     async fn a_hang_up_is_noticed_without_a_signal() {

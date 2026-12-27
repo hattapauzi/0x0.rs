@@ -353,7 +353,7 @@ fn status_puts_problems_first_in_words_and_reloads_by_its_setting() {
     for problem in [
         "FAILED  scorer",
         "UNHEALTHY  malware or NSFW",
-        "UNKNOWN  malware coverage",
+        "UNHEALTHY  malware: no scan policy",
         "FAILING  job scans",
         "UNKNOWN  stored files",
     ] {
@@ -926,4 +926,25 @@ fn list_columns_show_the_date_of_a_server_time_not_its_tail() {
         "{}",
         screen(&app)
     );
+}
+
+#[test]
+fn a_check_that_is_off_is_not_a_problem() {
+    let status = |healthy: Value, malware: Value| {
+        let app = open(
+            '5',
+            json!({ "healthy": healthy, "components": [], "malware": malware, "nsfw": null,
+                "jobs": [], "storage": null, "lists": {}, "settings": [] }),
+        );
+        screen(&app)
+    };
+    let off = status(json!(true), json!({ "virus": false }));
+    assert!(off.contains("nsfw: off"), "{off}");
+    assert!(!off.contains("UNKNOWN  NSFW"), "{off}");
+    // With no malware policy at all the server says unhealthy: say why.
+    let none = status(json!(false), Value::Null);
+    assert!(none.contains("UNHEALTHY  malware: no scan policy"), "{none}");
+    let unread = status(Value::Null, Value::Null);
+    assert!(unread.contains("UNKNOWN  NSFW coverage"), "{unread}");
+    assert!(unread.contains("UNKNOWN  malware coverage"), "{unread}");
 }

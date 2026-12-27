@@ -323,7 +323,23 @@ fn draw_file(app: &App, area: Rect, frame: &mut Frame) {
     }
 }
 
+/// The file page before scrolling, with where it says that there is more.
+pub(super) struct FileLines {
+    pub lines: Vec<Line<'static>>,
+    pub more_links: Option<usize>,
+    pub more_history: Option<usize>,
+}
+
 fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
+    let lines = file_lines(state).lines;
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).collect();
+    // A link name alone is wider than 80 columns; its state must not be cut off.
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+}
+
+pub(super) fn file_lines(state: &FileViewState) -> FileLines {
+    let mut more_links = None;
+    let mut more_history = None;
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::styled(
         format!(" File {}", state.subject),
@@ -435,6 +451,11 @@ fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
         }
     }
 
+    if state.next_after.is_some() {
+        more_links = Some(lines.len());
+        lines.push(Line::raw("   ... more links not shown (PageDown loads them)"));
+    }
+
     if state.history_loaded && !state.history.is_empty() {
         lines.push(Line::raw(" History:"));
         for h in &state.history {
@@ -449,9 +470,18 @@ fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
         }
     }
 
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).collect();
-    // A link name alone is wider than 80 columns; its state must not be cut off.
-    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
+    if state.next_before.is_some() {
+        more_history = Some(lines.len());
+        lines.push(Line::raw(
+            "   ... more history not shown (PageDown loads it)",
+        ));
+    }
+
+    FileLines {
+        lines,
+        more_links,
+        more_history,
+    }
 }
 
 fn draw_preview_pane(
@@ -478,7 +508,12 @@ fn draw_preview_pane(
             index,
         } => {
             let Some(pic) = frames.get(*index) else {
-                frame.render_widget(Paragraph::new("No pictures returned."), inner);
+                let none = if *complete {
+                    "No pictures returned."
+                } else {
+                    "No pictures: time ran out  [incomplete]"
+                };
+                frame.render_widget(Paragraph::new(none), inner);
                 return;
             };
             let bg = pic
@@ -548,9 +583,10 @@ fn draw_preview_pane(
                 };
                 let visible: Vec<Line<'static>> = lines
                     .iter()
+                    .flat_map(|l| l.rows(usize::from(text_area.width)))
                     .skip(*scroll)
                     .take(text_area.height as usize)
-                    .map(|l| Line::raw(l.as_str().to_owned()))
+                    .map(|l| Line::raw(l.into_string()))
                     .collect();
                 frame.render_widget(Paragraph::new(visible), text_area);
             }
@@ -1396,5 +1432,31 @@ mod tests {
         let text = buffer_text(terminal.backend());
         assert!(!text.contains("Reloaded current state"), "{text}");
         assert!(text.contains("Reload failed"), "{text}");
+    }
+
+    #[test]
+    fn a_long_text_line_is_wrapped_and_can_be_scrolled_to_its_end() {
+        let state = PreviewState::Text {
+            truncated: false,
+            lines: safe::text(&format!("{}PHISHING\n\nlast", "a".repeat(38 * 80))),
+            scroll: 0,
+        };
+        let mut file = FileViewState::new(uuid::Uuid::nil());
+        file.preview = state;
+        let shown = |file: &FileViewState| {
+            let mut terminal = Terminal::new(TestBackend::new(40, 100)).unwrap();
+            terminal
+                .draw(|f| draw_preview_pane(file, picture::Colours::detect(), f.area(), f))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            buffer.content.iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let all = shown(&file);
+        assert!(all.contains("PHISHING") && all.contains("last"), "{all}");
+        if let PreviewState::Text { scroll, .. } = &mut file.preview {
+            *scroll = 79;
+        }
+        let end = shown(&file);
+        assert!(end.contains("PHISHING"), "{end}");
     }
 }

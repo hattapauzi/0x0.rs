@@ -19,8 +19,9 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{
     accounts::AccountRow,
     action,
-    audit::{AuditRow, PurgeInfo},
+    audit::{self, AuditRow, PurgeInfo},
     dialog::{Dialog, Lost, Op, Paged},
+    draw,
     networks::{self, Networks},
     picture::Colours,
     safe::{self, Safe},
@@ -341,15 +342,42 @@ pub struct FileViewState {
     pub file: Option<FileRow>,
     pub links: Vec<LinkInfo>,
     pub next_after: Option<Uuid>,
+    pub loading_links: bool,
     pub restrictions: Vec<RestrictionInfo>,
     pub malware: Option<MalwareInfo>,
     pub scan_failure: Option<FailureInfo>,
     pub nsfw: Option<NsfwInfo>,
     pub history: Vec<HistoryEntry>,
     pub history_loaded: bool,
+    pub next_before: Option<i64>,
+    pub loading_history: bool,
     pub preview: PreviewState,
     pub scroll: usize,
     pub purge: Option<PurgeInfo>,
+}
+
+impl FileViewState {
+    pub fn new(subject: Uuid) -> Self {
+        Self {
+            subject,
+            detail_loaded: false,
+            file: None,
+            links: Vec::new(),
+            next_after: None,
+            loading_links: false,
+            restrictions: Vec::new(),
+            malware: None,
+            scan_failure: None,
+            nsfw: None,
+            history: Vec::new(),
+            history_loaded: false,
+            next_before: None,
+            loading_history: false,
+            preview: PreviewState::Idle,
+            scroll: 0,
+            purge: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +395,16 @@ pub struct ReauthState {
     /// Stays while typing and after a refused password.
     pub hint: Option<&'static str>,
     pub submitting: bool,
+}
+
+impl ReauthState {
+    fn push(&mut self, c: char) {
+        // Never grows: that would leave an unwiped copy behind.
+        if self.password.len() + c.len_utf8() <= MAX_PASSWORD_BYTES {
+            self.password.push(c);
+        }
+        self.error = None;
+    }
 }
 
 impl fmt::Debug for ReauthState {
@@ -474,8 +512,28 @@ impl App {
 
     /// What to say when quitting now would leave a change unreported.
     pub fn unfinished(&self) -> Option<String> {
-        let lines = self.lost_now().or(self.lost_change)?.lines();
-        Some(lines.iter().map(Safe::as_str).collect::<Vec<_>>().join(" "))
+        let mut said: Vec<String> = self
+            .lost_now()
+            .or(self.lost_change)
+            .iter()
+            .flat_map(|lost| lost.lines())
+            .map(Safe::into_string)
+            .collect();
+        if self.reauth.as_ref().is_some_and(|r| r.submitting) {
+            said.push(
+                "A sign-in was still being sent: a session may last until expiry.".to_owned(),
+            );
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// Whether the answer to `id` would be thrown away; if so it is forgotten now.
+    pub fn abandoned(&mut self, id: u64) -> bool {
+        if self.in_flight.get(&id) == Some(&self.screen_epoch) {
+            return false;
+        }
+        self.in_flight.remove(&id);
+        true
     }
 
     pub fn should_quit(&self) -> bool {
@@ -635,6 +693,7 @@ impl App {
     }
 
     fn reset_list_loading(&mut self) {
+        self.reset_file_loading();
         self.flagged.loading_more = false;
         self.unchecked.loading_more = false;
         self.blocked.loading_more = false;
@@ -643,6 +702,60 @@ impl App {
         self.audit.loading_more = false;
         self.accounts.loading_more = false;
         self.tokens.loading_more = false;
+    }
+
+    fn reset_file_loading(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            file.loading_links = false;
+            file.loading_history = false;
+        }
+    }
+
+    /// The review lists are loaded again when they are next shown.
+    fn outdate_review(&mut self) {
+        self.flagged.loaded = false;
+        self.unchecked.loaded = false;
+        self.blocked.loaded = false;
+    }
+
+    /// The next pages of a file page, once the line that says there are more is on screen.
+    fn more_of_file(&mut self) -> Vec<Request> {
+        let height = usize::from(self.size.1).saturating_sub(3);
+        let width = usize::from(self.size.0).max(1);
+        let Some(file) = self.file.as_mut() else {
+            return Vec::new();
+        };
+        if matches!(file.preview, PreviewState::Text { .. }) {
+            return Vec::new();
+        }
+        let page = draw::file_lines(file);
+        let on_screen = |at: usize| {
+            let above = page.lines.get(file.scroll..at).unwrap_or_default();
+            above
+                .iter()
+                .map(|line| line.width().div_ceil(width).max(1))
+                .sum::<usize>()
+                < height
+        };
+        let links = page.more_links.is_some_and(on_screen) && !file.loading_links;
+        let history = page.more_history.is_some_and(on_screen) && !file.loading_history;
+        let subject = file.subject;
+        let mut kinds = Vec::new();
+        if let Some(after) = file.next_after.filter(|_| links) {
+            file.loading_links = true;
+            kinds.push(RequestKind::FileDetail {
+                subject,
+                after: Some(after),
+            });
+        }
+        if let Some(before) = file.next_before.filter(|_| history) {
+            file.loading_history = true;
+            kinds.push(RequestKind::FileHistory {
+                subject,
+                before: Some(before),
+            });
+        }
+        kinds.into_iter().map(|kind| self.issue(kind)).collect()
     }
 
     fn open_file(&mut self, subject: Uuid) -> Vec<Request> {
@@ -655,22 +768,7 @@ impl App {
         self.screen = Screen::File;
         self.show_help = false;
         self.notice = None;
-        self.file = Some(FileViewState {
-            subject,
-            detail_loaded: false,
-            file: None,
-            links: Vec::new(),
-            next_after: None,
-            restrictions: Vec::new(),
-            malware: None,
-            scan_failure: None,
-            nsfw: None,
-            history: Vec::new(),
-            history_loaded: false,
-            preview: PreviewState::Idle,
-            scroll: 0,
-            purge: None,
-        });
+        self.file = Some(FileViewState::new(subject));
         vec![
             self.issue(RequestKind::FileDetail {
                 subject,
@@ -695,7 +793,14 @@ impl App {
             Event::Paste(text) => {
                 // It may be a password.
                 let text = Zeroizing::new(text);
-                if self.dialog.is_some() && self.reauth.is_none() {
+                if let Some(reauth) = self.reauth.as_mut() {
+                    if !reauth.submitting {
+                        let first_line = text.split(['\r', '\n']).next().unwrap_or("");
+                        for c in first_line.chars().filter(|c| !c.is_control()) {
+                            reauth.push(c);
+                        }
+                    }
+                } else if self.dialog.is_some() {
                     self.dialog_paste(&text);
                 } else if let Some(search) = self.search.as_mut()
                     && !search.searching
@@ -728,13 +833,7 @@ impl App {
                 return Vec::new();
             }
             match key.code {
-                KeyCode::Char(c) if plain_char && !c.is_control() => {
-                    // Never grows: that would leave an unwiped copy behind.
-                    if reauth.password.len() + c.len_utf8() <= MAX_PASSWORD_BYTES {
-                        reauth.password.push(c);
-                    }
-                    reauth.error = None;
-                }
+                KeyCode::Char(c) if plain_char && !c.is_control() => reauth.push(c),
                 KeyCode::Backspace => {
                     reauth.password.pop();
                     reauth.error = None;
@@ -1052,7 +1151,11 @@ impl App {
                         _ => {}
                     }
                 }
-                Vec::new()
+                if key.code == KeyCode::PageDown {
+                    self.more_of_file()
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         }
@@ -1282,8 +1385,13 @@ impl App {
                     ListFilter::Newest => &mut self.newest,
                 };
                 if after.is_none() {
+                    // A list that was outdated, not one asked for again, keeps its place.
+                    list.cursor = if list.loaded {
+                        0
+                    } else {
+                        list.cursor.min(page_rows.len().saturating_sub(1))
+                    };
                     list.rows = page_rows;
-                    list.cursor = 0;
                     list.selected.clear();
                 } else {
                     list.rows.extend(page_rows);
@@ -1312,7 +1420,13 @@ impl App {
                 if let Some(file) = self.file.as_mut()
                     && file.subject == subject
                 {
-                    apply_file_detail(file, &value, after.is_none());
+                    if after.is_some() {
+                        file.loading_links = false;
+                    }
+                    // Not a page that the file has since been read again without.
+                    if after.is_none() || after == file.next_after {
+                        apply_file_detail(file, &value, after.is_none());
+                    }
                 }
                 Vec::new()
             }
@@ -1320,6 +1434,12 @@ impl App {
                 if let Some(file) = self.file.as_mut()
                     && file.subject == subject
                 {
+                    if before.is_some() {
+                        file.loading_history = false;
+                        if before != file.next_before {
+                            return Vec::new();
+                        }
+                    }
                     let entries = parse_history(&value["events"]);
                     if before.is_none() {
                         file.history = entries;
@@ -1327,13 +1447,12 @@ impl App {
                         file.history.extend(entries);
                     }
                     file.history_loaded = true;
+                    file.next_before = value["next_before"].as_i64();
                     // Only a purged file has a purge to ask about, and only admins may.
-                    if self.me.role == Role::Admin
-                        && file
-                            .history
-                            .iter()
-                            .any(|h| h.action.as_str() == "content_purge")
-                    {
+                    let purged = value["events"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|e| e["action"] == "content_purge"));
+                    if self.me.role == Role::Admin && purged {
                         return vec![self.issue(RequestKind::PurgeStatus { subject })];
                     }
                 }
@@ -1442,6 +1561,10 @@ impl App {
             }
         }
         match &kind {
+            RequestKind::FileDetail { after: Some(_), .. }
+            | RequestKind::FileHistory {
+                before: Some(_), ..
+            } => self.reset_file_loading(),
             RequestKind::Mutate { op, .. } => return self.mutation_failed(*op, err),
             // The file was never purged.
             RequestKind::PurgeStatus { .. } if err == Failure::NotFound => return Vec::new(),
@@ -1659,6 +1782,40 @@ impl App {
         }
     }
 
+    /// A page that an action emptied is not the end of its list.
+    fn refill_cleared_lists(&mut self) -> Vec<Request> {
+        let lists = match self.screen {
+            Screen::Review => vec![
+                (ListFilter::Flagged, &mut self.flagged),
+                (ListFilter::Unchecked, &mut self.unchecked),
+                (ListFilter::Blocked, &mut self.blocked),
+            ],
+            Screen::Files => vec![(ListFilter::Newest, &mut self.newest)],
+            _ => Vec::new(),
+        };
+        let mut cleared = Vec::new();
+        for (filter, list) in lists {
+            if list.rows.is_empty() && list.next_after.take().is_some() {
+                list.loaded = false;
+                cleared.push(filter);
+            }
+        }
+        if !cleared.is_empty() {
+            // A page still on its way must not be appended to the new first one.
+            self.screen_epoch += 1;
+            self.reset_list_loading();
+        }
+        cleared
+            .into_iter()
+            .map(|filter| {
+                self.issue(RequestKind::ListFiles {
+                    filter,
+                    after: None,
+                })
+            })
+            .collect()
+    }
+
     /// The action may have happened: reload before anything else is offered.
     fn unknown_apply(&mut self, error: &str) -> Vec<Request> {
         self.old_data = true;
@@ -1669,6 +1826,9 @@ impl App {
             flow.apply_sent = false;
             flow.state = action::State::Unknown;
             flow.error = Some(safe::line(error));
+        }
+        if self.screen == Screen::File {
+            self.outdate_review();
         }
         let reload = self.load_current_screen();
         if let Some(flow) = self.action.as_mut() {
@@ -1802,6 +1962,10 @@ impl App {
         update_list(&mut self.newest, remove_newest, kind);
 
         let mut reqs = vec![self.request_status()];
+        if self.screen == Screen::File {
+            self.outdate_review();
+        }
+        reqs.extend(self.refill_cleared_lists());
         if self.screen == Screen::Networks {
             reqs.push(self.networks_request());
         }
@@ -1988,7 +2152,7 @@ fn parse_history(value: &Value) -> Vec<HistoryEntry> {
                         occurred_at: safe::line(e["occurred_at"].as_str().unwrap_or("")),
                         actor_kind: safe::line(e["actor_kind"].as_str().unwrap_or("")),
                         actor_name: e["actor_name"].as_str().map(safe::line),
-                        action: safe::line(e["action"].as_str().unwrap_or("")),
+                        action: audit::readable(e["action"].as_str().unwrap_or("")),
                         reason: safe::line(e["reason"].as_str().unwrap_or("")),
                     })
                 })
@@ -3253,5 +3417,206 @@ mod tests {
             let _ = app.answer(request, result);
         }
         assert!(app.action.as_ref().unwrap().reload_failed);
+    }
+
+    fn files_of(request: &Request) -> (ListFilter, Option<Uuid>) {
+        match request.kind {
+            RequestKind::ListFiles { filter, after } => (filter, after),
+            _ => panic!("not a list request: {request:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cleared_page_loads_the_files_that_still_wait() {
+        let (mut app, reqs) = App::new(admin_me());
+        let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
+        for request in &reqs[..2] {
+            let _ = app.answer(
+                request.clone(),
+                Ok(json!({ "files": [file_json(s1, "a.jpg")], "next_after": s1.to_string() })),
+            );
+        }
+        // A page asked for before the action must not be appended to the new one.
+        let more = app.event(key(KeyCode::PageDown));
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s1]));
+        let follow = app.apply_action_success(ActionKind::Ban, &json!({ "results": [] }));
+        let lists: Vec<_> = follow
+            .iter()
+            .filter(|r| matches!(r.kind, RequestKind::ListFiles { .. }))
+            .map(files_of)
+            .collect();
+        assert_eq!(
+            lists,
+            vec![(ListFilter::Flagged, None), (ListFilter::Unchecked, None)]
+        );
+        assert!(!app.flagged.loaded, "it must not say (empty)");
+        let _ = app.answer(
+            more[0].clone(),
+            Ok(json!({ "files": [file_json(s2, "stale.jpg")], "next_after": null })),
+        );
+        assert!(app.flagged.rows.is_empty());
+    }
+
+    #[test]
+    fn a_file_blocked_from_its_page_reaches_the_blocked_list_without_r() {
+        let (mut app, reqs) = App::new(admin_me());
+        let [s1, s2, s3] = [(); 3].map(|()| Uuid::new_v4());
+        for request in reqs {
+            let _ = app.answer(
+                request,
+                Ok(json!({ "files": [file_json(s1, "a.jpg"), file_json(s2, "b.jpg"),
+                    file_json(s3, "c.jpg")], "next_after": null })),
+            );
+        }
+        let _ = app.event(key(KeyCode::Down));
+        let _ = app.event(key(KeyCode::Enter));
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s2]));
+        let _ = app.apply_action_success(ActionKind::Ban, &json!({ "results": [] }));
+        let reload = app.event(key(KeyCode::Esc));
+        assert!(
+            reload
+                .iter()
+                .any(|r| files_of(r) == (ListFilter::Blocked, None)),
+            "{reload:?}"
+        );
+        for request in reload {
+            let _ = app.answer(
+                request,
+                Ok(json!({ "files": [file_json(s1, "a.jpg"), file_json(s3, "c.jpg")],
+                    "next_after": null })),
+            );
+        }
+        assert_eq!(app.flagged.cursor, 1, "the list keeps its place");
+    }
+
+    #[test]
+    fn a_pasted_password_fills_the_sign_in_again_field() {
+        let (mut app, reqs) = App::new(admin_me());
+        let _ = app.answer(reqs[0].clone(), Err(Failure::Unauthenticated));
+        let _ = app.event(Event::Paste("p\u{e4}ss\tword\r\nsecond".to_owned()));
+        assert_eq!(app.reauth.as_ref().unwrap().password.as_str(), "p\u{e4}ssword");
+        let _ = app.event(Event::Paste("x".repeat(MAX_PASSWORD_BYTES)));
+        assert_eq!(
+            app.reauth.as_ref().unwrap().password.len(),
+            MAX_PASSWORD_BYTES
+        );
+    }
+
+    #[test]
+    fn quitting_while_a_sign_in_is_in_flight_says_a_session_may_be_open() {
+        let (mut app, reqs) = App::new(admin_me());
+        let _ = app.answer(reqs[0].clone(), Err(Failure::Unauthenticated));
+        let _ = app.event(Event::Paste("secret".to_owned()));
+        assert_eq!(app.unfinished(), None);
+        let _ = app.event(key(KeyCode::Enter));
+        let said = app.unfinished().expect("a warning");
+        assert!(said.contains("until expiry"), "{said}");
+    }
+
+    fn link_json(n: usize) -> Value {
+        json!({ "subject": Uuid::new_v4().to_string(), "id": format!("{n:064x}"),
+            "extension": ".txt", "canonical_name": format!("link{n}.txt"), "state": "active",
+            "restricted": false, "expires_at": null, "attribution": null })
+    }
+
+    fn event_json(seq: i64, action: &str) -> Value {
+        json!({ "seq": seq, "occurred_at": "2026-12-27T10:00:00Z", "actor_kind": "staff",
+            "actor_name": "alice", "action": action, "reason": "abuse" })
+    }
+
+    fn shown(app: &App) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| crate::staff_tui::draw::draw(app, f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer.content.iter().map(|c| c.symbol()).collect()
+    }
+
+    /// PageDown until `wanted` is asked for or the page has been gone through.
+    fn page_down_to_request(app: &mut App) -> Vec<Request> {
+        for _ in 0..40 {
+            let requests = app.event(key(KeyCode::PageDown));
+            if !requests.is_empty() {
+                return requests;
+            }
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn a_file_page_loads_further_links_and_history_and_says_that_there_are_more() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let cursor = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(subject, "a.txt")], "next_after": null })),
+        );
+        let open = app.event(key(KeyCode::Enter));
+        let mut detail = file_json(subject, "a.txt");
+        detail["links"] = (0..30).map(link_json).collect::<Vec<_>>().into();
+        detail["next_after"] = cursor.to_string().into();
+        let _ = app.answer(open[0].clone(), Ok(detail.clone()));
+        let _ = app.answer(
+            open[1].clone(),
+            Ok(json!({ "events": (9..69).rev().map(|seq| event_json(seq, "content_review"))
+                .collect::<Vec<_>>(), "next_before": 9 })),
+        );
+        assert!(app.event(key(KeyCode::PageDown)).is_empty(), "not at the end yet");
+        let more = page_down_to_request(&mut app);
+        assert_eq!(
+            more.iter().map(|r| &r.kind).collect::<Vec<_>>(),
+            vec![&RequestKind::FileDetail {
+                subject,
+                after: Some(cursor)
+            }]
+        );
+        assert!(shown(&app).contains("more links not shown"), "{}", shown(&app));
+        assert!(app.event(key(KeyCode::PageDown)).is_empty(), "asked twice");
+
+        // A page that fails can be asked for again.
+        let _ = app.answer(more[0].clone(), Err(Failure::Offline));
+        let more = page_down_to_request(&mut app);
+        assert_eq!(more.len(), 1);
+        detail["links"] = vec![link_json(30)].into();
+        detail["next_after"] = Value::Null;
+        let _ = app.answer(more[0].clone(), Ok(detail));
+        assert_eq!(app.file.as_ref().unwrap().links.len(), 31);
+
+        let older = page_down_to_request(&mut app);
+        assert_eq!(
+            older.iter().map(|r| &r.kind).collect::<Vec<_>>(),
+            vec![&RequestKind::FileHistory {
+                subject,
+                before: Some(9)
+            }]
+        );
+        assert!(shown(&app).contains("more history not shown"), "{}", shown(&app));
+        let purge = app.answer(
+            older[0].clone(),
+            Ok(json!({ "events": [event_json(2, "content_purge")], "next_before": null })),
+        );
+        assert_eq!(purge[0].kind, RequestKind::PurgeStatus { subject });
+        assert_eq!(app.file.as_ref().unwrap().history.len(), 61);
+        assert!(!shown(&app).contains("not shown"));
+    }
+
+    #[test]
+    fn a_files_history_uses_the_readable_action_names() {
+        let (mut app, reqs) = App::new(admin_me());
+        let subject = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(subject, "a.txt")], "next_after": null })),
+        );
+        let open = app.event(key(KeyCode::Enter));
+        let _ = app.answer(
+            open[1].clone(),
+            Ok(json!({ "events": [event_json(1, "content_quarantine")], "next_before": null })),
+        );
+        assert_eq!(
+            app.file.as_ref().unwrap().history[0].action.as_str(),
+            "file quarantined"
+        );
     }
 }
