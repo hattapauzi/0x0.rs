@@ -66,6 +66,7 @@ DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/public-contract.
 bash tests/compose.sh
 bash tests/nsfw-contract.sh
 bash tests/staff-contract.sh
+bash tests/tui-contract.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/maintenance-contract.sh
 bash tests/clamd.sh
 DATABASE_URL=postgresql://fhost@127.0.0.1:5432/fhost bash tests/scan-contract.sh
@@ -74,6 +75,8 @@ git diff --check main...HEAD
 ```
 
 `tests/staff-contract.sh` needs Docker, OpenSSL, curl and Python 3, but no `DATABASE_URL`. It builds the runtime image, runs PostgreSQL, two replicas and an Nginx TLS proxy on a private network with random loopback ports and throwaway credentials, drives them with the host-built CLI, and removes only what it created.
+
+`tests/tui-contract.sh` needs what the staff contract needs, and `tmux`. In the same setting, with a media sandbox for previews, it drives `0x0 staff tui` in a `tmux` server of its own. `ZERO_HOST_BIN` names an already built host program for it and for the staff contract.
 
 `tests/maintenance-contract.sh` needs Docker, OpenSSL, curl, Python 3, `psql` and a disposable `DATABASE_URL` whose role may create databases. It checks the units in `packaging/systemd` (with `systemd-analyze verify` when available) and the Compose services, then runs a server, two schedulers and two workers on local and private S3 storage, and kills one worker in the middle of a run.
 

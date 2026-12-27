@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.6.1).** Do **not** deploy v0.6.1 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.6.1 limits](#v061-limits).
+> **Warning — NOT production-ready (v0.7.0).** Do **not** deploy v0.7.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.7 limits](#v07-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -78,12 +78,16 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `SCRATCH_SIZE` | `1g` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each) or NSFW-checked, so it must grow with that setting; see [scratch space](#settings-and-limits). |
+| `SCRATCH_SIZE` | `1200m` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each), NSFW-checked or [previewed by staff](#previews), so it must grow with that setting; see [scratch space](#settings-and-limits). |
 | `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video that `media` probes or makes a poster from. |
 | `MEDIA_TMP` | `128m` | Temporary space of `media`, in memory. Must be more than `MEDIA_MAX_INPUT_BYTES` plus 16 MiB, or `media` does not start. |
 | `MEDIA_MEMORY` | `512m` | Memory limit of `media`, which includes that temporary space. |
 | `MEDIA_PIDS` | `64` | Process and thread limit of `media`. |
 | `MEDIA_CPUS` | `1.0` | CPUs of `media`. |
+| `PREVIEWS_MEMORY` | `512m` | Memory limit of `previews`, which takes the pictures for [staff previews](#previews) and includes its temporary space. It uses little while idle. |
+| `PREVIEWS_TMP` | `128m` | Temporary space of `previews`, in memory. Must be more than `SCAN_NSFW_MAX_BYTES` plus 16 MiB, or `previews` does not start. |
+| `PREVIEWS_PIDS` | `64` | Process and thread limit of `previews`. |
+| `PREVIEWS_CPUS` | `1.0` | CPUs of `previews`. Fewer make previews of long videos slower or incomplete. |
 | `CLAMAV_MEMORY` | `3g` | Memory limit of `clamav`. A [signature update peaks at about 1.8 GiB](#malware-scanning). |
 | `CLAMAV_PIDS` | `64` | Process and thread limit of `clamav`. |
 
@@ -115,7 +119,7 @@ If you supply your own password instead of generating a hex string, store the ra
 docker compose up -d --build
 ```
 
-This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance), `clamav`, which [scans uploads](#malware-scanning), and `model`, `nsfw` and `frames` for the [NSFW check](#nsfw-check). `model` downloads 88 MB from `huggingface.co` on the first start, then exits. Compose 2.20 or later is needed.
+This also starts the `scheduler` and `worker` services, which run [scheduled maintenance](#scheduled-maintenance), `clamav`, which [scans uploads](#malware-scanning), `model`, `nsfw` and `frames` for the [NSFW check](#nsfw-check), and `previews` for [staff previews](#previews). `model` downloads 88 MB from `huggingface.co` on the first start, then exits. Compose 2.20 or later is needed.
 
 The scanner needs, on top of the rest of the stack:
 
@@ -323,7 +327,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
-**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1g` fits that; several large ones at the same moment need more. Raise it with any of the four. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (192 MiB) for [staff previews](#previews), plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1200m` fits that; several large ones at the same moment need more. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -331,7 +335,9 @@ For example, to check videos up to 256 MiB:
 SCAN_NSFW_MAX_BYTES=268435456
 NSFW_FRAMES_TMP=300m
 NSFW_FRAMES_MEMORY=768m
-SCRATCH_SIZE=2g
+PREVIEWS_TMP=300m
+PREVIEWS_MEMORY=768m
+SCRATCH_SIZE=3g
 ```
 
 The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed, and is published unchecked. A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
@@ -558,6 +564,24 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.6.1
+
+**Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup. With Compose:
+
+```bash
+(umask 077; docker compose exec -T db pg_dump -U fhost -Fc fhost > ~/0x0-before-v0.7.dump)
+git pull
+docker compose up -d --build
+```
+
+Natively: replace the binary, run `0x0 migrate`, restart the server and the workers, and install `bubblewrap` and `ffmpeg` on the server if it should make [previews](#previews).
+
+- **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads and staff actions wait while the indexes are built.
+- Do not leave a v0.6.1 server or worker running next to v0.7 for longer than the upgrade: it does not remove a [reviewed](#reviewed-files) mark when it blocks a file.
+- Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1200m`; if `.env` sets it, raise it by 192 MiB. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
+- Add `proxy_read_timeout 660s;` to the [staff host of your proxy](#host-separation-tls-and-proxy-trust).
+- `0x0 staff tui` needs a v0.7 server. Older `0x0 staff` commands keep working.
+
 ### Upgrading from v0.6
 
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back works as described there too: restore that backup.
@@ -634,8 +658,15 @@ The `[access]` table (CLI `--access-*`, environment `ACCESS_*`, same names in up
 | `upload_starts_per_hour`, `upload_bytes_per_hour` | `60`, `2 GiB` | Per-client upload budget; the byte budget must be at least `PUBLIC_MAX_BYTES`. |
 | `uploads_per_client`, `uploads_global` | `4`, `64` | Concurrent uploads (global must be at least per-client). |
 | `costly_jobs_per_client`, `costly_jobs_global` | `2`, `8` | Concurrent costly jobs such as media validation. |
+| `previews` | `2` | [Staff previews](#previews) that one server makes at once, 0 to 8. `0` turns previews off. |
+| `preview_seconds` | `120` | 5 to 600. Time to take the pictures out of one file. |
+| `preview_pictures` | `6` | 1 to 12. Pictures of one video or animation. |
+| `preview_text_bytes` | `65536` | 1024 to 1048576. How much of a text file a preview shows. |
+| `preview_max_bytes` | `100663296` (96 MiB) | Largest picture or video that is previewed. Compose sets it to `SCAN_NSFW_MAX_BYTES`. |
+| `preview_socket` | unset | Socket of a media sandbox for previews. Unset, the server decodes itself with `bubblewrap`. Compose sets it. |
+| `status_seconds` | `60` | 10 to 3600. How long a server keeps its [status](#status-screen) counts before it counts again. |
 
-Compose passes these settings (except `development`) through when they are set in the shell or `.env`. Leave one unset to keep its default; a number set to an empty value is rejected at startup.
+Compose passes these settings through when they are set in the shell or `.env`, except `development`, and `preview_socket` and `preview_max_bytes`, which it sets itself. Leave one unset to keep its default; a number set to an empty value is rejected at startup.
 
 ## Staff API and CLI
 
@@ -662,6 +693,8 @@ server {
     location /api/v1/ {
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Longer than a preview or a 6-minute malware restore; nginx gives up after 60 s.
+        proxy_read_timeout 660s;
         proxy_pass http://127.0.0.1:8082;
     }
 }
@@ -682,6 +715,69 @@ docker compose run --rm -T app staff bootstrap --name admin --password-stdin < a
 # natively: DATABASE_URL_FILE=/path/to/url 0x0 staff bootstrap --name admin --password-stdin
 ```
 
+### Terminal interface
+
+`0x0 staff tui` does the daily work in one full-screen program. It is a client of the same staff API as the commands, so it needs no server configuration or database, and roles, confirmations and the audit log are the same. It takes `--endpoint`, `--login` and `--ca-cert` or their environment variables. It asks for the password before it takes over the screen; `--password-stdin` is refused. The terminal must be at least 80 × 24.
+
+```bash
+export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
+0x0 staff tui
+```
+
+Run it on your own machine, or on any host that can reach the staff origin, over SSH with a terminal (`ssh -t host 0x0 staff tui --endpoint ... --login ...`). It also works inside `tmux`. Note that `tmux` keeps the program, and its signed-in session, running after a dropped connection; quit the program when you are done. Without `tmux`, a dropped connection ends the session on the server.
+
+| Key | Screen | Content |
+| --- | --- | --- |
+| `1` | Review | Three lists: flagged (highest score first), not checked, blocked. `Tab` switches. |
+| `2` | Files | Stored files, newest first. |
+| `3` | Networks | Blocked networks; the links one of them uploaded. |
+| `4` | Audit | The audit log, newest first. |
+| `5` | Status | Policy, coverage, background jobs, components, storage and settings; problems first. |
+| `6` | Accounts | Admins only. |
+| `7` | Tokens | Admins only. |
+
+| Where | Keys |
+| --- | --- |
+| Everywhere | `/` finds a file from its public link or `<id><ext>`, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
+| Lists | arrows move, `PageDown` loads more, `Enter` opens, `Space` selects (at most 100), `a` acts on the selection or the current row |
+| A file | `a` acts, `v` previews, `Left`/`Right` change the picture, arrows scroll, `b` blocks the uploader's address, `p` retries a purge (Admin) |
+| Networks | `n` blocks a network, `d` removes a block, `Enter` shows its links, `a` acts on all of them |
+| Accounts | `n` new, `e` enable or disable, `o` change role, `p` set a password |
+| Tokens | `n` issue, `d` revoke |
+
+A pasted link or password goes into the field that is open, or nowhere: pasted letters never act as keys.
+
+**Actions** show what the server says they affect before anything changes. Press `y` for one target when it can be undone; otherwise type `apply`, or `apply bulk <count>` for several. If the file changed meanwhile, the server refuses and the preview is shown again. Removing single links and restoring a block are offered on a file's page only. A new token is shown once, on the screen; copy it with your terminal.
+
+**If an answer is lost** after a confirmation, the interface says that the result is unknown, reloads, and sends nothing again by itself. Quitting at that moment is possible: it prints `Unknown result: ...` and exits with an error. Check the audit log before trying again.
+
+**Differences from the commands.** Bootstrap, `policy`, `maintenance` and `prune` need the server itself and are not in the interface. There is no `--output-file` for a token and no `--limit` for the audit log. There is no separate `file list --recheck` list: open a malware block in the blocked list, and if the file page shows `Stored: no`, `recheck` applies.
+
+**The session** is the one from sign-in, at most 8 hours. When it ends, or the account is disabled or changed, the screen is cleared at the next request and the password is asked for again. Quitting, `Ctrl-C`, `SIGTERM` and a closed terminal end the session on the server. If that fails, the program says so and the session lasts until it expires. It writes no files.
+
+#### Previews
+
+`v` shows a file. It never opens by itself, and each preview is written to the audit log before anything is shown. The server never sends the original bytes:
+
+- **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 384 × 384 pixels, several for an animation, on white and on black for a transparent one.
+- **MP4 and WebM:** up to `preview_pictures` pictures with their times, spread over the moments that the NSFW check flagged, or over the video. When the time runs out, those made so far are shown and marked as incomplete.
+- **Text, including Markdown, CSV, source code, SVG and HTML:** the first `preview_text_bytes` as plain text, never rendered.
+- **Anything else** has no preview, and the screen says why.
+
+The terminal draws pictures with coloured half blocks, so they are coarse: enough to recognise the subject, not details. Without true colour it uses 256 colours, and with `NO_COLOR` grey characters. There is no sound, no playback and no download of the file.
+
+Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address.
+
+With Compose, previews are made in the `previews` sidecar, apart from uploads and the NSFW check. A native server makes them itself with `bubblewrap` and `ffmpeg` (Debian packages `bubblewrap` and `ffmpeg`), in `STORAGE_SCRATCH`; no extra service is needed. They work with `SCAN_NSFW=off`.
+
+#### Reviewed files
+
+A file that cannot be checked would stay in the "not checked" list for ever. The `review` action (Moderators too) takes it out of that list and changes nothing else: no block, check, retry or public answer, and `policy status` still counts it. It comes back if a check fails for a different reason. A later detection or a score over the threshold is handled as for any file, and a block removes the mark. It is in the audit log, and `0x0 staff action apply review` does the same.
+
+#### Status screen
+
+The status screen reloads by itself every `status_seconds`. It shows the settings of the server that answered and the policy stored in the database. Settings that only the worker or Compose knows, such as `MAINTENANCE_EXPIRED_LINK_DAYS` and memory limits, are not shown, and neither are secrets or addresses of the database and storage. A part that cannot be read shows as unknown.
+
 ### Using the CLI
 
 The CLI needs no server configuration or database. Set the origin and account with `--endpoint`/`STAFF_ENDPOINT` and `--login`/`STAFF_LOGIN`, and add `--ca-cert`/`STAFF_CA_CERT` for a private certificate authority. It accepts `https://` only, verifies certificates, follows no redirects and ignores proxy environment variables. It prompts for passwords without echo, or reads them from standard input with `--password-stdin` (one per line: yours, then a new account password, then any confirmation). No password or token is ever an argument, and none is stored. Each invocation signs in, runs one command and ends its session. Only failed sign-ins count against the login limits: with the defaults, 10 failures in 15 minutes from one client address or for one account get `429`, even with the right password, until the window ends. An attempt counts while it is being checked, so more than 10 sign-ins at the same instant are also refused.
@@ -699,6 +795,10 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff file inspect <subject>
 0x0 staff file list --flagged                   # scored over the NSFW threshold
 0x0 staff file list --recheck                   # malware blocks with no stored copy
+0x0 staff file list --unchecked                 # stored files that could not be checked
+0x0 staff file list --blocked                   # latest block first
+0x0 staff file list --newest                    # latest stored first
+0x0 staff action apply review --reason investigation --subject <subject>
 0x0 staff action apply allow --reason false_positive --subject <subject>
 0x0 staff action apply recheck --reason false_positive --subject <subject>
 0x0 staff action preview quarantine --reason abuse --subject <subject>
@@ -717,7 +817,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 
 `file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
 
-Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore`, `purge`, [`allow`](#nsfw-decisions) and [`recheck`](#blocked-malware) (Admin only). `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
+Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore`, `purge`, [`allow`](#nsfw-decisions), [`recheck`](#blocked-malware) (Admin only) and [`review`](#reviewed-files). `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 
 A hold keeps stored bytes from cleanup and purge until its deadline, and `set_hold` can only extend it. To undo a mistyped one, an Admin ends it early:
 
@@ -781,19 +881,25 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.6.1 limits
+### v0.7 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
-- There is no list of the files that are too large or failing: `policy status` counts them and `file inspect` explains one. The list comes with the v0.7 dashboard.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
-- An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
-- An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
-- Network bulk previews cover at most 100 links at a time.
+- There is no web dashboard yet; it comes with v0.7.1.
+- Files are searched by exact link only, not by name or uploader address.
+- [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
+- The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
+
+## ARM64
+
+Linux on ARM64 is **tested, not supported** until v1.0. CI runs on `ubuntu-26.04-arm`: formatting, lint, the Rust test suite with PostgreSQL, the media sandbox test, the Compose smoke test and the NSFW test with the real model.
+
+Not run on ARM64, only because these scripts are wired into the x86-64 jobs alone: the S3 storage contract (`storage-s3.sh`), the staff, terminal interface and maintenance contracts, the ClamAV tests (`clamd.sh`, `scan-contract.sh`), the public contract (`public-contract.sh`), the NSFW contract (`nsfw-contract.sh`) and the Playwright browser tests.
 
 ## Storage, Permissions, and Media Isolation
 
-- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs`, [`SCRATCH_SIZE`](#compose-service-limits), defaulting to `1g`). Local storage is single-host only.
+- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs`, [`SCRATCH_SIZE`](#compose-service-limits), defaulting to `1200m`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
 - **Storage marker:** When it starts, the server stores one small object in its storage and records its ID in the database. Leave it there. A worker that cannot find it deletes nothing. If it is lost, restart the server: it writes a new one. If storage is unreachable at startup, the server still serves and tries again.
 - **Moving storage:** Follow this order:

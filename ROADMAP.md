@@ -12,7 +12,8 @@ This page says where 0x0.rs is going, what is still open, and what we do not pla
 
 | Version | Content | Done when |
 | --- | --- | --- |
-| v0.7 | Terminal interface and web dashboard for staff, with a list of files that cannot be scanned; ARM64 builds and tests in CI | Sign-in, instant revocation, CSRF protection, safe previews, audit and redaction are tested on a separate staff host; the test suite passes on ARM64 |
+| v0.7 | Full-screen terminal interface for staff (`0x0 staff tui`), with safe previews, lists of flagged, unchecked and blocked files, a reviewed mark and server status; ARM64 tests in CI | Sign-in, instant revocation, CSRF protection, safe previews, audit and redaction are tested on a separate staff host; the test suite passes on ARM64 |
+| v0.7.1 | Web dashboard for staff on the same API, for moderators and a closer look at pictures | Everything staff review can be done in a browser on the staff host, with previews blurred until asked for |
 | v0.8 | Uploading from a URL with a scoped API token; tests with several replicas; protected `/metrics` | Every redirect is checked against the address rules, limits are shared, and shutdown loses no data; metrics are reachable only on internal or staff listeners |
 | v0.9 | Importing an existing Dockerized 0x0 installation, on local storage and S3 | A rehearsed import handles duplicates, missing files and conflicting types, and a rollback never makes a blocked file public again |
 | v1.0-rc | Release rehearsal | Migration, security, licences and recovery documents are verified; memory and speed are measured on x86-64 and ARM64 hardware |
@@ -83,11 +84,11 @@ Identical uploads share one link today. The first three items therefore need lin
 ## Known limitations
 
 - All uploads on a server share four malware scan slots, and in `reject` a limited number of NSFW check slots. Files that are slow to check can delay others.
-- ARM64 is prepared but not tested yet. CI tests it from v0.7, and it is supported from v1.0.
+- ARM64 is tested in CI but not supported until v1.0; some contract and browser tests run on x86-64 only ([details](README.md#arm64)).
 - The NSFW check looks at samples of a video or animation, so it can miss a short scene. Transparent pictures are scored on white and on black.
 - The upload page does not yet link its hints to its fields for screen readers.
 
-See also the limits in the [README](README.md#v061-limits).
+See also the limits in the [README](README.md#v07-limits).
 
 ## Out of scope for v1.0
 
