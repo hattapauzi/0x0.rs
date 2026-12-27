@@ -260,11 +260,17 @@ test('several pictures of a video are stepped through with their times; leaving 
   });
   const held = () => page.evaluate(() => (window as unknown as { held: Set<string> }).held.size);
   await open(page, 'video');
+  // The server picks the moments at random, so the page is compared with its answer.
+  const answer = page.waitForResponse((response) => response.url().endsWith('/preview'));
   await show(page).click();
-  await expect(preview(page)).toContainText('Picture 1 of 6, at 0:00');
+  const times = ((await (await answer).json()).pictures as { at_ms: number }[]).map(
+    ({ at_ms }) => `0:${String(Math.floor(at_ms / 1000)).padStart(2, '0')}`,
+  );
+  expect(times).toHaveLength(6);
+  await expect(preview(page)).toContainText(`Picture 1 of 6, at ${times[0]}`);
   await expect(button(page, 'Previous picture')).toBeDisabled();
   await button(page, 'Next picture').click();
-  await expect(preview(page)).toContainText(/Picture 2 of 6, at 0:0[1-9]/);
+  await expect(preview(page)).toContainText(`Picture 2 of 6, at ${times[1]}`);
   expect(await filterOf(page)).toContain('blur(');
   expect(await held()).toBe(1);
   await button(page, 'Remove blur').click();
