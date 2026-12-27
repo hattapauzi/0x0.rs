@@ -1231,6 +1231,8 @@ pub struct FileDetail {
     pub restrictions: Vec<RestrictionSummary>,
     pub malware: Option<Malware>,
     pub scan_failure: Option<ScanFailure>,
+    /// The last scan that found nothing; a later failure or detection leaves it.
+    pub clean_at: Option<DateTime<Utc>>,
     pub nsfw: Option<Nsfw>,
     pub next_after: Option<Uuid>,
 }
@@ -1873,16 +1875,18 @@ pub async fn get_file(
         deletes_at: row.get("deletes_at"),
     });
 
-    let scan_failure = sqlx::query(
-        "SELECT failure, next_at FROM fhost.scans WHERE digest = $1 AND failure IS NOT NULL",
-    )
-    .bind(&digest)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(unavailable)?
-    .map(|row| ScanFailure {
-        failure: row.get("failure"),
-        retry_at: row.get("next_at"),
+    let scan = sqlx::query("SELECT failure, next_at, clean_at FROM fhost.scans WHERE digest = $1")
+        .bind(&digest)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+    let clean_at = scan.as_ref().and_then(|row| row.get("clean_at"));
+    let scan_failure = scan.and_then(|row| {
+        let failure: Option<String> = row.get("failure");
+        failure.map(|failure| ScanFailure {
+            failure,
+            retry_at: row.get("next_at"),
+        })
     });
 
     let nsfw = sqlx::query(
@@ -1928,6 +1932,7 @@ pub async fn get_file(
         restrictions,
         malware,
         scan_failure,
+        clean_at,
         nsfw,
         next_after,
     })

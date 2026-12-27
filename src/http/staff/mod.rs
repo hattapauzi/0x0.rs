@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
 };
 use ipnet::IpNet;
 use serde::de::DeserializeOwned;
@@ -236,6 +236,19 @@ pub fn router(state: StaffState) -> Router {
         .with_state(state)
 }
 
+/// The API paths that `router`, nested at `/api/v1`, does not get.
+pub fn outside_v1(state: StaffState) -> Router {
+    Router::new()
+        .route("/api", any(staff_not_found))
+        .route("/api/", any(staff_not_found))
+        .route("/api/{*rest}", any(staff_not_found))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_staff_boundary,
+        ))
+        .with_state(state)
+}
+
 async fn staff_not_found() -> Response {
     StaffHttpError::NotFound.into_response()
 }
@@ -416,6 +429,18 @@ pub(super) async fn authenticate_session(
         .authenticate(Credential::Session(Secret::new(secret.to_owned())))
         .await
         .map_err(StaffHttpError::from)
+}
+
+/// For `GET`: a page that sends its token learns when the cookie now names another session.
+pub(super) async fn authenticate_read(
+    state: &StaffState,
+    headers: &HeaderMap,
+) -> Result<Principal, StaffHttpError> {
+    let principal = authenticate_session(state, headers).await?;
+    if headers.contains_key(CSRF_HEADER) {
+        verify_csrf(&principal, headers).map_err(|_| StaffHttpError::Unauthenticated)?;
+    }
+    Ok(principal)
 }
 
 pub(super) fn verify_csrf(

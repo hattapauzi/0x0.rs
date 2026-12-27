@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zero_host::staff::{AccountSummary, AccountUpdate, MAX_ACCOUNT_PAGE_LIMIT, Role, Secret};
 
 use super::{
-    StaffHttpError, StaffState, authenticate_mutation, authenticate_session, json_response,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_read, json_response,
     parse_page_query, read_json_body, reject_unexpected_query,
 };
 
@@ -74,7 +74,7 @@ async fn handle_list_accounts(
     headers: &HeaderMap,
 ) -> Result<Response, StaffHttpError> {
     let (after, limit) = parse_page_query(uri, MAX_ACCOUNT_PAGE_LIMIT, MAX_ACCOUNT_PAGE_LIMIT)?;
-    let principal = authenticate_session(state, headers).await?;
+    let principal = authenticate_read(state, headers).await?;
     let page = state
         .staff
         .list_accounts(&principal, after, limit)
