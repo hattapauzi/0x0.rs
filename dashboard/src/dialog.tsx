@@ -24,10 +24,14 @@ export function Dialog({ title, busy = false, question, onClose, children }: Pro
   useLayoutEffect(() => {
     const dialog = box.current!;
     if (!dialog.open) dialog.showModal();
+    // Never on a button that confirms: an Enter still held from opening the panel would press it.
+    (dialog.querySelector<HTMLElement>('input, select, textarea') ?? dialog.querySelector('h2')!).focus();
     return () => {
       dialog.close();
       // After the commit: the opener may be removed by the very render that removes this panel.
       queueMicrotask(() => {
+        // Something else has taken the focus, as the sign-in form does when the session ends.
+        if (document.activeElement !== document.body) return;
         if (opener?.isConnected) return opener.focus();
         const title = document.querySelector<HTMLElement>('main h1');
         if (title) {
@@ -74,7 +78,9 @@ export function Dialog({ title, busy = false, question, onClose, children }: Pro
       // A browser may close it all the same, after Escape twice: then it opens again.
       onClose={() => box.current?.isConnected && !box.current.open && box.current.showModal()}
     >
-      <h2 id={heading}>{title}</h2>
+      <h2 id={heading} tabIndex={-1}>
+        {title}
+      </h2>
       {/* Kept mounted while asking, so that what was typed or shown stays. */}
       <div hidden={asking}>
         {children}

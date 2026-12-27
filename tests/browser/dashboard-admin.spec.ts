@@ -7,7 +7,8 @@ let server: StaffServer;
 test.use({ ignoreHTTPSErrors: true });
 
 test.beforeAll(async () => {
-  server = await spawnStaff();
+  // Not 60, which is also what the page falls back to.
+  server = await spawnStaff({ ACCESS_STATUS_SECONDS: '30' });
 });
 
 test.afterAll(async () => {
@@ -44,6 +45,14 @@ function sent(page: Page, method: string, path: string) {
 }
 
 /** The server does it, the page gets no answer; with `thenUnreachable` the list cannot be read either. */
+/** Headless pages never become hidden by themselves, so the event is made here. */
+async function visibility(page: Page, state: 'hidden' | 'visible') {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+}
+
 async function loseAnswers(page: Page, method: string, url: string, thenUnreachable?: string) {
   await page.route(url, async (route) => {
     if (route.request().method() !== method) return route.continue();
@@ -111,10 +120,35 @@ test('the audit log loads further pages, and a failed reload keeps them, marked 
   await expect(rows(page)).toHaveCount(100);
 });
 
+test('only a successful reload takes the mark "Old" away', async ({ page }) => {
+  server.sql(
+    'INSERT INTO fhost.staff_audit (actor_kind, subject_id, action, reason) ' +
+      "SELECT 'system', gen_random_uuid(), 'hold_set', 'abuse' FROM generate_series(1, 220)",
+  );
+  await open(page, '/audit', 'Audit');
+  await expect(rows(page)).toHaveCount(100);
+  await page.route('**/api/v1/audit', (route) => route.abort());
+  await press(page, 'Reload');
+  await expect(page.getByRole('alert')).toContainText('Old: the last reload failed');
+  await press(page, 'Load more');
+  await expect(rows(page)).toHaveCount(200);
+  await expect(page.getByRole('alert')).toContainText('Old: the last reload failed');
+
+  await page.route('**/api/v1/audit?before=*', (route) => route.abort());
+  await press(page, 'Load more');
+  await expect(page.getByRole('alert')).toHaveCount(2);
+  await expect(page.getByRole('alert').first()).toContainText('Old: the last reload failed');
+  await expect(page.getByRole('alert').last()).toContainText('Could not load more.');
+  await page.unroute('**/api/v1/audit?before=*');
+  await page.unroute('**/api/v1/audit');
+  await page.getByRole('alert').first().getByRole('button', { name: 'Try again' }).click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
 test('Status reloads only while it is seen, and keeps what it has when that fails', async ({ page }) => {
   await page.clock.install();
   await open(page, '/status', 'Status');
-  await expect(page.getByText(/Reloads every 60 s/)).toBeVisible();
+  await expect(page.getByText(/Reloads every 30 s/)).toBeVisible();
   await expect(page.locator('.checks li').first()).toBeVisible();
   await expect(page.getByText('ACCESS_STATUS_SECONDS')).toBeVisible();
   const reads = sent(page, 'GET', '/api/v1/status');
@@ -135,7 +169,7 @@ test('Status reloads only while it is seen, and keeps what it has when that fail
   await expect(page.locator('.checks li').first()).toBeVisible();
 
   await page.unroute('**/api/v1/status');
-  await page.clock.runFor(61_000);
+  await page.clock.runFor(31_000);
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
@@ -200,6 +234,8 @@ test('changing the own account ends in signing in again', async ({ page }) => {
   await expect(heading(page, 'Sign in')).toBeVisible();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('status')).toContainText('session has ended');
+  // Where typing goes.
+  await expect(page.getByLabel('Name')).toBeFocused();
 });
 
 test('a lost answer to an own change is mentioned after signing in again', async ({ page }) => {
@@ -215,6 +251,66 @@ test('a lost answer to an own change is mentioned after signing in again', async
   await page.getByLabel('Password').fill(server.admin.password);
   await press(page, 'Sign in');
   await expect(page.getByRole('alert')).toContainText('changing an account');
+});
+
+test('an unknown result is mentioned even if the session ends while its panel is open', async ({ page }) => {
+  await open(page, '/accounts', 'Accounts');
+  await press(page, 'Set password: admin');
+  await panel(page).getByLabel('New password').fill(server.admin.password);
+  await panel(page).getByLabel('Repeat password').fill(server.admin.password);
+  await press(page, 'Continue');
+  // As a phone that loses its connection: neither the answer nor the reload arrives.
+  await loseAnswers(page, 'PATCH', '**/api/v1/accounts/*', '**/api/v1/accounts');
+  await panel(page).getByRole('button', { name: 'Set password' }).click();
+  await expect(panel(page)).toContainText('Unknown result');
+  await expect(page.getByText('Old: the last reload failed')).toBeAttached();
+  await visibility(page, 'hidden');
+  await visibility(page, 'visible');
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  await page.getByLabel('Name').fill(server.admin.name);
+  await page.getByLabel('Password').fill(server.admin.password);
+  await press(page, 'Sign in');
+  await expect(page.getByRole('alert')).toContainText('changing an account');
+});
+
+test('after an unknown result the panel can be closed before the reload ends', async ({ page }) => {
+  await open(page, '/accounts', 'Accounts');
+  await page.route('**/api/v1/accounts', async (route) => {
+    // The POST is done by the server and gets no answer; the reload after it never ends.
+    if (route.request().method() !== 'POST') return;
+    await route.fetch();
+    await route.abort();
+  });
+  await createAccount(page, 'quin');
+  await expect(panel(page)).toContainText('Unknown result');
+  await panel(page).getByRole('button', { name: 'Close' }).click();
+  await expect(panel(page)).toHaveCount(0);
+});
+
+test('a held Enter key confirms nothing', async ({ page }) => {
+  await open(page, '/accounts', 'Accounts');
+  const patches: Request[] = [];
+  page.on('request', (request) => request.method() === 'PATCH' && patches.push(request));
+  await page.getByRole('button', { name: 'Disable: moderator' }).focus();
+  await page.keyboard.down('Enter');
+  await expect(panel(page)).toBeVisible();
+  // A key that is held repeats.
+  await page.keyboard.down('Enter');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(panel(page).getByRole('heading')).toBeFocused();
+  await expect(panel(page).getByRole('button', { name: 'Disable account' })).toBeEnabled();
+  expect(patches).toHaveLength(0);
+});
+
+test('names lose the spaces a phone keyboard adds', async ({ page }) => {
+  await open(page, '/accounts', 'Accounts');
+  await createAccount(page, ' rosa ');
+  await expect(row(page, 'rosa')).toBeVisible();
+  await page.goto(`${server.origin}/tokens`);
+  await issue(page, 'spare phone ');
+  await expect(panel(page).locator('code')).toBeVisible();
+  await expect(panel(page).getByRole('heading')).toHaveText('Token spare phone');
 });
 
 test('a running change cannot be closed', async ({ page }) => {
@@ -291,6 +387,7 @@ test('a token secret is shown once, closing asks first, and then it is gone', as
 
   await expect(row(page, 'backup')).toContainText('active');
   await press(page, 'Revoke: backup');
+  await expect(panel(page).getByRole('heading')).toBeFocused();
   await panel(page).getByRole('button', { name: 'Revoke token' }).click();
   await expect(row(page, 'backup')).toContainText('revoked');
   // Its button went with the revocation.
@@ -314,6 +411,39 @@ test('a lost answer about a token says that one may exist; a failed reload keeps
   await press(page, 'Close');
   await expect(page.getByRole('alert')).toContainText('Old: the last reload failed');
   await expect(row(page, 'mirror')).toContainText('active');
+});
+
+test('a secret shown when the session ends is gone', async ({ page }) => {
+  await open(page, '/tokens', 'Tokens');
+  await issue(page, 'expiring');
+  const secret = (await panel(page).locator('code').textContent())!;
+  server.sql('UPDATE fhost.staff_sessions SET revoked_at = now() WHERE revoked_at IS NULL');
+  await visibility(page, 'hidden');
+  await visibility(page, 'visible');
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  expect(await page.content()).not.toContain(secret);
+});
+
+test('"Load more" brings the further accounts and tokens', async ({ page }) => {
+  server.sql(
+    'INSERT INTO fhost.staff_accounts (id, name, role, password_hash) ' +
+      "SELECT gen_random_uuid(), 'many' || n, 'moderator', 'x' FROM generate_series(1, 100) n",
+  );
+  server.sql(
+    'INSERT INTO fhost.api_tokens (id, name, scope, verifier_hash, created_by) ' +
+      "SELECT gen_random_uuid(), 'many' || n, 'fetch', sha256(convert_to('many' || n, 'UTF8')), " +
+      "(SELECT id FROM fhost.staff_accounts WHERE name = 'admin') FROM generate_series(1, 101) n",
+  );
+  for (const [path, name] of [['/accounts', 'Accounts'], ['/tokens', 'Tokens']] as const) {
+    await open(page, path, name);
+    await expect(rows(page)).toHaveCount(100);
+    await press(page, 'Load more');
+    await expect(rows(page).nth(100)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Load more' })).toHaveCount(0);
+    server.sql('UPDATE fhost.staff_sessions SET revoked_at = now() WHERE revoked_at IS NULL');
+  }
+  server.sql("DELETE FROM fhost.api_tokens WHERE name LIKE 'many%'");
+  server.sql("DELETE FROM fhost.staff_accounts WHERE name LIKE 'many%'");
 });
 
 test('the back button neither drops a running change nor a secret without asking', async ({ page }) => {

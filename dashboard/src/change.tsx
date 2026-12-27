@@ -1,10 +1,22 @@
 // A change to an account or a token: sent once, and what became of it.
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError } from './api';
 import { useSession } from './session';
 
+/**
+ * Holds the name of a change whose result is unknown: it is mentioned after signing in again if the
+ * session ends before the panel that says so is closed. In a live session nothing happens.
+ */
+export function useUnseen() {
+  const { lost } = useSession();
+  const unseen = useRef<string>(undefined);
+  useEffect(() => () => void (unseen.current && lost(unseen.current)), []);
+  return unseen;
+}
+
 export function useChange(reload: () => Promise<void>) {
   const { lost } = useSession();
+  const unseen = useUnseen();
   const sending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string>();
@@ -20,8 +32,12 @@ export function useChange(reload: () => Promise<void>) {
       return { answer: await call() };
     } catch (error) {
       const { kind, message } = error as ApiError;
-      if (kind === 'unknown') setUnknown(true);
-      else setRefused(message);
+      if (kind === 'unknown') {
+        setUnknown(true);
+        unseen.current = what;
+        // Nothing more is sent from here, so the panel need not wait for the reload to be closed.
+        setBusy(false);
+      } else setRefused(message);
       // How things stand now; awaited, since a 401 of it ends the session, and `lost` notes that.
       if (kind === 'unknown' || kind === 'gone' || kind === 'conflict') await reload();
       if (kind === 'unknown' || kind === 'signed-out') lost(what);

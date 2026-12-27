@@ -83,7 +83,7 @@ function post(url: string, headers: Record<string, string>, body: unknown) {
   });
 }
 
-export async function spawnStaff(): Promise<StaffServer> {
+export async function spawnStaff(env: Record<string, string> = {}): Promise<StaffServer> {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL must be set to run browser tests');
   const base = new URL(process.env.DATABASE_URL);
   const database = new URL(base);
@@ -132,6 +132,7 @@ export async function spawnStaff(): Promise<StaffServer> {
       DATABASE_URL: database.href,
       ACCESS_STAFF_ORIGIN: origin,
       ACCESS_TRUSTED_PROXIES: '127.0.0.1/32',
+      ...env,
     });
     target = server.adminOrigin;
 
@@ -152,7 +153,8 @@ export async function spawnStaff(): Promise<StaffServer> {
 
     return { origin, publicOrigin: server.origin, admin, moderator, sql: (query) => psql(database, query), stop };
   } catch (error) {
-    await stop();
+    // A clean-up that fails too must not take the place of what went wrong.
+    await stop().catch((also) => console.error(also));
     throw error;
   }
 }

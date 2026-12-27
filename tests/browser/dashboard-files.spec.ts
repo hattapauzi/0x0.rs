@@ -162,6 +162,19 @@ test('"Show more" brings the rest of more than 100 files', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Show more' })).toHaveCount(0);
 });
 
+test('a further page whose last row has gone is got by reloading', async ({ page }) => {
+  await open(page, '/files');
+  await expect(rows(page)).toHaveCount(100);
+  // What the server answers when the row it was to go on after has been purged meanwhile.
+  await page.route('**/api/v1/files?newest=true&after=*', (route) => route.fulfill({ status: 404, json: { error: 'not found' } }));
+  await page.getByRole('button', { name: 'Show more' }).click();
+  await expect(page.getByRole('alert')).toContainText('Could not load more.');
+  const reload = page.waitForRequest((request) => request.url().endsWith('/api/v1/files?newest=true'));
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await reload;
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
 test('at most 100 files can be selected, and another list starts with none', async ({ page }) => {
   await open(page, '/files');
   const boxes = list(page).getByRole('checkbox');

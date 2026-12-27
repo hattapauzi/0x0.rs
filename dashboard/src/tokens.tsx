@@ -73,7 +73,7 @@ function Issue({ reload, onClose }: Props) {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const name = String(new FormData(event.currentTarget).get('name'));
+    const name = String(new FormData(event.currentTarget).get('name')).trim();
     const done = await change.send('issuing a token', async () => {
       const answer = await api.change<IssuedToken>('POST', '/tokens', { name });
       if (typeof answer.token !== 'string') throw new ApiError('unknown');

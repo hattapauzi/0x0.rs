@@ -104,7 +104,7 @@ function Create({ reload, onClose }: Props) {
     const form = new FormData(event.currentTarget);
     const password = passwordOf(form, setDiffer);
     if (password === null) return;
-    const body = { name: String(form.get('name')), role: String(form.get('role')), password };
+    const body = { name: String(form.get('name')).trim(), role: String(form.get('role')), password };
     if (!(await change.send('creating an account', () => api.change('POST', '/accounts', body)))) return;
     void reload();
     onClose();
