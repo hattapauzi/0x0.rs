@@ -10,14 +10,17 @@ pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use image::{ImageFormat, RgbImage};
 use serde_json::Value;
 use uuid::Uuid;
-use zero_host::staff::impact::{ActionKind, MAX_SELECTION};
+use zero_host::staff::{
+    MAX_PASSWORD_BYTES,
+    impact::{ActionKind, MAX_SELECTION},
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     accounts::AccountRow,
     action,
     audit::{AuditRow, PurgeInfo},
-    dialog::{Dialog, Op, Paged, unknown_lines},
+    dialog::{Dialog, Lost, Op, Paged},
     networks::{self, Networks},
     picture::Colours,
     safe::{self, Safe},
@@ -161,7 +164,8 @@ pub enum Failure {
     Forbidden,
     NotFound,
     Conflict(String),
-    Wait(String, Option<u64>),
+    /// The reason, the wait asked for, and whether it was a 503: a change may then have happened.
+    Wait(String, Option<u64>, bool),
     /// Sent to server, no answer received.
     Unknown,
     /// Not sent because the server could not be reached.
@@ -396,8 +400,8 @@ pub struct App {
     pub status: StatusView,
     pub accounts: Paged<AccountRow>,
     pub tokens: Paged<TokenRow>,
-    /// A change was in flight when the session ended: said after signing in again.
-    lost_change: Option<Op>,
+    /// A change was unfinished when the session ended: said after signing in, or on quitting.
+    lost_change: Option<Lost>,
     pub reauth: Option<ReauthState>,
     pub notice: Option<Safe>,
     pub old_data: bool,
@@ -453,6 +457,25 @@ impl App {
         }
         let reqs = app.load_review();
         (app, reqs)
+    }
+
+    fn lost_now(&self) -> Option<Lost> {
+        match &self.dialog {
+            Some(Dialog::Running { op, .. }) => return Some(Lost::Change(*op)),
+            Some(Dialog::Message(_, Some(lost))) => return Some(*lost),
+            _ => {}
+        }
+        self.action
+            .as_ref()
+            .filter(|flow| matches!(flow.state, action::State::Running | action::State::Unknown))
+            .and_then(|flow| flow.kind)
+            .map(Lost::Action)
+    }
+
+    /// What to say when quitting now would leave a change unreported.
+    pub fn unfinished(&self) -> Option<String> {
+        let lines = self.lost_now().or(self.lost_change)?.lines();
+        Some(lines.iter().map(Safe::as_str).collect::<Vec<_>>().join(" "))
     }
 
     pub fn should_quit(&self) -> bool {
@@ -561,6 +584,22 @@ impl App {
             Screen::Audit => vec![self.issue(RequestKind::Audit { before: None })],
             Screen::Accounts => vec![self.issue(RequestKind::Accounts { after: None })],
             Screen::Tokens => vec![self.issue(RequestKind::Tokens { after: None })],
+        }
+    }
+
+    fn shown_loaded(&self) -> bool {
+        match self.screen {
+            Screen::Review => self.flagged.loaded && self.unchecked.loaded && self.blocked.loaded,
+            Screen::Files => self.newest.loaded,
+            Screen::Networks => match &self.networks.links {
+                Some(links) => links.rows.loaded,
+                None => self.networks.list.loaded,
+            },
+            Screen::Audit => self.audit.loaded,
+            Screen::Accounts => self.accounts.loaded,
+            Screen::Tokens => self.tokens.loaded,
+            Screen::Status => self.status.loaded,
+            Screen::File => true,
         }
     }
 
@@ -690,7 +729,10 @@ impl App {
             }
             match key.code {
                 KeyCode::Char(c) if plain_char && !c.is_control() => {
-                    reauth.password.push(c);
+                    // Never grows: that would leave an unwiped copy behind.
+                    if reauth.password.len() + c.len_utf8() <= MAX_PASSWORD_BYTES {
+                        reauth.password.push(c);
+                    }
                     reauth.error = None;
                 }
                 KeyCode::Backspace => {
@@ -952,9 +994,15 @@ impl App {
                     self.previous_screen
                 };
                 self.screen_epoch += 1;
+                self.reset_list_loading();
                 self.file = None;
                 self.screen = back;
-                Vec::new()
+                // Its answer may have arrived while the file was open, and been dropped.
+                if self.shown_loaded() {
+                    Vec::new()
+                } else {
+                    self.load_current_screen()
+                }
             }
             KeyCode::Char('v') if self.screen == Screen::File => {
                 let Some(file) = self.file.as_mut() else {
@@ -1043,6 +1091,12 @@ impl App {
 
     pub fn answer(&mut self, request: Request, result: Result<Value, Failure>) -> Vec<Request> {
         let Some(req_epoch) = self.in_flight.remove(&request.id) else {
+            // Nobody will see a token that arrives after sign-out: wipe it.
+            if let Ok(mut value) = result
+                && let Some(Value::String(token)) = value.get_mut("token").map(Value::take)
+            {
+                drop(Zeroizing::new(token));
+            }
             return Vec::new();
         };
 
@@ -1073,7 +1127,7 @@ impl App {
                     self.notice = None;
                     self.screen_epoch += 1;
                     if let Some(op) = self.lost_change.take() {
-                        self.dialog = Some(Dialog::Message(unknown_lines(op), Some(op)));
+                        self.dialog = Some(Dialog::Message(op.lines(), Some(op)));
                     }
                     return self.load_current_screen();
                 }
@@ -1096,8 +1150,14 @@ impl App {
 
         if let Err(Failure::Unauthenticated) = &result {
             // A refused change did not happen; there is nothing to warn about.
-            if let RequestKind::Mutate { .. } = request.kind {
-                self.dialog = None;
+            match request.kind {
+                RequestKind::Mutate { .. } => self.dialog = None,
+                RequestKind::ActionApply { .. }
+                    if self.action.as_ref().and_then(|f| f.request_id) == Some(request.id) =>
+                {
+                    self.action = None;
+                }
+                _ => {}
             }
             self.clear_for_reauth();
             return Vec::new();
@@ -1153,8 +1213,11 @@ impl App {
     }
 
     pub(super) fn clear_for_reauth(&mut self) {
-        if let Some(Dialog::Running { op, .. } | Dialog::Message(_, Some(op))) = self.dialog {
-            self.lost_change = Some(op);
+        // A token still on screen goes unseen: it exists and may not have been copied.
+        let unseen =
+            matches!(self.dialog, Some(Dialog::Token(_))).then_some(Lost::Change(Op::IssueToken));
+        if let Some(lost) = self.lost_now().or(unseen) {
+            self.lost_change = Some(lost);
         }
         self.dialog = None;
         self.networks = Networks::default();
@@ -1185,9 +1248,9 @@ impl App {
         self.screen_epoch += 1;
         self.reauth = Some(ReauthState {
             name: safe::line(&self.me.name),
-            password: Zeroizing::new(String::new()),
+            password: Zeroizing::new(String::with_capacity(MAX_PASSWORD_BYTES)),
             error: None,
-            hint: matches!(self.lost_change, Some(Op::UpdateAccount(id))
+            hint: matches!(self.lost_change, Some(Lost::Change(Op::UpdateAccount(id)))
                 if id.to_string() == self.me.account_id)
             .then_some("Your account may have changed: try the new password"),
             submitting: false,
@@ -1332,8 +1395,9 @@ impl App {
             RequestKind::Mutate { op, .. } => self.mutated(op, value),
             RequestKind::Me => {
                 if let Some(updated) = Me::from_value(&value) {
+                    let demoted = self.me.role == Role::Admin && updated.role != Role::Admin;
                     self.me.role = updated.role;
-                    if self.me.role != Role::Admin {
+                    if demoted {
                         self.dialog = None;
                         self.accounts = Paged::default();
                         self.tokens = Paged::default();
@@ -1510,13 +1574,20 @@ impl App {
                 }
                 Vec::new()
             }
-            Failure::Wait(reason, secs) => {
+            Failure::Wait(reason, secs, unavailable) => {
                 let msg = match secs {
                     Some(s) => format!("{reason} (wait {s} s)"),
                     None => reason,
                 };
                 let safe_msg = safe::line(&msg);
                 self.notice = Some(safe_msg.clone());
+                // A 503 to a confirmed action does not say whether it was applied.
+                if unavailable
+                    && matches!(kind, RequestKind::ActionApply { .. })
+                    && self.action.is_some()
+                {
+                    return self.unknown_apply(&format!("{msg} — result is unknown"));
+                }
                 if matches!(
                     kind,
                     RequestKind::ActionPreview { .. } | RequestKind::ActionApply { .. }
@@ -1537,22 +1608,9 @@ impl App {
             }
             Failure::Unknown => {
                 self.old_data = true;
-                if matches!(kind, RequestKind::ActionApply { .. })
-                    && let Some(flow) = self.action.as_mut()
-                {
-                    flow.request_id = None;
-                    flow.apply_sent = false;
-                    flow.state = action::State::Unknown;
-                    flow.error = Some(safe::line(
-                        "Connection failed after confirming — result is unknown.",
-                    ));
-                    self.counts.old = true;
-                    self.clear_selections();
-                    let reload = self.load_current_screen();
-                    if let Some(flow) = self.action.as_mut() {
-                        flow.reload_ids = reload.iter().map(|r| r.id).collect();
-                    }
-                    return reload;
+                if matches!(kind, RequestKind::ActionApply { .. }) && self.action.is_some() {
+                    return self
+                        .unknown_apply("Connection failed after confirming — result is unknown.");
                 }
                 if matches!(kind, RequestKind::ActionPreview { .. })
                     && let Some(flow) = self.action.as_mut()
@@ -1599,6 +1657,24 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// The action may have happened: reload before anything else is offered.
+    fn unknown_apply(&mut self, error: &str) -> Vec<Request> {
+        self.old_data = true;
+        self.counts.old = true;
+        self.clear_selections();
+        if let Some(flow) = self.action.as_mut() {
+            flow.request_id = None;
+            flow.apply_sent = false;
+            flow.state = action::State::Unknown;
+            flow.error = Some(safe::line(error));
+        }
+        let reload = self.load_current_screen();
+        if let Some(flow) = self.action.as_mut() {
+            flow.reload_ids = reload.iter().map(|r| r.id).collect();
+        }
+        reload
     }
 
     fn apply_action_success(&mut self, kind: ActionKind, value: &Value) -> Vec<Request> {
@@ -1751,8 +1827,8 @@ fn failure_message(err: &Failure) -> Safe {
         Failure::Forbidden => safe::line("Your account may not do this"),
         Failure::NotFound => safe::line("No longer there"),
         Failure::Conflict(r) | Failure::Other(r) => safe::line(r),
-        Failure::Wait(r, Some(s)) => safe::line(&format!("{r} (wait {s} s)")),
-        Failure::Wait(r, None) => safe::line(r),
+        Failure::Wait(r, Some(s), _) => safe::line(&format!("{r} (wait {s} s)")),
+        Failure::Wait(r, None, _) => safe::line(r),
         Failure::Unknown => safe::line("Result unknown"),
         Failure::Unauthenticated => safe::line("Authentication failed"),
     }
@@ -2398,7 +2474,7 @@ mod tests {
         // Wait shows reason and seconds without automatic retries
         let wait_reqs = app.answer(
             forb[0].clone(),
-            Err(Failure::Wait("busy".to_owned(), Some(5))),
+            Err(Failure::Wait("busy".to_owned(), Some(5), true)),
         );
         assert!(wait_reqs.is_empty());
         let notice = app.notice.as_ref().unwrap().as_str();

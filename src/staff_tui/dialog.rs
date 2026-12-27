@@ -15,7 +15,7 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zero_host::staff::MAX_PASSWORD_BYTES;
+use zero_host::staff::{MAX_PASSWORD_BYTES, impact::ActionKind};
 use zeroize::Zeroizing;
 
 use super::{
@@ -144,6 +144,48 @@ impl Op {
             Self::RevokeToken(id) => (Method::DELETE, format!("/tokens/{id}")),
             Self::RetryPurge(id) => (Method::POST, format!("/purges/{id}/retry")),
         }
+    }
+}
+
+/// A change that was sent and whose result is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    Change(Op),
+    Action(ActionKind),
+}
+
+impl Lost {
+    /// Names what is unfinished, never a file, account or address: it also goes to stderr.
+    pub fn lines(self) -> Vec<Safe> {
+        let what = match self {
+            Self::Change(Op::BlockNetwork) => "blocking a network".to_owned(),
+            Self::Change(Op::UnblockNetwork(_)) => "removing a network block".to_owned(),
+            Self::Change(Op::CreateAccount) => "creating an account".to_owned(),
+            Self::Change(Op::UpdateAccount(_)) => "changing an account".to_owned(),
+            Self::Change(Op::IssueToken) => "issuing a token".to_owned(),
+            Self::Change(Op::RevokeToken(_)) => "revoking a token".to_owned(),
+            Self::Change(Op::RetryPurge(_)) => "retrying a purge".to_owned(),
+            Self::Action(kind) => format!("the {} action", kind.as_str()),
+        };
+        let check = match self {
+            Self::Change(Op::IssueToken) => {
+                "A token may exist: check the list and revoke any token whose secret you do not hold."
+            }
+            Self::Change(Op::CreateAccount) => {
+                "The account may exist: check the list before creating it again."
+            }
+            Self::Change(Op::UpdateAccount(_)) => {
+                "The account may have changed: check it before trying again."
+            }
+            Self::Change(_) => "Check what is shown before trying again.",
+            Self::Action(_) => "Check the audit log before trying again.",
+        };
+        vec![
+            safe::line(&format!(
+                "Unknown result: {what}. Nothing is sent again by itself."
+            )),
+            safe::line(check),
+        ]
     }
 }
 
@@ -400,8 +442,8 @@ pub enum Dialog {
         form: Option<Form>,
     },
     Token(TokenShown),
-    /// The change whose result is unknown, so that signing in again does not lose the warning.
-    Message(Vec<Safe>, Option<Op>),
+    /// With the change whose result is unknown, so that signing in again or quitting says so.
+    Message(Vec<Safe>, Option<Lost>),
 }
 
 impl Dialog {
@@ -539,7 +581,10 @@ impl App {
                         "Token issued".to_owned()
                     }
                     _ => {
-                        self.dialog = Some(Dialog::Message(unknown_lines(op), Some(op)));
+                        self.dialog = Some(Dialog::Message(
+                            Lost::Change(op).lines(),
+                            Some(Lost::Change(op)),
+                        ));
                         "No token in the answer".to_owned()
                     }
                 }
@@ -565,19 +610,22 @@ impl App {
                 return vec![self.issue(RequestKind::Me)];
             }
             Failure::Unknown => {
-                self.dialog = Some(Dialog::Message(unknown_lines(op), Some(op)));
+                self.dialog = Some(Dialog::Message(
+                    Lost::Change(op).lines(),
+                    Some(Lost::Change(op)),
+                ));
                 return self.reload();
             }
             Failure::NotFound => {
                 self.dialog = Some(Dialog::Message(vec![safe::line("No longer there.")], None));
                 return self.reload();
             }
-            Failure::Wait(reason, secs) => {
+            Failure::Wait(reason, secs, unavailable) => {
                 let wait = secs.map_or_else(String::new, |s| format!(" (wait {s} s)"));
-                if reason != "too many requests" {
+                if unavailable {
                     let mut lines = vec![safe::line(&format!("{reason}{wait}"))];
-                    lines.extend(unknown_lines(op));
-                    self.dialog = Some(Dialog::Message(lines, Some(op)));
+                    lines.extend(Lost::Change(op).lines());
+                    self.dialog = Some(Dialog::Message(lines, Some(Lost::Change(op))));
                     return self.reload();
                 }
                 format!("{reason}{wait}")
@@ -598,25 +646,14 @@ impl App {
     }
 }
 
-/// What to say when a change may or may not have happened.
-pub(super) fn unknown_lines(op: Op) -> Vec<Safe> {
-    let check = match op {
-        Op::IssueToken => {
-            "A token may exist: check the list and revoke any token whose secret you do not hold."
-        }
-        Op::CreateAccount => "The account may exist: check the list before creating it again.",
-        Op::UpdateAccount(_) => "The account may have changed: check it before trying again.",
-        _ => "Check what is shown before trying again.",
-    };
-    vec![
-        safe::line("The result is unknown. Nothing is sent again by itself."),
-        safe::line(check),
-    ]
-}
-
 pub fn draw(dialog: &Dialog, area: Rect, frame: &mut Frame) {
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let (title, mut lines): (&str, Vec<Line<'static>>) = match dialog {
+    // The drawn copy of a token is wiped too; the screen's own cells cannot be.
+    let token = Zeroizing::new(match dialog {
+        Dialog::Token(shown) => safe::line(&shown.token).into_string(),
+        _ => String::new(),
+    });
+    let (title, mut lines): (&str, Vec<Line<'_>>) = match dialog {
         Dialog::Form(form) => {
             let mut lines = Vec::new();
             if let Some(error) = &form.error {
@@ -638,6 +675,9 @@ pub fn draw(dialog: &Dialog, area: Rect, frame: &mut Frame) {
                 lines.push(Line::raw(format!("{mark} {label:<18} {value}{cursor}")));
             }
             lines.push(Line::raw(""));
+            if matches!(form.kind, FormKind::Network) {
+                lines.push(Line::raw("Empty duration = permanent"));
+            }
             lines.push(Line::raw(
                 "Tab/Up/Down field  Left/Right choose  Enter next/send  Esc cancel",
             ));
@@ -659,8 +699,9 @@ pub fn draw(dialog: &Dialog, area: Rect, frame: &mut Frame) {
                 Line::raw(format!("Name: {}", shown.name.shorten(60))),
                 Line::raw("This token is shown only once. Copy it now."),
                 Line::raw(""),
-                Line::styled(safe::line(&shown.token).to_string(), bold),
+                Line::styled(token.as_str(), bold),
                 Line::raw(""),
+                Line::raw("Ctrl-C quits and does not copy."),
             ];
             lines.push(Line::raw(if shown.closing {
                 "Close? It cannot be shown again. y closes, any other key keeps it."

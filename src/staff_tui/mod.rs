@@ -174,6 +174,7 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
 
     let loop_result = run_loop(&mut guard.terminal, &api, &mut app, initial_reqs).await;
     drop(guard);
+    let loop_result = with_warning(loop_result, app.unfinished());
 
     let logout_ok = if app.reauth.is_some() {
         true
@@ -194,6 +195,21 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
             Err(error)
         }
         (result, true) => result,
+    }
+}
+
+/// Quitting does not wait for a change that was sent; it says so.
+fn with_warning(result: Result<(), CliError>, unfinished: Option<String>) -> Result<(), CliError> {
+    let Some(message) = unfinished else {
+        return result;
+    };
+    match result {
+        Ok(()) => Err(CliError::Failed(message)),
+        Err(CliError::Interrupted(code)) => Err(CliError::InterruptedAfter(code, message)),
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "staff: {message}");
+            Err(error)
+        }
     }
 }
 
@@ -487,7 +503,8 @@ fn map_http_response(
                 .get(header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            Err(Failure::Wait(error.to_owned(), wait))
+            let unavailable = status == StatusCode::SERVICE_UNAVAILABLE;
+            Err(Failure::Wait(error.to_owned(), wait, unavailable))
         }
         _ => Err(Failure::Other(format!(
             "server answered {}: {error}",
@@ -632,6 +649,18 @@ mod tests {
     }
 
     #[test]
+    fn quitting_with_an_unfinished_change_fails_and_says_so() {
+        let warned = |result| with_warning(result, Some("A token may exist".to_owned()));
+        let quit = warned(Ok(())).unwrap_err();
+        assert_eq!(quit.exit_code(), 1);
+        assert_eq!(quit.to_string(), "staff: A token may exist");
+        let signal = warned(Err(CliError::Interrupted(143))).unwrap_err();
+        assert_eq!(signal.exit_code(), 143);
+        assert!(signal.to_string().contains("A token may exist"));
+        assert!(with_warning(Ok(()), None).is_ok());
+    }
+
+    #[test]
     fn maps_http_statuses_to_failures() {
         let headers = header::HeaderMap::new();
         assert_eq!(
@@ -662,7 +691,7 @@ mod tests {
                 &retry,
                 br#"{"error":"busy"}"#
             ),
-            Err(Failure::Wait("busy".to_owned(), Some(7)))
+            Err(Failure::Wait("busy".to_owned(), Some(7), true))
         );
     }
 }

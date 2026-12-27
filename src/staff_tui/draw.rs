@@ -64,7 +64,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     draw_footer(app, chunks[3], frame);
 
     if app.show_help {
-        draw_help(area, frame);
+        draw_help(app.me.role, area, frame);
     }
     if let Some(flow) = &app.action {
         draw_action(flow, area, frame);
@@ -605,14 +605,19 @@ fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-fn draw_help(area: Rect, frame: &mut Frame) {
+fn draw_help(role: Role, area: Rect, frame: &mut Frame) {
+    let admin = role == Role::Admin;
     let popup = centered_rect(64, 16, area);
     frame.render_widget(Clear, popup);
     let block = Block::default().borders(Borders::ALL).title("Help");
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let lines = vec![
-        Line::raw("1..7     Switch screen (Accounts/Tokens: admin only)"),
+        Line::raw(if admin {
+            "1..7     Switch screen (Accounts/Tokens: admin only)"
+        } else {
+            "1..5     Switch screen"
+        }),
         Line::raw("Tab      Switch Review list (Flagged/Unchecked/Blocked)"),
         Line::raw("Up/Down  Move cursor or scroll"),
         Line::raw("PageDown Next page"),
@@ -624,7 +629,11 @@ fn draw_help(area: Rect, frame: &mut Frame) {
         Line::raw("/        Find file by public link or <id><ext>"),
         Line::raw("r        Reload current screen"),
         Line::raw("Esc      Back / close"),
-        Line::raw("n/d add/remove  e/o/p accounts  b/p block/retry a file"),
+        Line::raw(if admin {
+            "n/d add/remove  e/o/p accounts  b/p block/retry a file"
+        } else {
+            "n/d add/remove a network block  b block a file's uploader"
+        }),
         Line::raw("q        Quit"),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -845,7 +854,7 @@ fn draw_action(flow: &Flow, area: Rect, frame: &mut Frame) {
         }
         action::State::Unknown => {
             lines.push(Line::raw(
-                "The confirmation was sent, but the connection dropped.",
+                "The confirmation was sent; the result is unknown.",
             ));
             if flow.reload_ids.is_empty() && flow.reload_failed {
                 lines.push(Line::raw("Reload failed: what is shown may be old."));

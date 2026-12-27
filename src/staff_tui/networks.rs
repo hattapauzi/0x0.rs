@@ -62,7 +62,7 @@ pub(super) fn add_form(addresses: Vec<String>) -> Dialog {
         vec![
             ("Address or CIDR", address),
             ("Reason", Input::choice(&Flow::reasons_for(ActionKind::Ban))),
-            ("Duration (empty = permanent)", Input::text("")),
+            ("Duration", Input::text("")),
         ],
     ))
 }

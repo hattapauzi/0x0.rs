@@ -12,6 +12,10 @@ impl Safe {
         &self.0
     }
 
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
     pub fn width(&self) -> usize {
         self.0.width()
     }

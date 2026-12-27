@@ -6,6 +6,7 @@ use uuid::Uuid;
 use zero_host::staff::{AuditAction, impact::ActionKind};
 
 use super::{
+    action,
     app::{
         App, Event, Failure, KeyCode, KeyEvent, KeyModifiers, Me, Request, RequestKind, Role,
         Screen,
@@ -596,4 +597,258 @@ fn an_unknown_result_survives_the_session_ending_on_the_reload() {
     assert!(!screen(&app).contains("try the new password"));
     sign_in_again(&mut app);
     assert!(screen(&app).contains("A token may exist"));
+}
+
+fn ctrl_c(app: &mut App) {
+    app.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(app.should_quit(), "quitting stays immediate");
+}
+
+fn issue_token(app: &mut App) -> Request {
+    press(app, KeyCode::Char('n'));
+    type_text(app, "secretname");
+    only(press(app, KeyCode::Enter))
+}
+
+fn no_tokens() -> Value {
+    json!({ "tokens": [], "next_after": null })
+}
+
+/// An admin with a ban on one file sent and not answered.
+fn ban_running() -> (App, Request) {
+    let (mut app, requests) = App::new(me(Role::Admin));
+    let subject = Uuid::new_v4().to_string();
+    app.answer(
+        requests[0].clone(),
+        Ok(json!({ "files": [{ "subject": subject, "name": "private.jpg" }], "next_after": null })),
+    );
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let preview = only(press(&mut app, KeyCode::Enter));
+    app.answer(
+        preview,
+        Ok(
+            json!({ "confirmation": "c", "affected": { "targets": [subject], "alias_count": 1 },
+            "reversible": true, "requires_bulk_consent": false }),
+        ),
+    );
+    let apply = only(press(&mut app, KeyCode::Char('y')));
+    (app, apply)
+}
+
+#[test]
+fn quitting_with_a_change_in_flight_names_it_without_private_data() {
+    let mut app = open('7', no_tokens());
+    assert!(app.unfinished().is_none());
+    let issue = issue_token(&mut app);
+    ctrl_c(&mut app);
+    let said = app.unfinished().expect("warning");
+    assert!(said.contains("A token may exist"), "{said}");
+    assert!(
+        !said.contains("secretname") && !said.contains("alice"),
+        "{said}"
+    );
+    app.answer(issue, Err(Failure::Offline));
+    assert!(app.unfinished().is_none(), "nothing was sent");
+
+    // Unknown, and the notice not yet read.
+    let mut app = open('7', no_tokens());
+    let issue = issue_token(&mut app);
+    app.answer(issue, Err(Failure::Unknown));
+    assert!(app.unfinished().unwrap().contains("A token may exist"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.unfinished().is_none());
+
+    let (mut app, apply) = ban_running();
+    ctrl_c(&mut app);
+    let said = app.unfinished().expect("warning");
+    assert!(said.contains("ban") && !said.contains("private"), "{said}");
+    app.answer(apply, Ok(json!({ "results": [] })));
+    assert!(app.unfinished().is_none());
+}
+
+#[test]
+fn an_unfinished_action_survives_signing_in_again() {
+    // The session ends while the action runs, or on the reload after an unknown result.
+    for unknown in [false, true] {
+        let (mut app, apply) = ban_running();
+        let next = if unknown {
+            app.answer(apply, Err(Failure::Unknown)).remove(0)
+        } else {
+            app.issue(RequestKind::Me)
+        };
+        app.answer(next, Err(Failure::Unauthenticated));
+        assert!(app.unfinished().expect("at the prompt").contains("ban"));
+        sign_in_again(&mut app);
+        assert!(screen(&app).contains("Unknown result: the ban action"));
+        assert!(app.unfinished().is_some(), "until the notice is closed");
+    }
+    // A refused action did not happen.
+    let (mut app, apply) = ban_running();
+    app.answer(apply, Err(Failure::Unauthenticated));
+    assert!(app.unfinished().is_none());
+    sign_in_again(&mut app);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn a_503_to_a_confirmed_action_is_unknown_and_reloads() {
+    let (mut app, apply) = ban_running();
+    let busy = Failure::Wait("service unavailable".to_owned(), Some(4), true);
+    let reload = app.answer(apply, Err(busy.clone()));
+    assert!(!reload.is_empty());
+    assert!(matches!(
+        app.action.as_ref().map(|f| &f.state),
+        Some(action::State::Unknown)
+    ));
+    let text = screen(&app);
+    assert!(text.contains("service unavailable (wait 4 s)"), "{text}");
+    assert!(!text.contains("connection dropped"), "{text}");
+
+    // On the preview step nothing was asked to change: a plain refusal.
+    let (mut app, apply) = ban_running();
+    app.answer(apply, Err(Failure::Conflict("stale".to_owned())));
+    let preview = app.action.as_ref().unwrap().request_id.unwrap();
+    let request = Request {
+        id: preview,
+        kind: RequestKind::ActionPreview { body: json!({}) },
+    };
+    assert!(app.answer(request, Err(busy)).is_empty());
+    assert!(matches!(
+        app.action.as_ref().map(|f| &f.state),
+        Some(action::State::Choose)
+    ));
+}
+
+#[test]
+fn a_refused_or_unavailable_change_is_worded_by_status() {
+    let cases = [
+        // 429 from a proxy with its own body: refused, the form stays.
+        (
+            Failure::Wait("slow down".to_owned(), Some(3), false),
+            "slow down (wait 3 s)",
+            true,
+            false,
+        ),
+        // 503: it may have happened.
+        (
+            Failure::Wait("too many requests".to_owned(), None, true),
+            "Unknown result",
+            false,
+            false,
+        ),
+        (
+            Failure::Forbidden,
+            "Your account may not do this",
+            false,
+            true,
+        ),
+    ];
+    for (failure, shown, keeps_form, asks_role) in cases {
+        let mut app = open('7', no_tokens());
+        let issue = issue_token(&mut app);
+        let follow = app.answer(issue, Err(failure.clone()));
+        let text = screen(&app);
+        assert!(text.contains(shown), "{failure:?}: {text}");
+        let form = matches!(app.dialog, Some(Dialog::Form(_)));
+        assert_eq!(form, keeps_form, "{failure:?}");
+        // A kept form sends nothing; otherwise the list is reloaded or the role asked for.
+        assert_eq!(follow.is_empty(), keeps_form, "{failure:?}");
+        assert_eq!(follow.iter().any(|r| r.kind == RequestKind::Me), asks_role);
+    }
+}
+
+#[test]
+fn a_token_shown_when_the_session_ends_is_warned_about() {
+    let mut app = open('7', no_tokens());
+    let issue = issue_token(&mut app);
+    let reload = only(app.answer(issue, Ok(json!({ "name": "ci", "token": SECRET }))));
+    assert!(screen(&app).contains("Ctrl-C quits and does not copy"));
+    app.answer(reload, Err(Failure::Unauthenticated));
+    sign_in_again(&mut app);
+    assert!(screen(&app).contains("A token may exist"));
+}
+
+#[test]
+fn the_sign_in_password_does_not_grow_its_buffer() {
+    let mut app = open('7', no_tokens());
+    let request = app.issue(RequestKind::Me);
+    app.answer(request, Err(Failure::Unauthenticated));
+    let capacity = app.reauth.as_ref().unwrap().password.capacity();
+    assert!(capacity >= 1024);
+    type_text(&mut app, &"x".repeat(1100));
+    let password = &app.reauth.as_ref().unwrap().password;
+    assert_eq!((password.len(), password.capacity()), (1024, capacity));
+}
+
+#[test]
+fn help_leaves_admin_keys_out_for_moderators() {
+    for role in [Role::Admin, Role::Moderator] {
+        let (mut app, _) = App::new(me(role));
+        press(&mut app, KeyCode::Char('?'));
+        let text = screen(&app);
+        let admin = role == Role::Admin;
+        for key in ["e/o/p accounts", "retry", "1..7"] {
+            assert_eq!(text.contains(key), admin, "{key}: {text}");
+        }
+        assert!(text.contains("block"), "{text}");
+    }
+}
+
+#[test]
+fn a_list_dropped_by_opening_a_file_is_loaded_on_return() {
+    let id = Uuid::new_v4();
+    let mut app = open('3', networks(id));
+    let links = only(press(&mut app, KeyCode::Enter));
+    open_file(&mut app, Uuid::new_v4());
+    app.answer(links, Ok(json!({ "links": [] })));
+    let again = only(press(&mut app, KeyCode::Esc));
+    assert_eq!(again.kind, RequestKind::NetworkLinks { network: id });
+    // A loaded list is not asked for again.
+    app.answer(again, Ok(json!({ "links": [] })));
+    open_file(&mut app, Uuid::new_v4());
+    assert!(press(&mut app, KeyCode::Esc).is_empty());
+}
+
+#[test]
+fn the_network_form_lines_up() {
+    let mut app = open('3', networks(Uuid::new_v4()));
+    press(&mut app, KeyCode::Char('n'));
+    for _ in 0..2 {
+        press(&mut app, KeyCode::Enter);
+    }
+    type_text(&mut app, "30d");
+    let text = screen(&app);
+    let column = |needle: &str| {
+        text.lines()
+            .find_map(|l| l.find(needle).map(|at| l[..at].chars().count()))
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    assert_eq!(column("30d_"), column("< abuse >"));
+    assert!(text.contains("Empty duration = permanent"), "{text}");
+}
+
+#[test]
+fn a_role_check_that_changes_nothing_keeps_a_moderators_form() {
+    let (mut app, _) = App::new(me(Role::Moderator));
+    let subject = Uuid::new_v4();
+    let requests = open_file(&mut app, subject);
+    app.answer(
+        requests[0].clone(),
+        Ok(file_detail(subject, &[Some("192.0.2.9")])),
+    );
+    let check = app.issue(RequestKind::Me);
+    press(&mut app, KeyCode::Char('b'));
+    app.answer(
+        check,
+        Ok(
+            json!({ "account_id": app.me.account_id.clone(), "name": "alice",
+            "role": "moderator", "version": "0.7.0" }),
+        ),
+    );
+    assert!(app.dialog.is_some());
 }
