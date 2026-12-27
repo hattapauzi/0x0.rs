@@ -945,11 +945,11 @@ The defaults in the table under [access settings](#client-addresses-and-access-s
 
 ### Running several copies
 
-Multiple `app` replicas can share one PostgreSQL database (`DATABASE_URL`), one S3 bucket (`STORAGE_BACKEND=s3`) and the shared PostgreSQL rate/lease tables (`STORAGE_BACKEND=local` is single-host only).
+Multiple `app` replicas should carry the same configuration and can share one PostgreSQL database (`DATABASE_URL`), one S3 bucket (`STORAGE_BACKEND=s3`) and the shared PostgreSQL rate/lease tables, with one `scheduler` (and as many `worker` processes as needed; `STORAGE_BACKEND=local` is single-host only).
 
-- Size `DATABASE_MAX_CONNECTIONS`, your S3 endpoint, and `clamd`'s `MaxThreads` (`20` in `packaging/clamav/clamd.conf`) for the combined concurrency of all replicas (`replicas * SCAN_UPLOADS`, default 4 per copy).
+- Global rate/concurrency limits (`ACCESS_UPLOADS_GLOBAL`, `ACCESS_COSTLY_JOBS_GLOBAL`, `FETCHES_GLOBAL`) are shared across all copies via PostgreSQL, while connection pools (`DATABASE_MAX_CONNECTIONS`) and sidecar/worker slots (`SCAN_UPLOADS`, `SCAN_NSFW_UPLOADS`, `SCAN_NSFW_DECODERS`, `ACCESS_PREVIEWS`) are per copy. Size PostgreSQL, your S3 endpoint, and `clamd`'s `MaxThreads` (`20` in `packaging/clamav/clamd.conf`) for the combined concurrency of all replicas.
 - On `SIGTERM` or `SIGINT`, a copy stops accepting public connections and answers `503` on `/readyz` and on new staff API/dashboard requests with `Retry-After` (while `/healthz`, running staff requests, and `/metrics` with `zero_host_stopping 1` continue until the admin listener closes).
-- Ordinary public requests and downloads drain for up to 10 seconds; active file and URL uploads keep running for up to `SERVER_DRAIN_SECONDS` (default `120`, range `10`–`3600`, plus 1 second to flush finished upload replies). In Compose, keep `APP_STOP_GRACE` (`135s` by default) above `SERVER_DRAIN_SECONDS`. The process exits `0` only if zero active uploads were cut off.
+- Ordinary public requests and downloads drain for up to 10 seconds; active file and URL uploads keep running for up to `SERVER_DRAIN_SECONDS` (default `120`, range `10`–`3600`, plus 1 second to flush finished upload replies). In Compose, set `APP_STOP_GRACE` at least 15 seconds longer than `SERVER_DRAIN_SECONDS` (`135s` by default). The process exits `0` only if zero active uploads were cut off; a scan cut off by a hard kill takes up to 330 seconds for its lease to expire before another attempt runs.
 
 ### Uploading from a URL
 

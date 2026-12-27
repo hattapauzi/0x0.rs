@@ -602,6 +602,8 @@ impl StatusMonitor {
             return Some(report);
         }
         let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(cached) = self
             .metrics_cache
             .lock()
