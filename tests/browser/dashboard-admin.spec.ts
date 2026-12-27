@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type Request } from '@playwright/test';
+import { expect, type Page, type Request } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { test } from './dashboard-test';
 
 let server: StaffServer;
 
@@ -70,7 +71,7 @@ async function createAccount(page: Page, name: string, password = 'a long enough
   await panel(page).getByRole('button', { name: 'Create account' }).dblclick();
 }
 
-test('the audit log names actions and links only those on files', async ({ page }) => {
+test('the audit log names actions and links only those on files', { tag: '@phone' }, async ({ page }) => {
   server.sql(
     'INSERT INTO fhost.staff_audit (actor_kind, subject_id, action, reason) VALUES ' +
       "('system', '11111111-1111-4111-8111-111111111111', 'content_ban', 'nsfw'), " +
@@ -85,7 +86,7 @@ test('the audit log names actions and links only those on files', async ({ page 
   expect(new URL(page.url()).pathname).toBe('/files/11111111-1111-4111-8111-111111111111');
 });
 
-test('the audit log loads further pages, and a failed reload keeps them, marked as old', async ({ page }) => {
+test('the audit log loads further pages, and a failed reload keeps them, marked as old', { tag: '@phone' }, async ({ page }) => {
   server.sql(
     'INSERT INTO fhost.staff_audit (actor_kind, subject_id, action, reason) ' +
       "SELECT 'system', gen_random_uuid(), 'hold_set', 'abuse' FROM generate_series(1, 120)",
@@ -145,7 +146,7 @@ test('only a successful reload takes the mark "Old" away', async ({ page }) => {
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('Status reloads only while it is seen, and keeps what it has when that fails', async ({ page }) => {
+test('Status reloads only while it is seen, and keeps what it has when that fails', { tag: '@phone' }, async ({ page }) => {
   await page.clock.install();
   await open(page, '/status', 'Status');
   await expect(page.getByText(/Reloads every 30 s/)).toBeVisible();
@@ -173,7 +174,7 @@ test('Status reloads only while it is seen, and keeps what it has when that fail
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('accounts: create, disable, enable and change the role, each confirmed and sent once', async ({ page }) => {
+test('accounts: create, disable, enable and change the role, each confirmed and sent once', { tag: '@phone' }, async ({ page }) => {
   await open(page, '/accounts', 'Accounts');
   const posts = sent(page, 'POST', '/api/v1/accounts');
   await createAccount(page, 'nora');
@@ -198,7 +199,7 @@ test('accounts: create, disable, enable and change the role, each confirmed and 
   server.sql("UPDATE fhost.staff_accounts SET role = 'moderator' WHERE name = 'nora'");
 });
 
-test('a password is typed twice and confirmed', async ({ page }) => {
+test('a password is typed twice and confirmed', { tag: '@phone' }, async ({ page }) => {
   await open(page, '/accounts', 'Accounts');
   const patches: Request[] = [];
   page.on('request', (request) => request.method() === 'PATCH' && patches.push(request));
@@ -362,7 +363,7 @@ async function issue(page: Page, name: string) {
   await panel(page).getByRole('button', { name: 'Issue token' }).dblclick();
 }
 
-test('a token secret is shown once, closing asks first, and then it is gone', async ({ page, context }) => {
+test('a token secret is shown once, closing asks first, and then it is gone', { tag: '@phone' }, async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: server.origin });
   await open(page, '/tokens', 'Tokens');
   const posts = sent(page, 'POST', '/api/v1/tokens');

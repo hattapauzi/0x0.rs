@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, type Page, type Route } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { test } from './dashboard-test';
 
 let server: StaffServer;
 
@@ -147,7 +148,7 @@ const warnsOnLeaving = (page: Page) =>
     return event.defaultPrevented;
   });
 
-test('quarantine, then restore the block', async ({ page }) => {
+test('quarantine, then restore the block', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('quarantine');
   const sent = applies(page);
   await open(page, file);
@@ -179,7 +180,7 @@ test('quarantine, then restore the block', async ({ page }) => {
   expect(await served(file)).toBe(200);
 });
 
-test('ban, and a moderator is offered less', async ({ page }) => {
+test('ban, and a moderator is offered less', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('ban');
   await open(page, file, server.moderator);
   await actButton(page).click();
@@ -193,7 +194,7 @@ test('ban, and a moderator is offered less', async ({ page }) => {
   expect(await served(file)).toBe(RESTRICTED);
 });
 
-test('remove one of two links', async ({ page }) => {
+test('remove one of two links', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('link-one', 'the same harmless bytes');
   const other = await upload('link-two', 'the same harmless bytes');
   await open(page, file);
@@ -224,7 +225,7 @@ test('remove one of two links', async ({ page }) => {
   expect(await served(file)).toBe(200);
 });
 
-test('set a hold and release it; both need the phrase', async ({ page }) => {
+test('set a hold and release it; both need the phrase', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('hold');
   await open(page, file);
   await actButton(page).click();
@@ -256,7 +257,7 @@ test('set a hold and release it; both need the phrase', async ({ page }) => {
   expect(holds(file)).toBe('');
 });
 
-test('purge closes the shown preview, and the retry completes it', async ({ page }) => {
+test('purge closes the shown preview, and the retry completes it', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('purge');
   await open(page, file);
   const previewed = pane(page).getByRole('region', { name: 'Preview' });
@@ -332,7 +333,7 @@ test('a retry that is answered shows the new state', async ({ page }) => {
   await expect(pane(page)).toContainText('Complete, started');
 });
 
-test('allow takes a file off Flagged; "Next file" opens the next one only when asked', async ({ page }) => {
+test('allow takes a file off Flagged; "Next file" opens the next one only when asked', { tag: '@phone' }, async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 700 });
   const files = [await upload('flag-a'), await upload('flag-b')];
   files.forEach((file, n) => flag(file, 0.95 - n / 100));
@@ -364,7 +365,7 @@ test('allow takes a file off Flagged; "Next file" opens the next one only when a
   await expect(row(page, following!)).toBeVisible();
 });
 
-test('several files at once need the bulk phrase and leave the list', async ({ page }) => {
+test('several files at once need the bulk phrase and leave the list', { tag: '@phone' }, async ({ page }) => {
   const files = [await upload('bulk-a'), await upload('bulk-b'), await upload('bulk-c')];
   files.forEach((file) => flag(file, 0.99));
   await signIn(page);
@@ -442,7 +443,7 @@ test('a hold leaves the row where it is', async ({ page }) => {
   await expect(pane(page).getByRole('button', { name: 'Next file' })).toHaveCount(0);
 });
 
-test('mark reviewed', async ({ page }) => {
+test('mark reviewed', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('review');
   // Only a media name is waiting for an NSFW check.
   server.sql(`UPDATE fhost.links SET extension = '.png' WHERE id = '${file.id}'`);
@@ -456,7 +457,7 @@ test('mark reviewed', async ({ page }) => {
   await expect(row(page, file)).toHaveCount(0);
 });
 
-test('recheck forgets a malware block whose bytes are gone', async ({ page }) => {
+test('recheck forgets a malware block whose bytes are gone', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('recheck');
   server.sql(
     `INSERT INTO fhost.restrictions (id, scope, digest, source, kind, reason, created_by_kind)
@@ -548,7 +549,7 @@ test('a right taken away meanwhile: refused, nothing done', async ({ page }) => 
   }
 });
 
-test('a lost answer is unknown, never failed, and nothing is offered before a fresh read', async ({ page }) => {
+test('a lost answer is unknown, never failed, and nothing is offered before a fresh read', { tag: '@phone' }, async ({ page }) => {
   const file = await upload('lost-answer');
   const sent = applies(page);
   await open(page, file);

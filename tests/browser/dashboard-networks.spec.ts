@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page, type Request } from '@playwright/test';
+import { expect, type Page, type Request } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { test } from './dashboard-test';
 
 let server: StaffServer;
 
@@ -79,7 +80,7 @@ async function add(page: Page, network: string, reason?: string, duration?: stri
   await panel(page).getByRole('button', { name: 'Block', exact: true }).dblclick();
 }
 
-test('a network is added with a reason and a duration, once, and is then refused', async ({ page }) => {
+test('a network is added with a reason and a duration, once, and is then refused', { tag: '@phone' }, async ({ page }) => {
   await open(page);
   expect(await refused('198.51.100.7')).toBe(false);
   const posts = sent(page, 'POST', /\/networks$/);
@@ -107,7 +108,7 @@ test('what the server or the form refuses is shown in the open panel', async ({ 
   await expect(panel(page).getByRole('alert')).toContainText('invalid network');
 });
 
-test('removing a block is confirmed first, and then uploads are taken again', async ({ page }) => {
+test('removing a block is confirmed first, and then uploads are taken again', { tag: '@phone' }, async ({ page }) => {
   block('203.0.113.50/32');
   await open(page);
   expect(await refused('203.0.113.50')).toBe(true);
@@ -142,7 +143,7 @@ test('a lost answer says what may have happened; a failed reload keeps the list'
   expect(blocks('203.0.113.52/32')).toBe('abuse|f');
 });
 
-test('more than a page of blocks is loaded with a button', async ({ page }) => {
+test('more than a page of blocks is loaded with a button', { tag: '@phone' }, async ({ page }) => {
   server.sql(
     `INSERT INTO fhost.network_bans (id, network, reason, created_by, created_at)
      SELECT gen_random_uuid(), ('10.9.' || n || '.1')::inet::cidr, 'abuse', a.id, now()
@@ -155,7 +156,7 @@ test('more than a page of blocks is loaded with a button', async ({ page }) => {
   server.sql("DELETE FROM fhost.network_bans WHERE network <<= '10.9.0.0/16'");
 });
 
-test('the links of a block: the first 100, by name and state', async ({ page }) => {
+test('the links of a block: the first 100, by name and state', { tag: '@phone' }, async ({ page }) => {
   test.setTimeout(120_000);
   for (let n = 0; n < 101; n++) await uploaded('192.0.2.100', `many-${n}`);
   const id = block('192.0.2.100/32');
@@ -187,7 +188,7 @@ for (const [action, ip, check] of [
   ['Quarantine', '192.0.2.12', "scope = 'digest' AND kind = 'quarantine'"],
   ['Ban', '192.0.2.13', "scope = 'digest' AND kind = 'ban'"],
 ] as const) {
-  test(`"${action}" on all links of a block needs the bulk phrase and is applied`, async ({ page }) => {
+  test(`"${action}" on all links of a block needs the bulk phrase and is applied`, { tag: '@phone' }, async ({ page }) => {
     const files = [await uploaded(ip, `${action}-a`), await uploaded(ip, `${action}-b`)];
     const id = block(`${ip}/32`);
     await open(page, `/networks/${id}`);
@@ -201,7 +202,7 @@ for (const [action, ip, check] of [
   });
 }
 
-test('"Block this address" fills the form from a file, only while the address is shown', async ({ page }) => {
+test('"Block this address" fills the form from a file, only while the address is shown', { tag: '@phone' }, async ({ page }) => {
   const file = await uploaded('192.0.2.33', 'evidence');
   await open(page, `/files/${file.subject}`);
   const offer = page.getByRole('button', { name: 'Block this address' });

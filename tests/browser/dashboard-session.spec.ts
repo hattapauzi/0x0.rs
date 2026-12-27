@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { chromium, expect, test, type Page } from '@playwright/test';
+import { chromium, expect, type Page } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { bar, test } from './dashboard-test';
 
 let server: StaffServer;
 
@@ -108,17 +109,17 @@ test('signing out says so until the server has answered', async ({ page }) => {
   await expect(page.getByRole('status')).toHaveCount(0);
 });
 
-test('a reload stays signed in, on the same page', async ({ page }) => {
+test('a reload stays signed in, on the same page', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
-  await page.getByRole('link', { name: 'Audit' }).click();
+  await bar(page, 'link', 'Audit');
   await page.reload();
   await expect(page.getByRole('heading', { name: 'Audit' })).toBeVisible();
 });
 
-test('signing out ends the session on the server and clears the page', async ({ page }) => {
+test('signing out ends the session on the server and clears the page', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
-  await page.getByRole('link', { name: 'Audit' }).click();
-  await page.getByRole('button', { name: 'Sign out' }).click();
+  await bar(page, 'link', 'Audit');
+  await bar(page, 'button', 'Sign out');
   await cleared(page);
   await expect.poll(openSessions).toBe('');
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -140,7 +141,7 @@ test('a failed sign-out says so, and can be tried again', async ({ page }) => {
   await expect.poll(openSessions).toBe('');
 });
 
-test('a 401 on any request clears the page', async ({ page }) => {
+test('a 401 on any request clears the page', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
   await page.getByRole('link', { name: 'Files' }).click();
   await expect(page.getByText('Nothing on this list.')).toBeVisible();
@@ -341,7 +342,7 @@ test('after an upgrade the page says it is older and offers a reload', async ({ 
   await expect(page.getByText('older than the server')).toHaveCount(0);
 });
 
-test('a moderator sees no admin pages, by link or by address', async ({ page }) => {
+test('a moderator sees no admin pages, by link or by address', { tag: '@phone' }, async ({ page }) => {
   await signIn(page, server.moderator);
   await expect(page.getByRole('link', { name: 'Accounts' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Tokens' })).toHaveCount(0);

@@ -950,7 +950,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - Files are searched by exact link only, not by name or uploader address.
 - [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
-- The dashboard is tested with Playwright's Chromium, Firefox and WebKit on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
+- The dashboard is tested with Playwright's Chromium, and its sign-in, previews and actions also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
 ## ARM64
 

@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { test, toList } from './dashboard-test';
 
 let server: StaffServer;
 
@@ -132,7 +133,7 @@ function requests(page: Page, part: string) {
   return seen;
 }
 
-test('three lists with counts and their reasons', async ({ page }) => {
+test('three lists with counts and their reasons', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
   await expect(tabs(page).getByRole('link')).toHaveText(['Flagged 1', 'Not checked 1', 'Blocked 1']);
   await expect(rows(page)).toContainText(['NSFW score 0.94']);
@@ -152,7 +153,7 @@ test('the list does not wait for the counts', async ({ page }) => {
   await expect(tabs(page).getByRole('link').first()).toHaveText('Flagged 1');
 });
 
-test('"Show more" brings the rest of more than 100 files', async ({ page }) => {
+test('"Show more" brings the rest of more than 100 files', { tag: '@phone' }, async ({ page }) => {
   await open(page, '/files');
   await expect(rows(page)).toHaveCount(100);
   await expect(row(page, 'oldest')).toHaveCount(0);
@@ -175,7 +176,7 @@ test('a further page whose last row has gone is got by reloading', async ({ page
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('at most 100 files can be selected, and another list starts with none', async ({ page }) => {
+test('at most 100 files can be selected, and another list starts with none', { tag: '@phone' }, async ({ page }) => {
   await open(page, '/files');
   const boxes = list(page).getByRole('checkbox');
   await expect(boxes).toHaveCount(100);
@@ -228,7 +229,7 @@ test('a failed reload keeps the list, and the file, marked as old', async ({ pag
   await expect(list(page).getByRole('alert')).toHaveCount(0);
 });
 
-test('a file shows what the server knows of it', async ({ page }) => {
+test('a file shows what the server knows of it', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
   await row(page, 'flagged').click();
   await expect(file(page)).toContainText('NSFW score 0.94');
@@ -239,13 +240,14 @@ test('a file shows what the server knows of it', async ({ page }) => {
   await expect(file(page)).toContainText('Active');
   await expect(file(page)).toContainText('from 127.0.0.1');
   await expect(file(page)).toContainText('Hold');
+  await toList(page);
   await tabs(page).getByRole('link', { name: 'Blocked' }).click();
   await row(page, 'blocked').click();
   await expect(file(page)).toContainText('Malware found, blocked automatically');
   await expect(file(page)).toContainText('whole file');
 });
 
-test('"Reload" asks for the counts again too', async ({ page }) => {
+test('"Reload" asks for the counts again too', { tag: '@phone' }, async ({ page }) => {
   await signIn(page);
   await expect(tabs(page).getByRole('link').first()).toHaveText('Flagged 1');
   await page.route('**/api/v1/status', async (route) => {
@@ -257,7 +259,7 @@ test('"Reload" asks for the counts again too', async ({ page }) => {
   await expect(tabs(page).getByRole('link').first()).toHaveText('Flagged 7');
 });
 
-test('"Show more links" adds the further ones to those shown', async ({ page }) => {
+test('"Show more links" adds the further ones to those shown', { tag: '@phone' }, async ({ page }) => {
   const further: string[] = [];
   await page.route(`**/api/v1/files/${files.first!.subject}*`, async (route) => {
     const after = new URL(route.request().url()).searchParams.get('after');
@@ -301,7 +303,7 @@ test('an admin is told the state of a purge, a moderator does not ask', async ({
   await expect(file(page)).toContainText('File purged');
 });
 
-test('a purge further back in the history is found when that page is loaded', async ({ page }) => {
+test('a purge further back in the history is found when that page is loaded', { tag: '@phone' }, async ({ page }) => {
   const asked = requests(page, '/purges/');
   await open(page, `/files/${files['old-purge']!.subject}`);
   await expect(file(page).getByRole('button', { name: 'Show older history' })).toBeVisible();
@@ -320,7 +322,7 @@ test('a moderator sees the history but no purge state', async ({ page }) => {
   expect(asked).toEqual([]);
 });
 
-test('a pasted link opens its file; other text sends nothing', async ({ page }) => {
+test('a pasted link opens its file; other text sends nothing', { tag: '@phone' }, async ({ page }) => {
   const asked = requests(page, 'link=');
   await signIn(page);
   const field = page.getByLabel('Link to a file');

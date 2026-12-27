@@ -113,7 +113,60 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/public-contract.sh
 
-      # Every step above ran without the dashboard's pages: a plain build needs no Node.js.
+      # The dashboard's own checks and browser tests are in the "dashboard" job.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+
+      - name: Run Playwright browser suite of the public pages
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: |
+          set -euo pipefail
+          command -v node npm >/dev/null
+          npm ci --ignore-scripts --prefix tests/browser
+          npx --prefix tests/browser playwright install --with-deps chromium
+          npm test --prefix tests/browser -- --project=chromium --grep-invert dashboard-
+
+  dashboard:
+    name: Dashboard checks and browser tests in Chromium, Firefox and WebKit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fhost
+          POSTGRES_DB: fhost
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U fhost -d fhost"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install media sandbox and client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
+          command -v bwrap ffmpeg ffprobe psql openssl
+
+      # Before the pages are built: a release build must not pass without them.
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -145,15 +198,14 @@ jobs:
       - name: Build the program with the dashboard
         run: ZERO_HOST_REQUIRE_DASHBOARD=1 cargo build --locked
 
-      - name: Run Playwright browser suite
+      - name: Run the dashboard's browser tests
         env:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: |
           set -euo pipefail
-          command -v node npm psql openssl >/dev/null
           npm ci --ignore-scripts --prefix tests/browser
-          npx --prefix tests/browser playwright install --with-deps chromium
-          npm test --prefix tests/browser
+          npx --prefix tests/browser playwright install --with-deps chromium firefox webkit
+          npm test --prefix tests/browser -- dashboard-
 
   licenses:
     name: Dependency policy, vendor provenance and license check
