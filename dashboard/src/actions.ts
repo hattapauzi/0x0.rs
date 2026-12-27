@@ -95,8 +95,13 @@ export function holdFor(action: Action): 'optional' | 'required' | null {
   return action === 'set_hold' ? 'required' : null;
 }
 
+/** How long to wait for the answer, as `apply_timeout` of the terminal interface. */
+export function seconds(action: Action): number {
+  return action === 'allow' || action === 'restore' ? 360 : 120;
+}
+
 const UNITS: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86_400 };
-const RFC3339 = /^\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d:\d\d(\.\d+)?([Zz]|[+-]\d\d:\d\d)$/;
+const RFC3339 = /^(\d{4}-\d\d-\d\d)[Tt ](\d\d:\d\d:\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)$/;
 
 export function parseHold(raw: string): Hold | { error: string } {
   const text = raw.trim();
@@ -106,7 +111,13 @@ export function parseHold(raw: string): Hold | { error: string } {
     if (!Number.isSafeInteger(seconds)) return { error: 'Duration is too long' };
     return seconds ? { hold_seconds: seconds } : { error: 'Duration must be greater than zero' };
   }
-  if (RFC3339.test(text) && !Number.isNaN(Date.parse(text))) return { hold_until: text };
+  const time = RFC3339.exec(text);
+  if (time && !Number.isNaN(Date.parse(text))) {
+    // `Date` rolls 30 February and 24:00 over instead of refusing them.
+    const written = `${time[1]}T${time[2]}`;
+    const read = new Date(`${written}Z`);
+    if (!Number.isNaN(read.getTime()) && read.toISOString().startsWith(written)) return { hold_until: text };
+  }
   return { error: 'Enter a duration such as 3600, 24h or 7d, or a time such as 2027-01-01T00:00:00Z' };
 }
 

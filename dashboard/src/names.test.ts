@@ -48,6 +48,10 @@ test('controls in a name are shown, not obeyed', () => {
   expect(visible('صورة <b>.png')).toBe('صورة <b>.png');
 });
 
+test('a third and later combining mark is written out, as in the terminal', () => {
+  expect(visible('e\u0301\u0302\u0303\u0304x\u0301')).toBe('e\u0301\u0302\\u0303\\u0304x\u0301');
+});
+
 test('why a file is on each list', () => {
   expect(listReason('flagged', { ...file, nsfw_score: 0.9 })).toBe('NSFW score 0.90');
   expect(listReason('flagged', file)).toBe('Flagged');

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { api, checkSession, closeSession, endSession, openSession, watch } from './api';
+import { api, checkSession, closeSession, endSession, expire, isLive, openSession, readMe, watch } from './api';
 
 type Call = { url: string; init: RequestInit; answer: (status: number, body?: unknown, headers?: Record<string, string>) => void; fail: () => void };
 
@@ -58,14 +58,20 @@ describe('requests', () => {
     [502, 'offline', 'unknown'],
     [503, 'busy', 'unknown'],
   ])('%i is %s for a read and %s for a change', async (status, read, change) => {
+    openSession('a');
     const got = api.get('/x').catch((error) => error.kind);
     const changed = api.change('POST', '/x', {}).catch((error) => error.kind);
     calls[0].answer(status, { error: 'why' });
     calls[1].answer(status, { error: 'why' });
+    if (status === 403) {
+      await tick();
+      calls[2].answer(200, { csrf_token: 'a' });
+    }
     expect([await got, await changed]).toEqual([read, change]);
   });
 
   test("a refusal carries the server's reason and wait; a missing preview its own reason", async () => {
+    openSession('a');
     const busy = api.ask('POST', '/actions/preview', {}).catch((error) => error);
     calls[0].answer(503, { error: 'service unavailable' }, { 'retry-after': '5' });
     expect(await busy).toMatchObject({ kind: 'busy', reason: 'service unavailable', retryAfter: 5 });
@@ -75,6 +81,7 @@ describe('requests', () => {
   });
 
   test('a network error and an unreadable success', async () => {
+    openSession('a');
     const results = [
       api.get('/x'),
       api.change('POST', '/x'),
@@ -93,8 +100,10 @@ describe('requests', () => {
     [() => api.change('POST', '/x'), 120, 'unknown'],
     [() => api.change('POST', '/x', {}, 360), 360, 'unknown'],
     [() => api.ask('POST', '/files/x/preview', {}), 640, 'offline'],
+    [() => readMe(), 15, 'offline'],
   ])('give up after their time limit (%#)', async (request, seconds, kind) => {
     vi.useFakeTimers();
+    openSession('a');
     let result: string | undefined;
     void request().catch((error) => (result = error.kind));
     await vi.advanceTimersByTimeAsync(seconds * 1000 - 1);
@@ -115,6 +124,26 @@ describe('the session', () => {
     calls[1].answer(401);
     expect(await read).toBe('signed-out');
     expect(ended).toBe(1);
+  });
+
+  test('once it has ended nothing more is sent, but a sign-in still is', async () => {
+    openSession('a');
+    expire();
+    const results = [api.get('/files/x'), api.change('POST', '/x'), api.ask('POST', '/actions/preview', {})].map(
+      (request) => request.catch((error) => error.kind),
+    );
+    expect(await Promise.all(results)).toEqual(['signed-out', 'signed-out', 'signed-out']);
+    expect(calls).toHaveLength(0);
+    void api.ask('POST', '/sessions', {}).catch(() => {});
+    expect(calls).toHaveLength(1);
+  });
+
+  test('is live until it ends, and only under its own token', () => {
+    openSession('a');
+    expect(isLive('a')).toBe(true);
+    expect(isLive('b')).toBe(false);
+    closeSession();
+    expect(isLive('a')).toBe(false);
   });
 
   test('ending it aborts running requests: a read is signed out, a change unknown', async () => {
@@ -169,16 +198,19 @@ describe('the session', () => {
     expect(ended).toBe(1);
   });
 
-  test('signing out is sent with the old token, and 401 counts as done', async () => {
+  test('signing out is sent with the old token; 401 counts as done, 403 cannot be retried', async () => {
+    const limit = vi.spyOn(AbortSignal, 'timeout');
     openSession('a');
     const old = closeSession()!;
     const results = [endSession(old), endSession(old), endSession(old), endSession(old)];
     expect(token(calls[0])).toBe('a');
     expect(calls[0].init.method).toBe('DELETE');
+    expect(limit).toHaveBeenCalledWith(5_000);
     calls[0].answer(200);
     calls[1].answer(401);
     calls[2].answer(403);
     calls[3].fail();
-    expect(await Promise.all(results)).toEqual([true, true, false, false]);
+    expect(await Promise.all(results)).toEqual(['done', 'done', 'replaced', 'failed']);
+    limit.mockRestore();
   });
 });

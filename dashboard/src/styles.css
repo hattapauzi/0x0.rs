@@ -72,6 +72,8 @@ input {
   width: 100%;
   min-height: 44px;
   padding: 7px 10px;
+  /* iOS Safari zooms into a smaller one. */
+  font-size: 16px;
   border: 1px solid var(--soft);
   border-radius: 4px;
   background: var(--panel);

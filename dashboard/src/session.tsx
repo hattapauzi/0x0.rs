@@ -1,17 +1,9 @@
 // Who is signed in. Ending a session unmounts everything below; hiding keeps it mounted.
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
-import { ApiError, api, checkSession, closeSession, endSession, expire, openSession, readMe, watch } from './api';
+import { ApiError, api, checkSession, closeSession, endSession, expire, isLive, openSession, readMe, watch } from './api';
 import { SignIn } from './signin';
-
-export interface Me {
-  account_id: string;
-  name: string;
-  role: 'admin' | 'moderator';
-  csrf_token: string;
-  expires_at: string;
-  version: string;
-}
+import type { Login, Me } from './types';
 
 interface Session {
   me: Me;
@@ -23,6 +15,11 @@ interface Session {
 const Context = createContext<Session | null>(null);
 export const useSession = () => useContext(Context)!;
 
+/** What to say after the next sign-in about a change that did not finish, if its session is over. */
+export function mention(me: Pick<Me, 'account_id' | 'csrf_token'>, change: string) {
+  return isLive(me.csrf_token) ? null : { account: me.account_id, change };
+}
+
 // Of the first /me answer of this page load: a later one that differs means the server was upgraded.
 let firstVersion: string | undefined;
 
@@ -33,7 +30,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [ended, setEnded] = useState(false);
   const [older, setOlder] = useState(false);
   const [cover, setCover] = useState<'checking' | 'unreachable' | null>(null);
-  const [leaving, setLeaving] = useState<{ token: string; failed: boolean } | null>(null);
+  const [leaving, setLeaving] = useState<{ token: string; result: 'pending' | 'replaced' | 'failed' } | null>(null);
   const [unfinished, setUnfinished] = useState<{ account: string; change: string } | null>(null);
   const newest = useRef(0);
   const focused = useRef<Element | null>(null);
@@ -75,6 +72,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   // Hidden at once, so that no frame shows what may belong to nobody.
   function hide() {
+    // An ended session is not covered: the sign-in page may not be drawn yet, and nothing would uncover it.
+    if (!me || !isLive(me.csrf_token)) return;
     newest.current++;
     if (document.activeElement !== document.body && !document.activeElement?.closest('.cover')) {
       focused.current = document.activeElement;
@@ -83,6 +82,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }
 
   async function check() {
+    if (!me || !isLive(me.csrf_token)) return;
     hide();
     const mine = newest.current;
     const found = await checkSession();
@@ -96,7 +96,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!me) return;
-    const timer = setTimeout(expire, Date.parse(me.expires_at) - Date.now());
+    const until = Date.parse(me.expires_at);
+    const over = () => {
+      if (isLive(me.csrf_token)) expire();
+    };
+    const timer = setTimeout(over, until - Date.now());
+    // Timers stop while the machine sleeps; the clock does not.
+    const clock = setInterval(() => Date.now() >= until && over(), 30_000);
     const visibility = () => (document.visibilityState === 'hidden' ? hide() : void check());
     const shown = (event: PageTransitionEvent) => {
       if (event.persisted) void check();
@@ -106,6 +112,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     addEventListener('pageshow', shown);
     return () => {
       clearTimeout(timer);
+      clearInterval(clock);
       document.removeEventListener('visibilitychange', visibility);
       removeEventListener('pagehide', hide);
       removeEventListener('pageshow', shown);
@@ -113,7 +120,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [me]);
 
   async function signIn(name: string, password: string) {
-    const { csrf_token } = await api.ask<{ csrf_token: string }>('POST', '/sessions', { name, password });
+    const { csrf_token } = await api
+      .ask<Login>('POST', '/sessions', { name, password })
+      .catch((error: ApiError) => {
+        throw error.kind === 'signed-out' ? new Error('Wrong name or password.') : error;
+      });
     openSession(csrf_token);
     try {
       const found = await api.get<Me>('/me');
@@ -124,14 +135,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // The cookie is set already: without this a reload would be signed in.
       const token = closeSession();
       if (token !== null) void leave(token);
+      // The message of the error says it; the standing notice would say it twice.
+      if ((error as ApiError).kind === 'signed-out') setEnded(false);
       throw error;
     }
   }
 
   async function leave(token: string) {
-    setLeaving({ token, failed: false });
-    const done = await endSession(token);
-    setLeaving((now) => (now?.token !== token ? now : done ? null : { token, failed: true }));
+    setLeaving({ token, result: 'pending' });
+    const result = await endSession(token);
+    setLeaving((now) => (now?.token !== token ? now : result === 'done' ? null : { token, result }));
   }
 
   function signOut() {
@@ -141,7 +154,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (token !== null) void leave(token);
   }
 
-  const lost = (change: string) => me && setUnfinished({ account: me.account_id, change });
+  const lost = (change: string) => {
+    const note = me && mention(me, change);
+    if (note) setUnfinished(note);
+  };
 
   let body: ReactNode;
   if (me === undefined) {
@@ -164,8 +180,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       <SignIn
         signIn={signIn}
         ended={ended}
-        signingOut={leaving !== null && !leaving.failed}
-        retrySignOut={leaving?.failed ? () => void leave(leaving.token) : undefined}
+        signingOut={leaving?.result === 'pending'}
+        replaced={leaving?.result === 'replaced'}
+        retrySignOut={leaving?.result === 'failed' ? () => void leave(leaving.token) : undefined}
       />
     );
   } else {
