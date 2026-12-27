@@ -1,4 +1,5 @@
 // The audit log, newest first.
+import { words } from './actions';
 import { api } from './api';
 import fileActions from './file-actions.json';
 import { Load, useLoad } from './load';
@@ -51,7 +52,7 @@ function Entry({ event }: { event: AuditEvent }) {
         <b>{auditName(event.action)}</b> by {visible(event.actor_name ?? event.actor_kind)}
         <br />
         <span className="soft">
-          {when(event.occurred_at)}, {visible(event.reason).replaceAll('_', ' ')}, {visible(event.subject_id)}
+          {when(event.occurred_at)}, {words(event.reason)}, {visible(event.subject_id)}
         </span>
       </span>
       {file && (

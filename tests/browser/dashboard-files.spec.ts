@@ -265,9 +265,15 @@ test('"Show more links" adds the further ones to those shown', async ({ page }) 
     const response = await route.fetch({ url: route.request().url().split('?')[0] });
     const body = await response.json();
     const extra = { ...body.links[0], subject: files.second!.subject, id: 'f'.repeat(64) };
+    const block = { source: 'manual', reason: 'abuse', created_at: '2026-12-27T10:00:00Z' };
+    const whole = { ...block, id: 'whole', scope: 'digest', kind: 'quarantine', link_subject: null };
+    const ofLink = { ...block, id: 'of-link', scope: 'link', kind: 'link_remove', link_subject: extra.subject };
     await route.fulfill({
       response,
-      json: after ? { ...body, links: [extra], next_after: null } : { ...body, next_after: body.links[0].subject },
+      // As the server: a block of the whole file comes with every page, one of a link with that link's page.
+      json: after
+        ? { ...body, links: [extra], restrictions: [whole, ofLink], next_after: null }
+        : { ...body, restrictions: [whole], next_after: body.links[0].subject },
     });
   });
   await open(page, `/files/${files.first!.subject}`);
@@ -276,6 +282,8 @@ test('"Show more links" adds the further ones to those shown', async ({ page }) 
   await expect(file(page)).toContainText(`/${files.first!.id}.txt`);
   await expect(file(page).getByRole('button', { name: 'Show more links' })).toHaveCount(0);
   expect(further).toHaveLength(1);
+  await expect(file(page)).toContainText('Link remove');
+  await expect(file(page).getByText('Quarantine', { exact: true })).toHaveCount(1);
 });
 
 test('opening a file sends no preview request', async ({ page }) => {
@@ -325,6 +333,15 @@ test('a pasted link opens its file; other text sends nothing', async ({ page }) 
   await expect(title(page)).toHaveText('first.txt');
   expect(new URL(page.url()).pathname).toBe(`/files/${files.first!.subject}`);
   await expect(field).toHaveValue('');
+});
+
+test('a file that cannot be loaded on a narrow window leaves the focus on the way back', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.route(`**/api/v1/files/${files.first!.subject}`, (route) => route.abort());
+  await open(page, '/review/flagged');
+  await page.goto(`${server.origin}/files/${files.first!.subject}`);
+  await expect(file(page).getByRole('alert').first()).toBeVisible();
+  await expect(file(page).getByRole('button', { name: 'Back to the list' })).toBeFocused();
 });
 
 test('a late answer for one file never appears under another', async ({ page }) => {

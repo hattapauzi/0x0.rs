@@ -1,10 +1,10 @@
 // One file: everything the server tells about it. Mounted anew for each file, so late answers have nowhere to go.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActionPanel, RetryPurge } from './action-panel';
-import type { Action, Target } from './actions';
+import { words, type Action, type Target } from './actions';
 import { api } from './api';
 import { offset, size } from './format';
-import { Name } from './lists';
+import { Name, narrow } from './lists';
 import { Load, useLoad, type Loaded } from './load';
 import { auditName, listReason, malwareLine, visible, when } from './names';
 import { Preview } from './preview';
@@ -12,12 +12,10 @@ import { useSession } from './session';
 import type { ApplyResult, AuditList, FileDetail, Link, Nsfw, Purge, Restriction } from './types';
 import './file.css';
 
-/** A code of the server such as `policy_violation`, as words. */
-const words = (code: string) => visible(code).replaceAll('_', ' ');
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-/** Read, or only a further page of it failed. */
-const settled = (of: Loaded<unknown>) => !of.busy && (of.problem === undefined || of.again !== undefined);
+/** Read, and not old: a failed further page takes nothing from that. */
+const settled = (of: Loaded<unknown>) => !of.busy && of.problem === undefined;
 
 interface Props {
   subject: string;
@@ -44,8 +42,13 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     // `window`: `history` here is the file's. "Next file" brings the focus with it.
-    if (matchMedia('(max-width: 760px)').matches || window.history.state?.next) heading.current?.focus({ preventScroll: true });
+    if (narrow() || window.history.state?.next) heading.current?.focus({ preventScroll: true });
   }, [file.data === undefined]);
+  const backButton = useRef<HTMLButtonElement>(null);
+  // Without the file there is no heading, and on a narrow window the row that had the focus is hidden.
+  useEffect(() => {
+    if (narrow() && file.problem !== undefined && file.data === undefined) backButton.current?.focus();
+  }, [file.problem]);
 
   const data = file.data;
   const reload = () => Promise.all([file.reload(), history.reload(), purge.reload()]);
@@ -56,7 +59,10 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
   const moreLinks = () =>
     file.more(async (signal) => {
       const next = await api.get<FileDetail>(`/files/${subject}?after=${data!.next_after}`, signal);
-      return { ...data!, links: [...data!.links, ...next.links], next_after: next.next_after };
+      // Blocks of a link come with that link's page; those of the whole file come with every page.
+      const known = new Set(data!.restrictions.map((entry) => entry.id));
+      const restrictions = [...data!.restrictions, ...next.restrictions.filter((entry) => !known.has(entry.id))];
+      return { ...data!, restrictions, links: [...data!.links, ...next.links], next_after: next.next_after };
     });
 
   const older = () =>
@@ -67,7 +73,7 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
 
   return (
     <>
-      <button className="btn back" onClick={back}>
+      <button ref={backButton} className="btn back" onClick={back}>
         Back to the list
       </button>
       <button className="btn" disabled={file.busy} onClick={() => void reload()}>

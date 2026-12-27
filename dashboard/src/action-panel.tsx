@@ -21,7 +21,7 @@ import {
   type Target,
 } from './actions';
 import { ApiError, api } from './api';
-import { useChange } from './change';
+import { useChange, useUnseen } from './change';
 import { Dialog } from './dialog';
 import { visible, when } from './names';
 import { useSession } from './session';
@@ -64,14 +64,6 @@ function useArmed(key: string | undefined): boolean {
     return () => clearTimeout(timer);
   }, [key]);
   return key !== undefined && armed === key;
-}
-
-// Mentions, after signing in again, a result nobody dismissed before the session ended.
-function useUnseen() {
-  const { lost } = useSession();
-  const unseen = useRef<string>(undefined);
-  useEffect(() => () => void (unseen.current && lost(unseen.current)), []);
-  return unseen;
 }
 
 export function ActionPanel(props: Props) {

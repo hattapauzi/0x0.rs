@@ -67,6 +67,8 @@ export function Dialog({ title, busy = false, question, onClose, children }: Pro
       className="panel"
       aria-labelledby={heading}
       onKeyDown={(event) => {
+        // A key that is held repeats: that must not send what has only just appeared.
+        if (event.key === 'Enter' && event.repeat) event.preventDefault();
         if (event.key !== 'Escape') return;
         event.preventDefault();
         close();

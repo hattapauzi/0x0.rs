@@ -56,7 +56,7 @@ export function useList(kind: ListKind) {
   };
 }
 
-const narrow = () => matchMedia('(max-width: 760px)').matches;
+export const narrow = () => matchMedia('(max-width: 760px)').matches;
 
 export function Name({ name }: { name: string | null }) {
   const [start, ending] = nameParts(name ?? 'No name');
@@ -123,7 +123,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
   const [done, setDone] = useState<{ said: string; file?: string; next?: string; left: boolean }>();
   // Raised to read the open file anew after an action on the selection.
   const [version, setVersion] = useState(0);
-  const fresh = !list.load.busy && (list.load.problem === undefined || list.load.again !== undefined);
+  const fresh = !list.load.busy && list.load.problem === undefined;
 
   function acted(action: Action, target: Target, result?: ApplyResult) {
     list.clear();
