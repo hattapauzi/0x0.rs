@@ -82,6 +82,7 @@ pub struct ShutdownTracker {
     stopping: Arc<AtomicBool>,
     active_uploads: Arc<AtomicUsize>,
     idle: Arc<Notify>,
+    last_upload_finished: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl ShutdownTracker {
@@ -107,6 +108,16 @@ impl ShutdownTracker {
     pub(crate) fn idle_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.idle.notified()
     }
+
+    fn flush_grace_remaining(&self) -> Duration {
+        let guard = self
+            .last_upload_finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.map_or(Duration::ZERO, |at| {
+            UPLOAD_FLUSH_GRACE.saturating_sub(at.elapsed())
+        })
+    }
 }
 
 pub struct UploadGuard {
@@ -116,6 +127,12 @@ pub struct UploadGuard {
 impl Drop for UploadGuard {
     fn drop(&mut self) {
         if self.tracker.active_uploads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut guard = self
+                .tracker
+                .last_upload_finished
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(Instant::now());
             self.tracker.idle.notify_waiters();
         }
     }
@@ -632,7 +649,6 @@ async fn supervise(
             Err(_) => {
                 // Ordinary requests had their 10s; wait now only while uploads run.
                 let deadline = signal_at + drain_total;
-                let had_uploads_after_ordinary = shutdown.active_uploads() > 0;
                 let mut uploads_drained = false;
                 loop {
                     if shutdown.active_uploads() == 0 {
@@ -656,15 +672,15 @@ async fn supervise(
                         () = notified => {}
                     }
                 }
-                if !public_finished
-                    && uploads_drained
-                    && had_uploads_after_ordinary
-                    && let Ok(res) =
-                        tokio::time::timeout(UPLOAD_FLUSH_GRACE, &mut public_server).await
-                {
-                    public_finished = true;
-                    if first_error.is_none() {
-                        first_error = map_server_result(res, "public");
+                if !public_finished && uploads_drained {
+                    let flush = shutdown.flush_grace_remaining();
+                    if !flush.is_zero()
+                        && let Ok(res) = tokio::time::timeout(flush, &mut public_server).await
+                    {
+                        public_finished = true;
+                        if first_error.is_none() {
+                            first_error = map_server_result(res, "public");
+                        }
                     }
                 }
             }
@@ -675,6 +691,10 @@ async fn supervise(
     if cut_off > 0 || catalog.active_scans() > 0 {
         let _ = scan_stop.send(true);
         let _ = tokio::time::timeout(SCAN_ABORT_WAIT, catalog.wait_scans_idle()).await;
+    }
+
+    if !public_finished {
+        public_server.abort();
     }
 
     let _ = admin_stop.send(true);
@@ -689,10 +709,6 @@ async fn supervise(
         admin_err
     })
     .await;
-
-    if !public_finished {
-        public_server.abort();
-    }
 
     if cut_off > 0 {
         if admin_and_pool.is_err() {
@@ -1297,6 +1313,66 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(draining.is_finished());
         assert!(draining.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn staff_requests_running_at_shutdown_finish_while_new_ones_get_503() {
+        use axum::{extract::State, routing::get};
+
+        let shutdown = ShutdownTracker::default();
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let app = Router::new()
+            .route(
+                "/slow",
+                get({
+                    let entered_tx = Arc::clone(&entered_tx);
+                    let release_rx = Arc::clone(&release_rx);
+                    move || async move {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                shutdown.clone(),
+                |State(shutdown): State<ShutdownTracker>, req: axum::extract::Request, next: Next| async move {
+                    if shutdown.is_stopping() {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(header::RETRY_AFTER, "1")],
+                        )
+                            .into_response();
+                    }
+                    next.run(req).await
+                },
+            ))
+            .with_state(shutdown.clone());
+
+        let inflight = tokio::spawn(app.clone().oneshot(
+            Request::builder().uri("/slow").body(Body::empty()).unwrap(),
+        ));
+        entered_rx.await.unwrap();
+
+        shutdown.set_stopping();
+
+        let rejected = app
+            .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rejected.headers()[header::RETRY_AFTER], "1");
+
+        release_tx.send(()).unwrap();
+        assert_eq!(inflight.await.unwrap().unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test(start_paused = true)]
