@@ -272,6 +272,7 @@ services:
         condition: service_started
       clamav:
         condition: service_started
+        required: false
     environment:
       DATABASE_URL_FILE: /run/secrets/database_url
       PUBLIC_BIND: 0.0.0.0:8080
