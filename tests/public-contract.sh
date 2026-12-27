@@ -378,7 +378,7 @@ run_backend() {
     # ------------------------------------------------------------------
     # Part A: Functional contract checks
     # ------------------------------------------------------------------
-    spawn_service "$backend" "$db_url_file" "$btmp/data" "$btmp/scratch" "$btmp/server.log"
+    spawn_service "$backend" "$db_url_file" "$btmp/data" "$btmp/scratch" "$btmp/server.log" "PUBLIC_UI=true"
     local pid=$SPAWNED_PID pub=$SPAWNED_PUB_PORT adm=$SPAWNED_ADM_PORT origin=$SPAWNED_ORIGIN
 
     # 1. Health separation
