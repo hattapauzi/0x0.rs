@@ -183,6 +183,8 @@ pub struct Flow {
     pub kind_cursor: usize,
     pub kind: Option<ActionKind>,
     pub file_subjects: Vec<Uuid>,
+    /// Acting on every link a blocked network uploaded, instead of on files.
+    pub network: Option<(Uuid, Safe)>,
     pub link_choices: Vec<TargetChoice>,
     pub restriction_choices: Vec<TargetChoice>,
     pub picking_targets: bool,
@@ -230,6 +232,7 @@ impl Flow {
             kind_cursor: 0,
             kind: None,
             file_subjects: subjects,
+            network: None,
             link_choices: Vec::new(),
             restriction_choices: Vec::new(),
             picking_targets: false,
@@ -247,6 +250,17 @@ impl Flow {
             reload_ids: BTreeSet::new(),
             reload_failed: false,
         }
+    }
+
+    pub fn for_network(id: Uuid, label: Safe) -> Self {
+        let mut flow = Self::for_files(Role::Moderator, Vec::new());
+        flow.offered = vec![
+            ActionKind::RemoveLink,
+            ActionKind::Quarantine,
+            ActionKind::Ban,
+        ];
+        flow.network = Some((id, label));
+        flow
     }
 
     pub fn for_file_view(role: Role, file: &FileViewState) -> Self {
@@ -285,6 +299,7 @@ impl Flow {
             kind_cursor: 0,
             kind: None,
             file_subjects: vec![file.subject],
+            network: None,
             link_choices,
             restriction_choices,
             picking_targets: false,
@@ -396,6 +411,10 @@ impl Flow {
         let mut action = Map::new();
         action.insert("type".into(), json!(kind.as_str()));
         match kind {
+            _ if self.network.is_some() => {
+                let (id, _) = self.network.as_ref()?;
+                action.insert("network_id".into(), json!(id.to_string()));
+            }
             ActionKind::Restore => {
                 let ids = self.effective_targets();
                 if ids.is_empty() {
@@ -559,7 +578,9 @@ impl Flow {
                         };
                         self.kind = Some(kind);
                         self.error = None;
-                        if matches!(kind, ActionKind::RemoveLink | ActionKind::Restore) {
+                        if self.network.is_none()
+                            && matches!(kind, ActionKind::RemoveLink | ActionKind::Restore)
+                        {
                             self.picking_targets = true;
                             self.target_cursor = 0;
                             self.selected_targets.clear();
@@ -772,6 +793,7 @@ mod tests {
             history_loaded: true,
             preview: PreviewState::Idle,
             scroll: 0,
+            purge: None,
         }
     }
 

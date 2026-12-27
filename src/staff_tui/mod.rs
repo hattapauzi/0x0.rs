@@ -1,10 +1,18 @@
 //! Full-screen terminal interface for staff (`0x0 staff tui`).
 
+pub mod accounts;
 pub mod action;
 pub mod app;
+pub mod audit;
+pub mod dialog;
 pub mod draw;
+pub mod networks;
 pub mod picture;
 pub mod safe;
+#[cfg(test)]
+mod screen_tests;
+pub mod status;
+pub mod tokens;
 
 use std::{
     fs,
@@ -28,6 +36,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
 };
+use uuid::Uuid;
 use zero_host::staff::{SESSION_COOKIE_NAME, impact::ActionKind};
 use zeroize::Zeroizing;
 
@@ -237,6 +246,8 @@ async fn run_loop(
             }
             _ = tick.tick(), if app.needs_tick() => {
                 app.tick();
+                let follow = app.poll();
+                spawn_requests(api, &tx, follow);
             }
         }
 
@@ -369,6 +380,28 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
                     .map_err(|_| Failure::Other("invalid request".to_owned()))?,
             ),
         ),
+        RequestKind::Networks { after } => (Method::GET, paged("/networks", *after), None),
+        RequestKind::NetworkLinks { network } => {
+            (Method::GET, format!("/networks/{network}/links"), None)
+        }
+        RequestKind::Audit { before } => {
+            let path = match before {
+                Some(seq) => format!("/audit?before={seq}"),
+                None => "/audit".to_owned(),
+            };
+            (Method::GET, path, None)
+        }
+        RequestKind::Accounts { after } => (Method::GET, paged("/accounts", *after), None),
+        RequestKind::Tokens { after } => (Method::GET, paged("/tokens", *after), None),
+        RequestKind::PurgeStatus { subject } => (Method::GET, format!("/purges/{subject}"), None),
+        RequestKind::Mutate { op, body } => {
+            let (method, path) = op.route();
+            let body = body
+                .as_ref()
+                .filter(|_| method != Method::DELETE)
+                .map(|b| b.as_str().as_bytes().to_vec());
+            (method, path, body)
+        }
         RequestKind::Login { .. } => unreachable!(),
     };
 
@@ -378,7 +411,35 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
         .exchange_raw(method, &path, body, timeout, max_bytes)
         .await
         .map_err(|err| map_exchange_error(err, is_get))?;
-    map_http_response(status, &headers, &bytes)
+    // An issued token is in these bytes.
+    let bytes = Zeroizing::new(bytes);
+    match kind {
+        RequestKind::Mutate { .. } | RequestKind::ActionApply { .. } => {
+            map_change_response(status, &headers, &bytes)
+        }
+        _ => map_http_response(status, &headers, &bytes),
+    }
+}
+
+fn paged(path: &str, after: Option<Uuid>) -> String {
+    match after {
+        Some(after) => format!("{path}?after={after}"),
+        None => path.to_owned(),
+    }
+}
+
+/// Only a refusal proves that a change did not happen: a proxy's 502 or a broken answer does not.
+/// 503 stays a wait, which the screens word accordingly.
+fn map_change_response(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    bytes: &[u8],
+) -> Result<Value, Failure> {
+    let unclear = |_| Failure::Unknown;
+    match map_http_response(status, headers, bytes) {
+        Err(err @ Failure::Other(_)) if !status.is_client_error() => Err(unclear(err)),
+        other => other,
+    }
 }
 
 fn map_exchange_error(err: ExchangeError, is_get: bool) -> Failure {
@@ -439,7 +500,6 @@ fn map_http_response(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
-    use uuid::Uuid;
 
     #[test]
     fn preview_gets_640s_and_8mib_limits() {
@@ -552,6 +612,23 @@ mod tests {
         };
         let err = validate_terminal(&ep).unwrap_err();
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_change_is_unknown_unless_the_server_refused_it() {
+        let headers = header::HeaderMap::new();
+        let change = |status, bytes: &[u8]| map_change_response(status, &headers, bytes);
+        assert_eq!(change(StatusCode::BAD_GATEWAY, b""), Err(Failure::Unknown));
+        assert_eq!(change(StatusCode::CREATED, b"{"), Err(Failure::Unknown));
+        assert_eq!(
+            change(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                br#"{"error":"invalid token name"}"#
+            ),
+            Err(Failure::Other(
+                "server answered 422: invalid token name".to_owned()
+            ))
+        );
     }
 
     #[test]

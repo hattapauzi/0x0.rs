@@ -14,9 +14,15 @@ use zero_host::staff::impact::{ActionKind, MAX_SELECTION};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
+    accounts::AccountRow,
     action,
+    audit::{AuditRow, PurgeInfo},
+    dialog::{Dialog, Op, Paged, unknown_lines},
+    networks::{self, Networks},
     picture::Colours,
     safe::{self, Safe},
+    status::StatusView,
+    tokens::TokenRow,
 };
 use crate::staff_client::link_name;
 
@@ -93,6 +99,28 @@ pub enum RequestKind {
         after: Option<Uuid>,
     },
     Status,
+    Networks {
+        after: Option<Uuid>,
+    },
+    NetworkLinks {
+        network: Uuid,
+    },
+    Audit {
+        before: Option<i64>,
+    },
+    Accounts {
+        after: Option<Uuid>,
+    },
+    Tokens {
+        after: Option<Uuid>,
+    },
+    PurgeStatus {
+        subject: Uuid,
+    },
+    Mutate {
+        op: Op,
+        body: Option<Redacted>,
+    },
     FileDetail {
         subject: Uuid,
         after: Option<Uuid>,
@@ -317,6 +345,7 @@ pub struct FileViewState {
     pub history_loaded: bool,
     pub preview: PreviewState,
     pub scroll: usize,
+    pub purge: Option<PurgeInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +360,8 @@ pub struct ReauthState {
     pub name: Safe,
     pub password: Zeroizing<String>,
     pub error: Option<Safe>,
+    /// Stays while typing and after a refused password.
+    pub hint: Option<&'static str>,
     pub submitting: bool,
 }
 
@@ -340,6 +371,7 @@ impl fmt::Debug for ReauthState {
             .field("name", &self.name)
             .field("password", &"[REDACTED]")
             .field("error", &self.error)
+            .field("hint", &self.hint)
             .field("submitting", &self.submitting)
             .finish()
     }
@@ -358,6 +390,14 @@ pub struct App {
     pub file: Option<FileViewState>,
     pub search: Option<SearchState>,
     pub action: Option<action::Flow>,
+    pub dialog: Option<Dialog>,
+    pub networks: Networks,
+    pub audit: Paged<AuditRow, i64>,
+    pub status: StatusView,
+    pub accounts: Paged<AccountRow>,
+    pub tokens: Paged<TokenRow>,
+    /// A change was in flight when the session ended: said after signing in again.
+    lost_change: Option<Op>,
     pub reauth: Option<ReauthState>,
     pub notice: Option<Safe>,
     pub old_data: bool,
@@ -367,7 +407,7 @@ pub struct App {
     pub size: (u16, u16),
     pub colours: Colours,
     next_id: u64,
-    screen_epoch: u64,
+    pub(super) screen_epoch: u64,
     in_flight: HashMap<u64, u64>,
     review_initial_pending: u8,
 }
@@ -387,6 +427,13 @@ impl App {
             file: None,
             search: None,
             action: None,
+            dialog: None,
+            networks: Networks::default(),
+            audit: Paged::default(),
+            status: StatusView::default(),
+            accounts: Paged::default(),
+            tokens: Paged::default(),
+            lost_change: None,
             reauth: None,
             notice: None,
             old_data: false,
@@ -413,10 +460,11 @@ impl App {
     }
 
     pub fn needs_tick(&self) -> bool {
-        matches!(
-            self.action.as_ref().map(|f| &f.state),
-            Some(action::State::Running)
-        )
+        self.watching_status()
+            || matches!(
+                self.action.as_ref().map(|f| &f.state),
+                Some(action::State::Running)
+            )
     }
 
     pub fn tick(&mut self) -> bool {
@@ -460,7 +508,7 @@ impl App {
         }
     }
 
-    fn issue(&mut self, kind: RequestKind) -> Request {
+    pub(super) fn issue(&mut self, kind: RequestKind) -> Request {
         let id = self.next_id;
         self.next_id += 1;
         self.in_flight.insert(id, self.screen_epoch);
@@ -492,7 +540,7 @@ impl App {
                 filter: ListFilter::Newest,
                 after: None,
             })],
-            Screen::Status => vec![self.issue(RequestKind::Status)],
+            Screen::Status => vec![self.request_status()],
             Screen::File => {
                 if let Some(subject) = self.file.as_ref().map(|f| f.subject) {
                     vec![
@@ -509,8 +557,23 @@ impl App {
                     Vec::new()
                 }
             }
-            Screen::Networks | Screen::Audit | Screen::Accounts | Screen::Tokens => Vec::new(),
+            Screen::Networks => vec![self.networks_request()],
+            Screen::Audit => vec![self.issue(RequestKind::Audit { before: None })],
+            Screen::Accounts => vec![self.issue(RequestKind::Accounts { after: None })],
+            Screen::Tokens => vec![self.issue(RequestKind::Tokens { after: None })],
         }
+    }
+
+    /// Loads what is shown again; answers still on their way are dropped.
+    pub(super) fn reload(&mut self) -> Vec<Request> {
+        self.screen_epoch += 1;
+        self.reset_list_loading();
+        if let Some(file) = self.file.as_mut()
+            && matches!(file.preview, PreviewState::Loading)
+        {
+            file.preview = PreviewState::Idle;
+        }
+        self.load_current_screen()
     }
 
     fn switch_screen(&mut self, target: Screen) -> Vec<Request> {
@@ -520,6 +583,7 @@ impl App {
         self.show_help = false;
         self.notice = None;
         self.clear_selections();
+        self.networks.links = None;
         if self.screen != target {
             self.screen_epoch += 1;
             self.reset_list_loading();
@@ -536,6 +600,10 @@ impl App {
         self.unchecked.loading_more = false;
         self.blocked.loading_more = false;
         self.newest.loading_more = false;
+        self.networks.list.loading_more = false;
+        self.audit.loading_more = false;
+        self.accounts.loading_more = false;
+        self.tokens.loading_more = false;
     }
 
     fn open_file(&mut self, subject: Uuid) -> Vec<Request> {
@@ -562,6 +630,7 @@ impl App {
             history_loaded: false,
             preview: PreviewState::Idle,
             scroll: 0,
+            purge: None,
         });
         vec![
             self.issue(RequestKind::FileDetail {
@@ -585,7 +654,11 @@ impl App {
                 Vec::new()
             }
             Event::Paste(text) => {
-                if let Some(search) = self.search.as_mut()
+                // It may be a password.
+                let text = Zeroizing::new(text);
+                if self.dialog.is_some() && self.reauth.is_none() {
+                    self.dialog_paste(&text);
+                } else if let Some(search) = self.search.as_mut()
                     && !search.searching
                 {
                     let first_line = text.split(['\r', '\n']).next().unwrap_or("");
@@ -637,6 +710,10 @@ impl App {
                 _ => {}
             }
             return Vec::new();
+        }
+
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
         }
 
         if let Some(flow) = self.action.as_mut() {
@@ -749,6 +826,7 @@ impl App {
                 self.notice = None;
                 self.clear_selections();
                 self.screen_epoch += 1;
+                self.reset_list_loading();
                 if let Some(file) = self.file.as_mut() {
                     file.preview = PreviewState::Idle;
                 }
@@ -831,6 +909,37 @@ impl App {
                     None => Vec::new(),
                 }
             }
+            KeyCode::Char('b') if self.screen == Screen::File => {
+                let addresses: Vec<String> = self
+                    .file
+                    .iter()
+                    .flat_map(|file| &file.links)
+                    .filter_map(|link| link.attribution.as_ref())
+                    .map(|a| a.client_ip.to_string())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if addresses.is_empty() {
+                    self.notice = Some(safe::line("No uploader address is shown for this file"));
+                } else {
+                    self.dialog = Some(networks::add_form(addresses));
+                }
+                Vec::new()
+            }
+            KeyCode::Char('p') if self.screen == Screen::File && self.me.role == Role::Admin => {
+                if let Some(file) = self.file.as_ref()
+                    && file.purge.is_some()
+                {
+                    let op = Op::RetryPurge(file.subject);
+                    self.dialog = Some(Dialog::retry_purge(op, file.subject));
+                }
+                Vec::new()
+            }
+            code if self.screen == Screen::Networks => self.networks_key(code),
+            code if self.screen == Screen::Audit => self.audit_key(code),
+            code if self.screen == Screen::Status => self.status_key(code),
+            code if self.screen == Screen::Accounts => self.accounts_key(code),
+            code if self.screen == Screen::Tokens => self.tokens_key(code),
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
                 if matches!(self.screen, Screen::Review | Screen::Files) =>
             {
@@ -963,6 +1072,9 @@ impl App {
                     self.old_data = false;
                     self.notice = None;
                     self.screen_epoch += 1;
+                    if let Some(op) = self.lost_change.take() {
+                        self.dialog = Some(Dialog::Message(unknown_lines(op), Some(op)));
+                    }
                     return self.load_current_screen();
                 }
                 Err(err) => {
@@ -976,7 +1088,17 @@ impl App {
             }
         }
 
+        if let RequestKind::Status = request.kind {
+            self.status.pending = false;
+            self.status.age = 0;
+            self.status.old = result.is_err();
+        }
+
         if let Err(Failure::Unauthenticated) = &result {
+            // A refused change did not happen; there is nothing to warn about.
+            if let RequestKind::Mutate { .. } = request.kind {
+                self.dialog = None;
+            }
             self.clear_for_reauth();
             return Vec::new();
         }
@@ -996,6 +1118,12 @@ impl App {
                 | RequestKind::FileHistory { .. }
                 | RequestKind::FindLink { .. }
                 | RequestKind::Preview { .. }
+                | RequestKind::Networks { .. }
+                | RequestKind::NetworkLinks { .. }
+                | RequestKind::Audit { .. }
+                | RequestKind::Accounts { .. }
+                | RequestKind::Tokens { .. }
+                | RequestKind::PurgeStatus { .. }
         );
         if screen_scoped && req_epoch != self.screen_epoch {
             if let RequestKind::ListFiles { filter, .. } = request.kind {
@@ -1024,7 +1152,16 @@ impl App {
         }
     }
 
-    fn clear_for_reauth(&mut self) {
+    pub(super) fn clear_for_reauth(&mut self) {
+        if let Some(Dialog::Running { op, .. } | Dialog::Message(_, Some(op))) = self.dialog {
+            self.lost_change = Some(op);
+        }
+        self.dialog = None;
+        self.networks = Networks::default();
+        self.audit = Paged::default();
+        self.status = StatusView::default();
+        self.accounts = Paged::default();
+        self.tokens = Paged::default();
         self.flagged = ListState::default();
         self.unchecked = ListState::default();
         self.blocked = ListState::default();
@@ -1050,6 +1187,9 @@ impl App {
             name: safe::line(&self.me.name),
             password: Zeroizing::new(String::new()),
             error: None,
+            hint: matches!(self.lost_change, Some(Op::UpdateAccount(id))
+                if id.to_string() == self.me.account_id)
+            .then_some("Your account may have changed: try the new password"),
             submitting: false,
         });
     }
@@ -1058,7 +1198,7 @@ impl App {
         if self.screen == Screen::Review && self.review_initial_pending > 0 {
             self.review_initial_pending -= 1;
             if self.review_initial_pending == 0 {
-                return vec![self.issue(RequestKind::Status)];
+                return vec![self.request_status()];
             }
         }
         Vec::new()
@@ -1096,6 +1236,7 @@ impl App {
             }
             RequestKind::Status => {
                 let lists = &value["lists"];
+                self.status_ok(&value);
                 self.counts = ListCounts {
                     flagged: lists["flagged"].as_i64(),
                     unchecked: lists["unchecked"].as_i64(),
@@ -1123,6 +1264,15 @@ impl App {
                         file.history.extend(entries);
                     }
                     file.history_loaded = true;
+                    // Only a purged file has a purge to ask about, and only admins may.
+                    if self.me.role == Role::Admin
+                        && file
+                            .history
+                            .iter()
+                            .any(|h| h.action.as_str() == "content_purge")
+                    {
+                        return vec![self.issue(RequestKind::PurgeStatus { subject })];
+                    }
                 }
                 Vec::new()
             }
@@ -1146,9 +1296,48 @@ impl App {
                 }
                 Vec::new()
             }
+            RequestKind::Networks { after } => {
+                self.networks_ok(after, &value);
+                Vec::new()
+            }
+            RequestKind::NetworkLinks { network } => {
+                self.network_links_ok(network, &value);
+                Vec::new()
+            }
+            RequestKind::Audit { before } => {
+                self.audit_ok(before, &value);
+                Vec::new()
+            }
+            RequestKind::Accounts { after } => {
+                self.accounts_ok(after, &value);
+                Vec::new()
+            }
+            RequestKind::Tokens { after } => {
+                self.tokens_ok(after, &value);
+                Vec::new()
+            }
+            RequestKind::PurgeStatus { subject } => {
+                if let Some(file) = self.file.as_mut()
+                    && file.subject == subject
+                {
+                    let text = |key: &str| safe::line(value[key].as_str().unwrap_or("unknown"));
+                    file.purge = Some(PurgeInfo {
+                        status: text("status"),
+                        initiated_at: text("initiated_at"),
+                        completed_at: value["completed_at"].as_str().map(safe::line),
+                    });
+                }
+                Vec::new()
+            }
+            RequestKind::Mutate { op, .. } => self.mutated(op, value),
             RequestKind::Me => {
                 if let Some(updated) = Me::from_value(&value) {
                     self.me.role = updated.role;
+                    if self.me.role != Role::Admin {
+                        self.dialog = None;
+                        self.accounts = Paged::default();
+                        self.tokens = Paged::default();
+                    }
                     if self.me.role != Role::Admin
                         && matches!(self.screen, Screen::Accounts | Screen::Tokens)
                     {
@@ -1187,6 +1376,20 @@ impl App {
             if after.is_none() && self.screen == Screen::Review && self.review_initial_pending > 0 {
                 self.review_initial_pending -= 1;
             }
+        }
+        match &kind {
+            RequestKind::Mutate { op, .. } => return self.mutation_failed(*op, err),
+            // The file was never purged.
+            RequestKind::PurgeStatus { .. } if err == Failure::NotFound => return Vec::new(),
+            // The block expired or a colleague removed it: asking again would not help.
+            RequestKind::NetworkLinks { .. } if err == Failure::NotFound => {
+                self.networks.links = None;
+            }
+            RequestKind::Networks { .. } => self.networks.list.loading_more = false,
+            RequestKind::Audit { .. } => self.audit.loading_more = false,
+            RequestKind::Accounts { .. } => self.accounts.loading_more = false,
+            RequestKind::Tokens { .. } => self.tokens.loading_more = false,
+            _ => {}
         }
         self.apply_error(kind, err)
     }
@@ -1522,7 +1725,10 @@ impl App {
         let remove_newest = kind == ActionKind::Purge;
         update_list(&mut self.newest, remove_newest, kind);
 
-        let mut reqs = vec![self.issue(RequestKind::Status)];
+        let mut reqs = vec![self.request_status()];
+        if self.screen == Screen::Networks {
+            reqs.push(self.networks_request());
+        }
         if self.screen == Screen::File
             && let Some(subject) = self.file.as_ref().map(|f| f.subject)
         {

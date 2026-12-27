@@ -81,6 +81,31 @@ pub enum AuditAction {
 }
 
 impl AuditAction {
+    pub const ALL: [Self; 22] = [
+        Self::StaffBootstrap,
+        Self::AccountCreate,
+        Self::AccountUpdate,
+        Self::TokenIssue,
+        Self::TokenRevoke,
+        Self::NetworkBlock,
+        Self::NetworkUnblock,
+        Self::AttributionRead,
+        Self::AttributionScrub,
+        Self::LinkRemove,
+        Self::ContentQuarantine,
+        Self::ContentBan,
+        Self::HoldSet,
+        Self::HoldRelease,
+        Self::RestrictionRestore,
+        Self::ContentPurge,
+        Self::MalwareBlock,
+        Self::NsfwBlock,
+        Self::NsfwAllow,
+        Self::MalwareRecheck,
+        Self::ContentReview,
+        Self::ContentPreview,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StaffBootstrap => "staff_bootstrap",

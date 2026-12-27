@@ -10,10 +10,12 @@ use ratatui::{
 };
 
 use super::{
+    accounts,
     action::{self, Flow},
     app::{App, FileRow, FileViewState, ListState, PreviewState, ReviewTab, Role, Screen},
-    picture,
+    audit, dialog, networks, picture,
     safe::{self, Safe},
+    status, tokens,
 };
 
 pub fn draw(app: &App, frame: &mut Frame) {
@@ -49,11 +51,11 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Screen::Review => draw_review(app, chunks[1], frame),
         Screen::Files => draw_files(app, chunks[1], frame),
         Screen::File => draw_file(app, chunks[1], frame),
-        Screen::Networks => draw_placeholder("Networks", chunks[1], frame),
-        Screen::Audit => draw_placeholder("Audit", chunks[1], frame),
-        Screen::Status => draw_placeholder("Status", chunks[1], frame),
-        Screen::Accounts => draw_placeholder("Accounts", chunks[1], frame),
-        Screen::Tokens => draw_placeholder("Tokens", chunks[1], frame),
+        Screen::Networks => networks::draw(&app.networks, chunks[1], frame),
+        Screen::Audit => audit::draw(&app.audit, chunks[1], frame),
+        Screen::Status => status::draw(&app.status, chunks[1], frame),
+        Screen::Accounts => accounts::draw(&app.accounts, chunks[1], frame),
+        Screen::Tokens => tokens::draw(&app.tokens, chunks[1], frame),
     }
 
     if has_notice {
@@ -66,6 +68,9 @@ pub fn draw(app: &App, frame: &mut Frame) {
     }
     if let Some(flow) = &app.action {
         draw_action(flow, area, frame);
+    }
+    if let Some(open) = &app.dialog {
+        dialog::draw(open, area, frame);
     }
     if let Some(reauth) = &app.reauth {
         draw_reauth(reauth, area, frame);
@@ -248,7 +253,7 @@ fn draw_file_list(list: &ListState, area: Rect, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn pad_safe(text: &Safe, columns: usize) -> String {
+pub(super) fn pad_safe(text: &Safe, columns: usize) -> String {
     let short = text.shorten(columns);
     let pad = columns.saturating_sub(short.width());
     format!("{short}{}", " ".repeat(pad))
@@ -324,6 +329,20 @@ fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
         format!(" File {}", state.subject),
         Style::default().add_modifier(Modifier::BOLD),
     ));
+
+    if let Some(purge) = &state.purge {
+        let done = purge
+            .completed_at
+            .as_ref()
+            .map_or_else(String::new, |at| format!(", completed {at}"));
+        lines.push(Line::styled(
+            format!(
+                " Purge: {} (started {}{done})",
+                purge.status, purge.initiated_at
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if !state.detail_loaded {
         lines.push(Line::raw(" Loading details..."));
@@ -545,10 +564,6 @@ fn draw_preview_pane(
     }
 }
 
-fn draw_placeholder(title: &str, area: Rect, frame: &mut Frame) {
-    frame.render_widget(Paragraph::new(format!(" {title}")), area);
-}
-
 fn draw_notice_or_search(app: &App, area: Rect, frame: &mut Frame) {
     if let Some(search) = &app.search {
         let safe_input = safe::line(&search.input);
@@ -566,6 +581,7 @@ fn draw_notice_or_search(app: &App, area: Rect, frame: &mut Frame) {
 }
 
 fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
+    let purged = app.file.as_ref().is_some_and(|f| f.purge.is_some());
     let text = match app.screen {
         Screen::Review => {
             " Enter open   Space select   a action   Tab list   / find   ? help   q quit"
@@ -573,10 +589,18 @@ fn draw_footer(app: &App, area: Rect, frame: &mut Frame) {
         Screen::Files => {
             " Enter open   Space select   a action   / find   r reload   ? help   q quit"
         }
-        Screen::File => {
-            " a action   v preview   Left/Right pic   Up/Down scroll   Esc back   q quit"
+        Screen::File if purged => {
+            " a action  v preview  b block address  p retry purge  Esc back  q quit"
         }
-        _ => " 1..7 screen   / find link   r reload   ? help   q quit",
+        Screen::File => " a action  v preview  b block address  arrows  Esc back  q quit",
+        Screen::Networks if app.networks.links.is_some() => {
+            " a act on these links   Esc back   r reload   ? help   q quit"
+        }
+        Screen::Networks => " n add   d remove   Enter links   r reload   ? help   q quit",
+        Screen::Accounts => " n new   e enable/disable   o role   p password   r reload   q quit",
+        Screen::Tokens => " n issue   d revoke   r reload   ? help   q quit",
+        Screen::Audit => " PageDown more   r reload   / find   ? help   q quit",
+        Screen::Status => " Up/Down scroll   r reload   / find   ? help   q quit",
     };
     frame.render_widget(Paragraph::new(text), area);
 }
@@ -600,6 +624,7 @@ fn draw_help(area: Rect, frame: &mut Frame) {
         Line::raw("/        Find file by public link or <id><ext>"),
         Line::raw("r        Reload current screen"),
         Line::raw("Esc      Back / close"),
+        Line::raw("n/d add/remove  e/o/p accounts  b/p block/retry a file"),
         Line::raw("q        Quit"),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -621,7 +646,10 @@ fn draw_action(flow: &Flow, area: Rect, frame: &mut Frame) {
             "Select targets for {kind_label} ({} selected)",
             flow.selected_targets.len()
         ),
-        action::State::Choose => format!("Action ({} file(s))", flow.file_subjects.len()),
+        action::State::Choose => match &flow.network {
+            Some((_, label)) => format!("Action on links from {label}"),
+            None => format!("Action ({} file(s))", flow.file_subjects.len()),
+        },
         action::State::Reason => format!("Reason for {kind_label}"),
         action::State::Hold => format!("Hold deadline for {kind_label}"),
         action::State::Loading => format!("Previewing {kind_label}"),
@@ -720,6 +748,9 @@ fn draw_action(flow: &Flow, area: Rect, frame: &mut Frame) {
         }
         action::State::Confirm { impact, phrase } => {
             let more_mark = if impact.more { "+" } else { "" };
+            if let Some((_, label)) = &flow.network {
+                lines.push(Line::raw(format!("Links uploaded from {label}")));
+            }
             lines.push(Line::raw(format!(
                 "Scope: {}   Targets: {}   Affected links: {}{}",
                 impact.scope,
@@ -854,13 +885,19 @@ fn draw_reauth(reauth: &super::app::ReauthState, area: Rect, frame: &mut Frame) 
             "Press Enter to sign in (Ctrl+C to quit)"
         }),
     ];
+    if let Some(hint) = reauth.hint {
+        lines.push(Line::styled(
+            hint,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(err) = &reauth.error {
         lines.push(Line::raw(format!("Error: {err}")));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+pub(super) fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let w = width.min(area.width);
     let h = height.min(area.height);
     Rect {
