@@ -1386,6 +1386,8 @@ async fn an_upload_of_media_queues_the_job(pool: PgPool) {
     let replica = site.replica().await;
     // Off, or not media: nothing is queued.
     upload(replica.public, "a.png", &picture(10, 0, 0)).await;
+    // The upload answers before it looks at the policy, which must still be off then.
+    sleep(Duration::from_millis(500)).await;
     detect(&pool).await;
     upload(replica.public, "b.txt", b"just some text").await;
     sleep(Duration::from_millis(500)).await;
