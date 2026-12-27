@@ -327,7 +327,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
-**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (192 MiB) for [staff previews](#previews), plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1200m` fits that; several large ones at the same moment need more. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus 2 × `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (384 MiB) for [staff previews](#previews), which keep two copies of a picture while they decode it and one of a video, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1200m` fits that while the previews are of videos or of pictures well below the limit; two pictures near the limit previewed at the same moment as all the rest need 1376 MiB, as do several large files at once. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -576,9 +576,9 @@ docker compose up -d --build
 
 Natively: replace the binary, run `0x0 migrate`, restart the server and the workers, and install `bubblewrap` and `ffmpeg` on the server if it should make [previews](#previews).
 
-- **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads wait while the indexes are built. Upgrade at a quiet time and avoid staff actions until it is done; if `migrate` or a staff action fails during the upgrade, run it again.
+- **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads wait while the indexes are built. Upgrade at a quiet time and avoid staff actions until it is done; if `migrate` or a staff action fails during the upgrade, run it again. An upload can fail once too, from a lock conflict with the migration; sending it again works.
 - Do not leave a v0.6.1 server or worker running next to v0.7 for longer than the upgrade: it does not remove a [reviewed](#reviewed-files) mark when it blocks a file.
-- Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1200m`; if `.env` sets it, raise it by 192 MiB. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
+- Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1200m`; if `.env` sets it, raise it by 192 MiB, or by 384 MiB if staff preview pictures near `SCAN_NSFW_MAX_BYTES`. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
 - Add `proxy_read_timeout 660s;` to the [staff host of your proxy](#host-separation-tls-and-proxy-trust).
 - `0x0 staff tui` needs a v0.7 server. Older `0x0 staff` commands keep working.
 
@@ -740,7 +740,7 @@ Run it on your own machine, or on any host that can reach the staff origin, over
 | --- | --- |
 | Everywhere | `/` finds a file from its public link or `<id><ext>`, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
 | Lists | arrows move, `PageDown` loads more, `Enter` opens, `Space` selects (at most 100), `a` acts on the selection or the current row |
-| A file | `a` acts, `v` previews, `Left`/`Right` change the picture, arrows scroll, `b` blocks the uploader's address, `p` retries a purge (Admin) |
+| A file | `a` acts, `v` previews, `Left`/`Right` change the picture, arrows scroll, `PageDown` also loads further links and history, `b` blocks the uploader's address, `p` retries a purge (Admin) |
 | Networks | `n` blocks a network, `d` removes a block, `Enter` shows its links, `a` acts on all of them |
 | Accounts | `n` new, `e` enable or disable, `o` change role, `p` set a password |
 | Tokens | `n` issue, `d` revoke |
@@ -759,14 +759,16 @@ A pasted link or password goes into the field that is open, or nowhere: pasted l
 
 `v` shows a file. It never opens by itself, and each preview is written to the audit log before anything is shown. The server never sends the original bytes:
 
-- **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 384 × 384 pixels, several for an animation, on white and on black for a transparent one.
-- **MP4 and WebM:** up to `preview_pictures` pictures with their times, spread over the moments that the NSFW check flagged, or over the video. When the time runs out, those made so far are shown and marked as incomplete.
+- **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 384 × 384 pixels, several for an animation (the moments that the NSFW check flagged, if any), on white and on black for a transparent one.
+- **MP4 and WebM:** up to `preview_pictures` pictures with their times, spread over the moments that the NSFW check flagged, or over the video. When the time runs out, those made so far are shown, possibly none, and marked as incomplete.
 - **Text, including Markdown, CSV, source code, SVG and HTML:** the first `preview_text_bytes` as plain text, never rendered.
 - **Anything else** has no preview, and the screen says why.
 
 The terminal draws pictures with coloured half blocks, so they are coarse: enough to recognise the subject, not details. Without true colour it uses 256 colours, and with `NO_COLOR` grey characters. There is no sound, no playback and no download of the file.
 
 Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address.
+
+`preview_seconds` limits the taking of the pictures. With a sidecar it includes waiting for a slot there and copying the file to it, so moments late in very long videos may be missing, and the preview is then marked incomplete. It does not follow `SCAN_NSFW_DECODE_SECONDS`: if you raise that so that longer videos are checked, raise both.
 
 With Compose, previews are made in the `previews` sidecar, apart from uploads and the NSFW check. A native server makes them itself with `bubblewrap` and `ffmpeg` (Debian packages `bubblewrap` and `ffmpeg`), in `STORAGE_SCRATCH`; no extra service is needed. They work with `SCAN_NSFW=off`.
 
@@ -777,6 +779,8 @@ A file that cannot be checked would stay in the "not checked" list for ever. The
 #### Status screen
 
 The status screen reloads by itself every `status_seconds`. It shows the settings of the server that answered and the policy stored in the database. Settings that only the worker or Compose knows, such as `MAINTENANCE_EXPIRED_LINK_DAYS` and memory limits, are not shown, and neither are secrets or addresses of the database and storage. A part that cannot be read shows as unknown.
+
+In `GET /api/v1/status`, `healthy` is `null` when the malware or NSFW counts could not be read, and so is that part. Beside `true` or `false`, `"nsfw": null` means that the NSFW check is off, and `"malware": null` that no scan policy is stored, which counts as unhealthy.
 
 ### Using the CLI
 
@@ -793,6 +797,8 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff file list
 0x0 staff file find https://files.example/<id><ext>  # or just <id><ext>
 0x0 staff file inspect <subject>
+0x0 staff file history <subject>                # the file, its links and restrictions
+0x0 staff status                                # health, coverage, jobs, settings
 0x0 staff file list --flagged                   # scored over the NSFW threshold
 0x0 staff file list --recheck                   # malware blocks with no stored copy
 0x0 staff file list --unchecked                 # stored files that could not be checked
@@ -887,6 +893,9 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
 - There is no web dashboard yet; it comes with v0.7.1.
+- An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
+- An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
+- Network bulk previews cover at most 100 links at a time.
 - Files are searched by exact link only, not by name or uploader address.
 - [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.

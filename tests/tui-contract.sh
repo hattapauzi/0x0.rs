@@ -553,7 +553,7 @@ audits="SELECT count(*) FROM fhost.staff_audit WHERE action = 'content_preview'"
 before=$(sql "$audits")
 k r
 expect "Restrictions:"
-expect "content_quarantine" # its history
+expect "file quarantined" # its history
 k v
 expect "1/1  0 ms  384x384"
 screen | grep -qE '▀|▄|█' || fail "no picture of the blocked file"
@@ -731,13 +731,13 @@ expect "Session expired"
 screen | grep -qE 'hold-me|Confirm quarantine' && fail "file data stayed on the screen"
 [[ $(sql "$restrictions") == "$before" ]] || fail "a disabled account applied an action"
 expect_status 200 "${url[hold-me]}"
-paste "$mod_password"
+paste "$mod_password" -p # bracketed, as a password manager's paste
 k Enter
 # Refused while disabled: the dialog stays, with the refusal in it.
 expect "Authentication failed"
 expect_sessions 0
 cli -- account update "$mod_id" --enabled true
-paste "$mod_password"
+paste "$mod_password" -p
 k Enter
 gone "Session expired"
 expect "hold-me.txt"
