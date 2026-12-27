@@ -1,3 +1,14 @@
+# The dashboard's static files. Node.js stays in this stage.
+FROM node:24.24.0-bookworm-slim AS dashboard
+
+WORKDIR /app/dashboard
+
+COPY dashboard/package.json dashboard/package-lock.json dashboard/.npmrc ./
+RUN npm ci --ignore-scripts
+
+COPY dashboard ./
+RUN npm run build
+
 FROM rust:1.95.0-bookworm AS builder
 
 WORKDIR /app
@@ -7,6 +18,10 @@ COPY src ./src
 COPY templates ./templates
 COPY assets ./assets
 COPY migrations ./migrations
+COPY --from=dashboard /app/dashboard/dist ./dashboard/dist
+
+# A released program must not lack its dashboard.
+ENV ZERO_HOST_REQUIRE_DASHBOARD=1
 
 RUN cargo build --locked --release
 

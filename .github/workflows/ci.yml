@@ -113,12 +113,41 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/public-contract.sh
 
+      # Every step above ran without the dashboard's pages: a plain build needs no Node.js.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+
+      - name: Require the dashboard before it is built (expected to fail)
+        run: |
+          set -euo pipefail
+          if ZERO_HOST_REQUIRE_DASHBOARD=1 cargo build --locked >"$RUNNER_TEMP/no-pages.log" 2>&1; then
+            cat "$RUNNER_TEMP/no-pages.log"
+            exit 1
+          fi
+          if ! grep -Fq 'dashboard/dist is incomplete' "$RUNNER_TEMP/no-pages.log"; then
+            cat "$RUNNER_TEMP/no-pages.log"
+            exit 1
+          fi
+
+      - name: Check and build the dashboard
+        working-directory: dashboard
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+
+      - name: Build the program with the dashboard
+        run: ZERO_HOST_REQUIRE_DASHBOARD=1 cargo build --locked
+
       - name: Run Playwright browser suite
         env:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: |
           set -euo pipefail
-          command -v node npm >/dev/null
+          command -v node npm psql openssl >/dev/null
           npm ci --prefix tests/browser
           npx --prefix tests/browser playwright install --with-deps chromium
           npm test --prefix tests/browser
@@ -145,6 +174,31 @@ jobs:
           sha_lic=$(awk -F'`' '/^- `LICENSE`:/{print $4}' assets/vendor/mermaid/PROVENANCE.md)
           test -n "$sha_js" && test -n "$sha_lic"
           printf '%s  assets/vendor/mermaid/mermaid.min.js\n%s  assets/vendor/mermaid/LICENSE\n' "$sha_js" "$sha_lic" | sha256sum -c -
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+
+      - name: Check the licences of the npm packages
+        run: node dashboard/check-licenses.mjs dashboard/package-lock.json tests/browser/package-lock.json
+
+      - name: Verify negative npm license rejection
+        run: |
+          set -eu
+          scratch=$(mktemp -d)
+          trap 'rm -f "$scratch/lock.json" "$scratch/result"; rmdir "$scratch"' EXIT
+          printf '{"packages":{"node_modules/shipped-mpl":{"license":"MPL-2.0"},"node_modules/tool-gpl":{"license":"GPL-3.0-only","dev":true},"node_modules/unlicensed":{"dev":true}}}' > "$scratch/lock.json"
+          if node dashboard/check-licenses.mjs "$scratch/lock.json" >"$scratch/result" 2>&1; then
+            cat "$scratch/result"
+            exit 1
+          fi
+          for want in 'shipped-mpl: MPL-2.0 is not allowed' 'tool-gpl: GPL-3.0-only is not allowed' 'unlicensed: no licence'; do
+            if ! grep -Fq "$want" "$scratch/result"; then
+              cat "$scratch/result"
+              exit 1
+            fi
+          done
 
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.22.3 --locked

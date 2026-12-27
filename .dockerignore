@@ -10,3 +10,7 @@
 !assets/**
 !migrations/
 !migrations/**
+!dashboard/
+!dashboard/**
+dashboard/node_modules
+dashboard/dist
