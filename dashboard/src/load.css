@@ -1,0 +1,14 @@
+.failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border-left: 5px solid var(--bad);
+}
+
+.failed p {
+  margin: 0;
+}

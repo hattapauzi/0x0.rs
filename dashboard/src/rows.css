@@ -1,0 +1,48 @@
+.rows {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  background: var(--panel);
+}
+
+.rows li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* The first part takes the room left, so the buttons stand at the end of the row. */
+.rows li > :first-child {
+  flex: 1;
+  min-width: 180px;
+}
+
+.soft {
+  color: var(--soft);
+}
+
+.secret code {
+  display: block;
+  padding: 10px;
+  border: 1px solid var(--soft);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.panel select {
+  width: 100%;
+  min-height: 44px;
+  font-size: 16px;
+  color: var(--ink);
+  background: var(--panel);
+}
+
+.rows a.btn {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+}
