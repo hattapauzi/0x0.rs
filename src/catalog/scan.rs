@@ -421,9 +421,14 @@ impl Catalog {
             let _ = self.release_scan_lease(staged.digest, token).await;
             return Some(Err(ScanGate::Unavailable));
         } else {
+            let stopped = async {
+                if scan_stop.wait_for(|&stopping| stopping).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
             let outcome = tokio::select! {
                 verdict = verdict_of(scan) => Some(verdict),
-                _ = scan_stop.wait_for(|&stopping| stopping) => None,
+                () = stopped => None,
             };
             match outcome {
                 Some(verdict) => verdict,

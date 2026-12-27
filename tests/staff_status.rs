@@ -962,6 +962,18 @@ async fn exhaustive_settings_classification(pool: PgPool) {
         "ACCESS_STATUS_SECONDS",
         "ACCESS_PREVIEW_SOCKET",
         "MAINTENANCE_EXPIRED_LINK_DAYS",
+        "FETCH_ENABLED",
+        "FETCH_MAX_BYTES",
+        "FETCH_SECONDS",
+        "FETCH_CONNECT_SECONDS",
+        "FETCH_IDLE_SECONDS",
+        "FETCH_REDIRECTS",
+        "FETCH_PORTS",
+        "FETCH_DENY_NETWORKS",
+        "FETCH_STARTS_PER_HOUR",
+        "FETCH_BYTES_PER_HOUR",
+        "FETCHES_PER_TOKEN",
+        "FETCHES_GLOBAL",
     ];
     for name in all_known {
         assert!(

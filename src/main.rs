@@ -773,6 +773,7 @@ fn read_password_stdin() -> Result<Secret, &'static str> {
 
 async fn run_serve(settings: Settings) -> Result<(), &'static str> {
     let status_settings = settings.server_status_settings();
+    let limit_config = settings.limit_config();
     let status_sockets = StatusSockets {
         media: settings.media_sandbox_socket.clone(),
         frames: settings.scan_nsfw_frames_socket.clone(),
@@ -794,7 +795,7 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         settings.public.max_bytes,
         settings.public.scratch_dir().to_path_buf(),
     ));
-    let limiter = Limiter::new(pool.clone(), settings.access.limit_config());
+    let limiter = Limiter::new(pool.clone(), limit_config);
     let staff = Staff::new(pool.clone());
     let scanner = settings
         .scan_clamd_socket
@@ -808,6 +809,8 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         csv_cache: Arc::new(CsvCache::new(settings.public.scratch_dir().to_path_buf())),
         settings: Arc::new(settings.public),
         access: Arc::new(settings.access),
+        fetch: Arc::new(settings.fetch),
+        staff: staff.clone(),
         media_config,
         poster_cache: media::PosterCache::default(),
         limiter,
@@ -817,6 +820,8 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         server_drain: settings.server_drain,
         scan_wait: settings.scan_wait,
         shutdown: http::ShutdownTracker::default(),
+        #[cfg(test)]
+        test_fetcher: None,
     };
     http::serve(
         settings.public_bind,

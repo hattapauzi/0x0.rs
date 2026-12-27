@@ -2,19 +2,25 @@ use std::{net::IpAddr, time::Duration};
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use tokio::time::Instant;
+use uuid::Uuid;
 use zero_host::{
     catalog::{
         ByteClass, Error as CatalogError, InspectError, ScanGate, ScoreGate, Staged, UploadContext,
-        nsfw,
+        nsfw, verified_lease_ms,
+    },
+    fetch::{
+        FetchError, FetchOptions, fetch_to_catalog,
+        policy::{DestinationPolicy, parse_initial_url},
     },
     limits::{Class, LimitError, Permit, RateKey},
     media,
     names::{NameError, canonicalize},
     scan::Scanner,
+    staff::{StaffError, TOKEN_PREFIX},
     storage::Scratch,
 };
 
@@ -35,21 +41,46 @@ const PERMIT_RENEWAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadError {
     BadRequest,
+    UrlField,
+    Unauthorized,
     Restricted,
     Timeout,
     TooLarge,
     UnsupportedMedia,
     Empty,
     Unscannable,
+    UrlNotAllowed,
+    BadGateway,
+    GatewayTimeout,
     RateLimited(u32),
     Saturated(u32),
     Unavailable,
 }
 
 impl UploadError {
+    fn outcome_label(self) -> &'static str {
+        match self {
+            Self::BadRequest | Self::UrlField => "bad_request",
+            Self::Unauthorized => "unauthorized",
+            Self::Restricted => "restricted",
+            Self::Timeout => "timeout",
+            Self::TooLarge => "too_large",
+            Self::UnsupportedMedia => "unsupported_media",
+            Self::Empty => "empty",
+            Self::Unscannable => "unscannable",
+            Self::UrlNotAllowed => "url_not_allowed",
+            Self::BadGateway => "bad_gateway",
+            Self::GatewayTimeout => "gateway_timeout",
+            Self::RateLimited(_) => "rate_limited",
+            Self::Saturated(_) => "saturated",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
     fn into_public(self) -> PublicError {
         match self {
-            Self::BadRequest => PublicError::BadRequest("bad request"),
+            Self::BadRequest | Self::UrlField => PublicError::BadRequest("bad request"),
+            Self::Unauthorized => PublicError::Unauthorized("unauthorized"),
             Self::Restricted => PublicError::Restricted,
             Self::Timeout => PublicError::RequestTimeout("request timeout"),
             Self::TooLarge => PublicError::PayloadTooLarge("payload too large"),
@@ -58,6 +89,9 @@ impl UploadError {
             Self::Unscannable => {
                 PublicError::UnprocessableEntity("file exceeds the malware scan limits")
             }
+            Self::UrlNotAllowed => PublicError::UnprocessableEntity("URL not allowed"),
+            Self::BadGateway => PublicError::BadGateway("bad gateway"),
+            Self::GatewayTimeout => PublicError::GatewayTimeout("gateway timeout"),
             Self::RateLimited(retry_after) => {
                 PublicError::RateLimited("too many requests", retry_after)
             }
@@ -173,6 +207,51 @@ async fn check(
     })
 }
 
+fn extract_fetch_bearer(headers: &HeaderMap) -> Result<Option<String>, UploadError> {
+    let mut found: Option<String> = None;
+    for value in headers.get_all(header::AUTHORIZATION) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        let Some((scheme, token)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            continue;
+        }
+        let token = token.trim_start();
+        if token.starts_with(TOKEN_PREFIX) {
+            if found.is_some() {
+                return Err(UploadError::BadRequest);
+            }
+            found = Some(token.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+async fn verify_fetch_token(state: &PublicState, bearer: &str) -> Result<Uuid, UploadError> {
+    state.staff.verify_fetch(bearer).await.map_err(|err| match err {
+        StaffError::Unavailable => UploadError::Unavailable,
+        _ => UploadError::Unauthorized,
+    })
+}
+
+fn map_fetch_error(err: FetchError) -> UploadError {
+    match err {
+        FetchError::BadUrl => UploadError::BadRequest,
+        FetchError::UrlNotAllowed => UploadError::UrlNotAllowed,
+        FetchError::BadGateway => UploadError::BadGateway,
+        FetchError::GatewayTimeout => UploadError::GatewayTimeout,
+        FetchError::TooLarge => UploadError::TooLarge,
+        FetchError::Empty => UploadError::Empty,
+        FetchError::Limit(e) => map_limit_error(e),
+        FetchError::Restricted => UploadError::Restricted,
+        FetchError::Unavailable => UploadError::Unavailable,
+    }
+}
+
 async fn handle_upload(state: PublicState, request: Request) -> Result<Response, UploadError> {
     if state.shutdown.is_stopping() {
         return Err(UploadError::Unavailable);
@@ -192,6 +271,12 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
             CatalogError::Restricted => UploadError::Restricted,
             _ => UploadError::Unavailable,
         })?;
+
+    if state.fetch.enabled
+        && let Some(bearer) = extract_fetch_bearer(request.headers())?
+    {
+        return handle_url_upload(&state, request, ip, &bearer).await;
+    }
 
     let boundary = multipart::parse_boundary(request.headers())?;
 
@@ -218,14 +303,131 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
 
     let upload_guard = state.shutdown.begin_upload();
     let keep_alive = permit.keep_alive();
-    let result = run_upload(&state, request, &boundary, ip, &key, &mut permit).await;
+    let result = run_file_upload(&state, request, &boundary, ip, &key, &mut permit).await;
     drop(keep_alive);
     let _ = permit.release().await;
     drop(upload_guard);
+    match result {
+        Err(UploadError::UrlField) if state.fetch.enabled => Err(UploadError::Unauthorized),
+        Err(UploadError::UrlField) => Err(UploadError::BadRequest),
+        other => other,
+    }
+}
+
+async fn handle_url_upload(
+    state: &PublicState,
+    request: Request,
+    ip: IpAddr,
+    bearer: &str,
+) -> Result<Response, UploadError> {
+    let token_id = verify_fetch_token(state, bearer).await?;
+    let boundary = multipart::parse_boundary(request.headers())?;
+    if let Some(len) = request.headers().get(header::CONTENT_LENGTH) {
+        let text = len.to_str().map_err(|_| UploadError::BadRequest)?;
+        let declared: u64 = text.trim().parse().map_err(|_| UploadError::BadRequest)?;
+        if declared > multipart::MAX_URL_FIELD_BYTES + multipart::MAX_FRAMING_BYTES {
+            return Err(UploadError::BadRequest);
+        }
+    }
+
+    let limits = multipart::MultipartLimits::for_state(state);
+    let raw_url = multipart::receive_url(request.into_body(), &boundary, limits).await?;
+    if parse_initial_url(&raw_url).is_err() {
+        return Err(UploadError::BadRequest);
+    }
+
+    let key = RateKey::token(token_id);
+    let mut permit = state
+        .limiter
+        .reserve(key.clone(), Class::Fetch)
+        .await
+        .map_err(map_limit_error)?;
+
+    let upload_guard = state.shutdown.begin_upload();
+    let keep_alive = permit.keep_alive();
+    let result = run_url_upload(state, &raw_url, bearer, token_id, ip, &key, &mut permit).await;
+    drop(keep_alive);
+    let _ = permit.release().await;
+    drop(upload_guard);
+
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(err) => err.outcome_label(),
+    };
+    tracing::info!(%token_id, outcome, "url upload");
     result
 }
 
-async fn run_upload(
+async fn run_url_upload(
+    state: &PublicState,
+    raw_url: &str,
+    bearer: &str,
+    _token_id: Uuid,
+    ip: IpAddr,
+    key: &RateKey,
+    permit: &mut Permit,
+) -> Result<Response, UploadError> {
+    let scanner = required_scanner(state).await?;
+
+    #[cfg(test)]
+    let (staged, raw_filename) = if let Some(hook) = &state.test_fetcher {
+        let taken = std::mem::replace(
+            permit,
+            state
+                .limiter
+                .reserve(RateKey::token(Uuid::new_v4()), Class::Fetch)
+                .await
+                .map_err(map_limit_error)?,
+        );
+        let (returned, res) = hook(raw_url.to_owned(), state.catalog.clone(), taken).await;
+        let dummy = std::mem::replace(permit, returned);
+        let _ = dummy.release().await;
+        res.map_err(map_fetch_error)?
+    } else {
+        fetch_real(state, raw_url, permit).await?
+    };
+
+    #[cfg(not(test))]
+    let (staged, raw_filename) = fetch_real(state, raw_url, permit).await?;
+
+    finish_staged_upload(
+        state,
+        scanner,
+        staged,
+        raw_filename,
+        ip,
+        key,
+        permit,
+        Some(bearer),
+    )
+    .await
+}
+
+async fn fetch_real(
+    state: &PublicState,
+    raw_url: &str,
+    permit: &mut Permit,
+) -> Result<(Staged, Option<Vec<u8>>), UploadError> {
+    let options = FetchOptions {
+        max_bytes: state.fetch.max_bytes,
+        total_timeout: state.fetch.total_timeout(),
+        connect_timeout: state.fetch.connect_timeout(),
+        idle_timeout: state.fetch.idle_timeout(),
+        max_redirects: state.fetch.redirects,
+        verified_lease_ms: verified_lease_ms(state.scan_wait),
+        policy: DestinationPolicy::new(
+            state.fetch.ports.clone(),
+            state.fetch.deny_networks.clone(),
+            &state.settings.origin,
+            state.access.staff_origin.as_deref(),
+        ),
+    };
+    fetch_to_catalog(raw_url, &options, &state.catalog, permit)
+        .await
+        .map_err(map_fetch_error)
+}
+
+async fn run_file_upload(
     state: &PublicState,
     request: Request,
     boundary: &str,
@@ -238,6 +440,20 @@ async fn run_upload(
 
     let (staged, raw_filename) =
         multipart::receive(request.into_body(), boundary, state, Some(permit)).await?;
+    finish_staged_upload(state, scanner, staged, raw_filename, ip, key, permit, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_staged_upload(
+    state: &PublicState,
+    scanner: Option<&Scanner>,
+    staged: Staged,
+    raw_filename: Option<Vec<u8>>,
+    ip: IpAddr,
+    key: &RateKey,
+    permit: &mut Permit,
+    fetch_bearer: Option<&str>,
+) -> Result<Response, UploadError> {
     let received = Instant::now();
 
     let mut facts = state
@@ -306,10 +522,17 @@ async fn run_upload(
         validation?;
     }
 
+    if let Some(bearer) = fetch_bearer {
+        verify_fetch_token(state, bearer).await?;
+    }
+
     let context = UploadContext::new(ip, state.access.attribution_days);
     let media = nsfw::is_media(&facts.class, name.extension());
     let mut rechecks = 0;
     let published = loop {
+        if let Some(bearer) = fetch_bearer {
+            verify_fetch_token(state, bearer).await?;
+        }
         let before = state.catalog.nsfw_policy().await.ok().flatten();
         let published = state.catalog.publish_upload(
             &staged,

@@ -19,9 +19,11 @@ use zero_host::{
 };
 
 mod access;
+mod fetch;
 mod public;
 
 pub use access::{AccessSettings, PreviewSettings};
+pub use fetch::FetchSettings;
 pub use public::PublicSettings;
 #[cfg(test)]
 pub use public::StorageSettings;
@@ -137,6 +139,30 @@ pub struct Cli {
     access_status_seconds: Option<u32>,
     #[arg(long, global = true)]
     maintenance_expired_link_days: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_enabled: Option<bool>,
+    #[arg(long, global = true)]
+    fetch_max_bytes: Option<u64>,
+    #[arg(long, global = true)]
+    fetch_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_connect_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_idle_seconds: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_redirects: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_ports: Option<String>,
+    #[arg(long, global = true)]
+    fetch_deny_networks: Option<String>,
+    #[arg(long, global = true)]
+    fetch_starts_per_hour: Option<u32>,
+    #[arg(long, global = true)]
+    fetch_bytes_per_hour: Option<u64>,
+    #[arg(long, global = true)]
+    fetches_per_token: Option<u32>,
+    #[arg(long, global = true)]
+    fetches_global: Option<u32>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -556,6 +582,7 @@ pub struct Settings {
     pub database_max_connections: u32,
     pub public: PublicSettings,
     pub access: AccessSettings,
+    pub fetch: FetchSettings,
     pub media_sandbox_socket: Option<PathBuf>,
     pub scan_clamd_socket: Option<PathBuf>,
     pub scan_max_bytes: u64,
@@ -633,7 +660,25 @@ impl Settings {
             scan_nsfw_decode_seconds: self.scan_nsfw_decode.as_secs(),
             scan_nsfw_decoders: self.scan_nsfw_decoders,
             scan_nsfw_uploads: self.scan_nsfw_uploads,
+            fetch_enabled: self.fetch.enabled,
+            fetch_max_bytes: self.fetch.max_bytes,
+            fetch_seconds: self.fetch.seconds,
+            fetch_connect_seconds: self.fetch.connect_seconds,
+            fetch_idle_seconds: self.fetch.idle_seconds,
+            fetch_redirects: self.fetch.redirects,
+            fetch_ports: self.fetch.ports_display(),
+            fetch_deny_networks_count: self.fetch.deny_networks.len(),
+            fetch_starts_per_hour: self.fetch.starts_per_hour,
+            fetch_bytes_per_hour: self.fetch.bytes_per_hour,
+            fetches_per_token: self.fetch.per_token,
+            fetches_global: self.fetch.global,
         }
+    }
+
+    pub fn limit_config(&self) -> zero_host::limits::LimitConfig {
+        let mut cfg = self.access.limit_config();
+        self.fetch.apply_to_limit_config(&mut cfg);
+        cfg
     }
 }
 
@@ -668,6 +713,7 @@ struct FileConfig {
     storage: public::StorageFileConfig,
     media: MediaFileConfig,
     access: access::AccessFileConfig,
+    fetch: fetch::FetchFileConfig,
     scan: ScanFileConfig,
     maintenance: MaintenanceFileConfig,
 }
@@ -727,7 +773,7 @@ impl Settings {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str::<FileConfig>(&text).map_err(|_| {
                 ConfigError(
-                    "config: use valid TOML with only [server], [database], [public], [storage], [media], [access], [scan], and [maintenance] fields",
+                    "config: use valid TOML with only [server], [database], [public], [storage], [media], [access], [fetch], [scan], and [maintenance] fields",
                 )
             }),
             Err(err) if err.kind() == io::ErrorKind::NotFound && cli.config.is_none() => {
@@ -906,6 +952,7 @@ impl Settings {
         let public = public::load_public(cli, file.public, file.storage, &lookup)?;
         let access =
             access::load_access(cli, file.access, &lookup, &public.origin, public.max_bytes)?;
+        let fetch = fetch::load_fetch(cli, file.fetch, &lookup, public.max_bytes)?;
         let media_sandbox_socket = cli
             .media_sandbox_socket
             .clone()
@@ -974,6 +1021,7 @@ impl Settings {
             database_max_connections,
             public,
             access,
+            fetch,
             media_sandbox_socket,
             scan_clamd_socket,
             scan_max_bytes,
@@ -1997,6 +2045,109 @@ mod tests {
                 "should reject non-loopback HTTP {remote_http}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_settings_precedence_bounds_and_disabled_cross_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let defaults = load(&path, &["check"], fixture_database).unwrap();
+        assert!(!defaults.fetch.enabled);
+        assert_eq!(defaults.fetch.max_bytes, defaults.public.max_bytes);
+        assert_eq!(defaults.fetch.seconds, 300);
+        assert_eq!(defaults.fetch.connect_seconds, 10);
+        assert_eq!(defaults.fetch.idle_seconds, 30);
+        assert_eq!(defaults.fetch.redirects, 3);
+        assert_eq!(defaults.fetch.ports, vec![80, 443]);
+        assert!(defaults.fetch.deny_networks.is_empty());
+        assert_eq!(defaults.fetch.starts_per_hour, 60);
+        assert_eq!(defaults.fetch.bytes_per_hour, 2 * 1024 * 1024 * 1024);
+        assert_eq!(defaults.fetch.per_token, 4);
+        assert_eq!(defaults.fetch.global, 16);
+
+        // Unchanged .env with large PUBLIC_MAX_BYTES (> default 2 GiB fetch hourly budget) starts
+        // cleanly when FETCH_ENABLED=false, and fails cross-check when FETCH_ENABLED=true.
+        let large_bytes = "3221225472";
+        assert!(
+            load(&path, &["check"], |key| match key {
+                "PUBLIC_MAX_BYTES" => Some(large_bytes.into()),
+                "ACCESS_UPLOAD_BYTES_PER_HOUR" => Some(large_bytes.into()),
+                _ => fixture_database(key),
+            })
+            .is_ok()
+        );
+        assert!(
+            load(&path, &["check"], |key| match key {
+                "PUBLIC_MAX_BYTES" => Some(large_bytes.into()),
+                "ACCESS_UPLOAD_BYTES_PER_HOUR" => Some(large_bytes.into()),
+                "FETCH_ENABLED" => Some("true".into()),
+                _ => fixture_database(key),
+            })
+            .is_err()
+        );
+        assert!(
+            load(&path, &["check"], |key| match key {
+                "PUBLIC_MAX_BYTES" => Some(large_bytes.into()),
+                "ACCESS_UPLOAD_BYTES_PER_HOUR" => Some(large_bytes.into()),
+                "FETCH_ENABLED" => Some("true".into()),
+                "FETCH_MAX_BYTES" => Some("1048576".into()),
+                _ => fixture_database(key),
+            })
+            .is_ok()
+        );
+
+        let deny_65 = (1..=65)
+            .map(|_| "198.51.100.0/24")
+            .collect::<Vec<_>>()
+            .join(",");
+        let ports_17 = (1..=17)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for (key, bad) in [
+            ("FETCH_ENABLED", "yes"),
+            ("FETCH_MAX_BYTES", "0"),
+            ("FETCH_SECONDS", "9"),
+            ("FETCH_SECONDS", "3601"),
+            ("FETCH_CONNECT_SECONDS", "0"),
+            ("FETCH_CONNECT_SECONDS", "61"),
+            ("FETCH_IDLE_SECONDS", "4"),
+            ("FETCH_IDLE_SECONDS", "601"),
+            ("FETCH_REDIRECTS", "6"),
+            ("FETCH_PORTS", ""),
+            ("FETCH_PORTS", "0"),
+            ("FETCH_PORTS", "80,80"),
+            ("FETCH_PORTS", &ports_17),
+            ("FETCH_DENY_NETWORKS", "10.0.0.1/8"),
+            ("FETCH_DENY_NETWORKS", &deny_65),
+            ("FETCH_STARTS_PER_HOUR", "0"),
+            ("FETCH_BYTES_PER_HOUR", "0"),
+            ("FETCHES_PER_TOKEN", "0"),
+            ("FETCHES_GLOBAL", "0"),
+        ] {
+            assert!(
+                load(&path, &["check"], |k| {
+                    if k == key {
+                        Some(bad.into())
+                    } else {
+                        fixture_database(k)
+                    }
+                })
+                .is_err(),
+                "{key}={bad}"
+            );
+        }
+
+        // Redaction of deny_networks in Debug.
+        let with_deny = load(&path, &["check"], |key| match key {
+            "FETCH_DENY_NETWORKS" => Some("198.51.100.0/24, 2001:db8::/32".into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        let dbg = format!("{:?}", with_deny.fetch);
+        assert!(!dbg.contains("198.51.100"), "{dbg}");
+        assert!(dbg.contains("deny_networks_count: 2"), "{dbg}");
     }
 
     #[test]

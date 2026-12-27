@@ -17,6 +17,7 @@ pub enum Surface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicError {
     BadRequest(&'static str),
+    Unauthorized(&'static str),
     RequestTimeout(&'static str),
     PayloadTooLarge(&'static str),
     UriTooLong,
@@ -24,6 +25,8 @@ pub enum PublicError {
     UnprocessableEntity(&'static str),
     RateLimited(&'static str, u32),
     Unavailable(&'static str, u32),
+    BadGateway(&'static str),
+    GatewayTimeout(&'static str),
     NotFound,
     Restricted,
     RangeNotSatisfiable {
@@ -50,6 +53,7 @@ impl PublicError {
     pub fn response(self, accept: Option<&HeaderValue>, surface: Surface) -> Response {
         let (status, reason, message) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad Request", msg),
+            Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "Unauthorized", msg),
             Self::RequestTimeout(msg) => (StatusCode::REQUEST_TIMEOUT, "Request Timeout", msg),
             Self::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large", msg),
             Self::UriTooLong => (
@@ -71,6 +75,8 @@ impl PublicError {
             Self::Unavailable(msg, _) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable", msg)
             }
+            Self::BadGateway(msg) => (StatusCode::BAD_GATEWAY, "Bad Gateway", msg),
+            Self::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout", msg),
             Self::NotFound => (StatusCode::NOT_FOUND, "Not Found", "not found"),
             Self::Restricted => (
                 StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,

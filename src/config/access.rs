@@ -361,8 +361,10 @@ pub(super) fn load_access(
         .clone()
         .or_else(|| lookup("ACCESS_TRUSTED_PROXIES"));
     let proxies = match (raw_proxies, file.trusted_proxies) {
-        (Some(raw), _) => parse_proxies(raw.split(','))?,
-        (None, Some(entries)) => parse_proxies(entries.iter().map(String::as_str))?,
+        (Some(raw), _) => parse_networks(raw.split(','), PROXIES_GUIDANCE)?,
+        (None, Some(entries)) => {
+            parse_networks(entries.iter().map(String::as_str), PROXIES_GUIDANCE)?
+        }
         (None, None) => Vec::new(),
     };
     let staff_origin = cli
@@ -558,33 +560,39 @@ pub(super) fn number<T: FromStr>(
 }
 
 /// Parses a comma-separated list; a list that is entirely blank is empty.
-fn parse_proxies<'a>(entries: impl Iterator<Item = &'a str>) -> Result<Vec<IpNet>, ConfigError> {
+pub(super) fn parse_networks<'a>(
+    entries: impl Iterator<Item = &'a str>,
+    guidance: &'static str,
+) -> Result<Vec<IpNet>, ConfigError> {
     let entries: Vec<&str> = entries
         .map(|entry| entry.trim_matches([' ', '\t']))
         .collect();
     if entries.iter().all(|entry| entry.is_empty()) {
         return Ok(Vec::new());
     }
-    entries.into_iter().map(parse_proxy).collect()
+    entries
+        .into_iter()
+        .map(|entry| parse_network(entry, guidance))
+        .collect()
 }
 
-fn parse_proxy(entry: &str) -> Result<IpNet, ConfigError> {
+fn parse_network(entry: &str, guidance: &'static str) -> Result<IpNet, ConfigError> {
     let net = if entry.contains('/') {
-        IpNet::from_str(entry).map_err(|_| ConfigError(PROXIES_GUIDANCE))?
+        IpNet::from_str(entry).map_err(|_| ConfigError(guidance))?
     } else {
-        IpNet::from(IpAddr::from_str(entry).map_err(|_| ConfigError(PROXIES_GUIDANCE))?)
+        IpNet::from(IpAddr::from_str(entry).map_err(|_| ConfigError(guidance))?)
     };
     if net.trunc() != net {
-        return Err(ConfigError(PROXIES_GUIDANCE));
+        return Err(ConfigError(guidance));
     }
-    // Client addresses are normalized from IPv4-mapped form before trust checks.
+    // Normalize IPv4-mapped IPv6 ranges to their IPv4 form.
     if let IpNet::V6(v6) = net
         && v6.prefix_len() >= 96
         && let Some(v4) = v6.addr().to_ipv4_mapped()
     {
         return Ipv4Net::new(v4, v6.prefix_len() - 96)
             .map(IpNet::V4)
-            .map_err(|_| ConfigError(PROXIES_GUIDANCE));
+            .map_err(|_| ConfigError(guidance));
     }
     Ok(net)
 }
