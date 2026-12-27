@@ -67,7 +67,9 @@ Set these in `.env` (or the shell) with Compose, then run `docker compose up -d`
 | `PUBLIC_MIN_DAYS` | `30` | `dynamic` only. Days for a file of the largest size; 1 or more, not above `PUBLIC_MAX_DAYS`. |
 | `PUBLIC_MAX_DAYS` | `365` | `dynamic` only. Days the smallest files get close to. Up to about 95 million. |
 | `PUBLIC_FIXED_DAYS` | none | `fixed` only, and required there. 1 to about 95 million. |
-| `PUBLIC_UI` | `true` | `true` or `false`. With `false`, `/` answers plain text to browsers too. |
+| `PUBLIC_UI` | `false` | `true` or `false`. When `true`, `/` serves the browser HTML upload form; when `false`, `/` answers plain text to browsers too. |
+| `SERVER_DRAIN_SECONDS` | `120` | `10`–`3600` seconds to let active file/URL uploads finish on shutdown. Set `APP_STOP_GRACE` higher (`135s` default). |
+| `METRICS_TOKEN` / `METRICS_TOKEN_FILE` | none | 32–256 printable non-whitespace ASCII characters enabling `GET /metrics` on the admin port (set at most one). |
 | `DATABASE_MAX_CONNECTIONS` | `32` | 1 to 4096 database connections for each server, worker or scheduler. All processes together must stay below PostgreSQL's `max_connections`, 100 in the shipped `db`. |
 
 A day setting that does not belong to the mode, or a value set but empty, is refused at startup. A new retention applies to later uploads; existing links keep their expiry.
@@ -129,7 +131,7 @@ The scanner needs, on top of the rest of the stack:
 
 **The first start takes a while for uploads.** The signatures in the image are too old to be used, so FreshClam downloads new ones: about a minute on a fast connection, after the images are pulled. Until then **uploads answer `503`** with `Retry-After`; downloads work from the first second. Watch it with `docker compose logs -f clamav` and `docker compose ps` (`clamav` becomes `healthy` when `clamd` answers, which can be before the new signatures are loaded). If an upload still answers `503` after ten minutes, the log says why. A download that fails is tried again after 2 hours, and `docker compose restart clamav` tries it at once. A refusal by the mirror is different: after a `403` FreshClam downloads nothing for 24 hours, and after a `429` for the time the mirror names, or 4 hours. The cool-down is stored in the `clamav_db` volume, so a restart does not shorten it; after a restart the log names when it ends (`cool-down until after`).
 
-Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) are served **only** on the admin port and return `404` on the public port.
+Compose publishes only loopback ports on `127.0.0.1` (`PUBLIC_PORT` defaults to `8081`, `ADMIN_PORT` defaults to `8082`). PostgreSQL is not published to the host. Health endpoints (`/healthz`, `/readyz`) and `/metrics` (when `METRICS_TOKEN` or `METRICS_TOKEN_FILE` is set) are served **only** on the admin port and return `404` on the public port.
 
 ```bash
 curl -fsS http://127.0.0.1:8082/readyz
@@ -574,6 +576,13 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.7.1
+
+v0.8 requires no database migration; an upgrade from v0.7.1 starts with an unchanged `.env`.
+
+- **`PUBLIC_UI` now defaults to `false`**: browsers opening `/` receive plain-text instructions instead of the HTML upload form. Set `PUBLIC_UI=true` in `.env` (or config) if you want the HTML upload form enabled.
+- **Staff proxy & `/metrics`**: if you expose the staff port through the Nginx example below, add `location = /metrics { return 404; }` alongside `/healthz` and `/readyz`, and keep `proxy_read_timeout` high enough for fetching plus checks (`FETCH_SECONDS + SCAN_WAIT_SECONDS + 60`, `660s` with defaults when `FETCH_ENABLED=true`, or `SCAN_WAIT_SECONDS + 30` otherwise).
+
 ### Upgrading from v0.7
 
 v0.7.1 adds the [dashboard](#dashboard). There is no database migration and no new setting.
@@ -696,7 +705,8 @@ Named staff inspect and restrict uploads through a private API on the internal l
 - Give the staff origin its own hostname, never the public one, and reach it only over a private network or VPN.
 - Terminate TLS on a private reverse proxy in front of the admin port. Pass `Host` through unchanged (the API and the dashboard reject any other authority), set `X-Forwarded-For`, and list only that proxy's address in `trusted_proxies`. Listing a wider network lets clients inside it forge their address.
 - Never route the public hostname to the admin port.
-- Forward `/`, for the dashboard and the API, but not `/healthz` or `/readyz`: they have no host check. Containers and monitoring ask the admin port directly.
+- Forward `/`, for the dashboard and the API, but not `/healthz`, `/readyz` or `/metrics`: `/healthz` and `/readyz` have no host check, and Prometheus scrapes `/metrics` directly on the admin port.
+- Set `proxy_read_timeout` to at least `FETCH_SECONDS + SCAN_WAIT_SECONDS + 60` (`660s` by default) when URL uploads are enabled, or `SCAN_WAIT_SECONDS + 30` otherwise.
 - Keep the proxy's access log: the app does not record failed sign-ins, so this is where password guessing shows (`POST /api/v1/sessions` answered `401` or `429`).
 - The `log_format` below covers only the access log: nginx's error log still records full request lines, link IDs included.
 
@@ -719,6 +729,7 @@ server {
     }
     location = /healthz { return 404; }
     location = /readyz { return 404; }
+    location = /metrics { return 404; }
 }
 ```
 
@@ -930,7 +941,47 @@ Disabling an account, changing its role or password, or `token revoke` takes eff
 
 ### Limit defaults, rotation and restarts
 
-The defaults in the table under [access settings](#client-addresses-and-access-settings) are proposals; tune them to your deployment. Also fixed: 8-hour sessions, 24-hour rotation of the keys used to group clients for throttling, 64 concurrent uploads and 8 concurrent costly jobs across all replicas. Rate state lives in unlogged PostgreSQL tables shared by all replicas. Restarting a replica does not reset it, and a crashed replica's concurrency slots free up when their 60-second lease expires. A PostgreSQL crash (not a clean restart) empties these tables, so every budget starts over.
+The defaults in the table under [access settings](#client-addresses-and-access-settings) are proposals; tune them to your deployment. `ACCESS_UPLOADS_GLOBAL` (default 64), `ACCESS_COSTLY_JOBS_GLOBAL` (default 8), `FETCHES_PER_TOKEN` (default 4) and `FETCHES_GLOBAL` (default 16) are all configurable in `.env`. Fixed internals: 8-hour staff sessions and 24-hour rotation of the HMAC keys used to group clients for throttling. Rate state lives in unlogged PostgreSQL tables shared by all replicas. Restarting a replica does not reset it, and a crashed replica's concurrency slots free up when their 60-second lease expires. A PostgreSQL crash (not a clean restart) empties these tables, so every budget starts over.
+
+### Running several copies
+
+Multiple `app` replicas can share one PostgreSQL database (`DATABASE_URL`), one S3 bucket (`STORAGE_BACKEND=s3`) and the shared PostgreSQL rate/lease tables (`STORAGE_BACKEND=local` is single-host only).
+
+- Size `DATABASE_MAX_CONNECTIONS`, your S3 endpoint, and `clamd`'s `MaxThreads` (`20` in `packaging/clamav/clamd.conf`) for the combined concurrency of all replicas (`replicas * SCAN_UPLOADS`, default 4 per copy).
+- On `SIGTERM` or `SIGINT`, a copy stops accepting public connections and answers `503` on `/readyz` and on new staff API/dashboard requests with `Retry-After` (while `/healthz`, running staff requests, and `/metrics` with `zero_host_stopping 1` continue until the admin listener closes).
+- Ordinary public requests and downloads drain for up to 10 seconds; active file and URL uploads keep running for up to `SERVER_DRAIN_SECONDS` (default `120`, range `10`–`3600`, plus 1 second to flush finished upload replies). In Compose, keep `APP_STOP_GRACE` (`135s` by default) above `SERVER_DRAIN_SECONDS`. The process exits `0` only if zero active uploads were cut off.
+
+### Uploading from a URL
+
+`FETCH_ENABLED` is `false` by default. When set to `true`, holders of a `fetch`-scoped token (`0x0 staff token issue <label> --scope fetch`, or via the dashboard) can ask the server to download and host a public HTTP(S) URL:
+
+```bash
+curl -H 'Authorization: Bearer 0x0_<token>' -F 'url=https://example.org/report.pdf' https://files.example/
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `FETCH_ENABLED` | `false` | Enables `url` uploads with a `0x0_` Bearer token (`400` / ignored when `false`). |
+| `FETCH_MAX_BYTES` | `PUBLIC_MAX_BYTES` | Maximum remote payload bytes (`1` to `PUBLIC_MAX_BYTES`). |
+| `FETCH_SECONDS` | `300` | End-to-end fetch budget (`10`–`3600` seconds) from first DNS lookup to last byte. |
+| `FETCH_CONNECT_SECONDS` | `10` | Per-hop DNS + TCP/TLS connect timeout (`1`–`60` seconds). |
+| `FETCH_IDLE_SECONDS` | `30` | Maximum pause between received chunks (`5`–`600` seconds). |
+| `FETCH_REDIRECTS` | `3` | Maximum HTTP redirects followed (`0`–`5`; HTTPS-to-HTTP downgrades refused). |
+| `FETCH_PORTS` | `80,443` | Comma-separated allowed destination ports (up to 16). |
+| `FETCH_DENY_NETWORKS` | none | Comma-separated CIDR deny list (up to 64 ranges), hidden from `/api/v1/status` (only count shown). |
+| `FETCH_STARTS_PER_HOUR` | `60` | Per-token hourly fetch start budget. |
+| `FETCH_BYTES_PER_HOUR` | `2147483648` | Per-token hourly fetched byte budget (not below `FETCH_MAX_BYTES` when enabled). |
+| `FETCHES_PER_TOKEN` | `4` | Concurrent URL fetches per token across all replicas. |
+| `FETCHES_GLOBAL` | `16` | Total concurrent URL fetches across all replicas. |
+
+- **SSRF & egress protection:** every hop refuses private, loopback, link-local, CG-NAT, multicast, and reserved IANA IPv4/IPv6 ranges, IPv4-mapped/translated addresses, non-`2000::/3` IPv6, userinfo, non-HTTP(S) schemes, disallowed ports, own `PUBLIC_ORIGIN`/`ACCESS_STAFF_ORIGIN` hosts and their resolved IPs, and pins the TCP connection to the checked IP. List your server's own public IPs and IPv6 network in `FETCH_DENY_NETWORKS` (and add an outgoing firewall rule from `app` blocking internal/metadata networks).
+- **Revocation, privacy & gates:** downloaded bytes go through the same malware scan, NSFW check, media validation and block rules as file uploads; logs record only the token ID and outcome (never the URL), which token created a link is not stored, and the saved filename comes from the originally typed URL's last path segment. Fetch tokens of a disabled admin account remain valid until explicitly revoked (`0x0 staff token revoke <id>`).
+
+### Metrics (`/metrics`)
+
+Set `METRICS_TOKEN` or `METRICS_TOKEN_FILE` (32–256 printable non-whitespace ASCII characters; setting both is refused at startup) to expose Prometheus text metrics at `GET /metrics` on the admin port (`ADMIN_BIND`), independent of `ACCESS_STAFF_ORIGIN`. When unset, `/metrics` returns `404` on both ports; on the public port it always returns `404`.
+
+Requests must present `Authorization: Bearer <token>` (compared in constant time; missing/invalid gets `401`). Output contains process metrics (`zero_host_info`, `zero_host_stopping`, active/completed upload counters and byte totals, receive/check/total duration histograms, HTTP request counts, limit rejections, DB pool usage) and cached cluster metrics (`zero_host_shared_*` from Status, refreshed in the background after `ACCESS_STATUS_SECONDS` and timing out after 3 seconds with `zero_host_shared_up 0` if stale past `3 * ACCESS_STATUS_SECONDS`). No filenames, URLs, tokens or client IPs are ever exposed as labels or logs.
 
 ### Attribution privacy and retention
 

@@ -300,7 +300,7 @@ services:
       # Passed through only when set in the shell or .env. Staff routes stay off without an origin.
       # 512 MiB when unset, 1 to 9223372036854775807, and never above SCAN_MAX_BYTES.
       PUBLIC_MAX_BYTES:
-      # true (the HTML page for browsers) or false; true when unset.
+      # true (the HTML page for browsers) or false; false when unset.
       PUBLIC_UI:
       # dynamic (when unset), fixed or permanent. MIN (30) and MAX (365), 1 to about 95 million days, are for
       # dynamic only; FIXED (no default, same range) is for fixed only and needed there.

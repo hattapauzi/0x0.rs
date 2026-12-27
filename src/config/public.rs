@@ -19,7 +19,7 @@ use zero_host::{
 use super::{Cli, ConfigError, read_secret_file};
 
 pub const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8080";
-pub const DEFAULT_UI: bool = true;
+pub const DEFAULT_UI: bool = false;
 pub const DEFAULT_MAX_BYTES: u64 = 536_870_912;
 pub const DEFAULT_MIN_DAYS: u32 = 30;
 pub const DEFAULT_MAX_DAYS: u32 = 365;

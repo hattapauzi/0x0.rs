@@ -62,7 +62,7 @@ pub async fn index(State(state): State<PublicState>, headers: HeaderMap) -> Resp
         }
     }
 
-    let body = plain_instructions(settings);
+    let body = plain_instructions(settings, state.fetch.enabled);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -109,9 +109,17 @@ pub(crate) fn static_asset(content_type: &'static str, bytes: &'static [u8]) -> 
         .expect("valid static asset response")
 }
 
-fn plain_instructions(settings: &PublicSettings) -> String {
+fn plain_instructions(settings: &PublicSettings, fetch_enabled: bool) -> String {
     let max_size = format_bytes(settings.max_bytes);
     let retention = format_retention(settings.retention);
+    let fetch_line = if fetch_enabled {
+        format!(
+            "  curl -H 'Authorization: Bearer <token>' -F 'url=https://example.org/file' {origin}/\n",
+            origin = settings.origin
+        )
+    } else {
+        String::new()
+    };
     format!(
         "0x0.rs — Anonymous File Host\n\
 \n\
@@ -122,6 +130,7 @@ Retention: {retention}\n\
 Upload:\n\
   curl -F 'file=@example.pdf' {origin}/\n\
   cmd | curl -F 'file=@-' {origin}/\n\
+{fetch_line}\
 \n\
 Response:\n\
   200 OK returns the uploaded file URL in text/plain.\n\

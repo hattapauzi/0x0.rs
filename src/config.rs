@@ -1488,7 +1488,7 @@ mod tests {
         fs::write(&path, "").unwrap();
         let defaults = load(&path, &["check"], fixture_database).unwrap();
         assert_eq!(defaults.public.origin, "http://127.0.0.1:8080");
-        assert!(defaults.public.ui);
+        assert!(!defaults.public.ui);
         assert_eq!(defaults.public.max_bytes, 536_870_912);
         assert_eq!(
             defaults.public.retention,
@@ -1507,12 +1507,12 @@ mod tests {
 
         fs::write(
             &path,
-            "[public]\norigin = \"https://toml.example/\"\nui = false\nmax_bytes = 1024\nretention = \"fixed\"\nfixed_days = 7\n[storage]\nroot = \"/tmp/toml-data\"\nscratch = \"/tmp/toml-scratch\"\n",
+            "[public]\norigin = \"https://toml.example/\"\nui = true\nmax_bytes = 1024\nretention = \"fixed\"\nfixed_days = 7\n[storage]\nroot = \"/tmp/toml-data\"\nscratch = \"/tmp/toml-scratch\"\n",
         )
         .unwrap();
         let from_toml = load(&path, &["check"], fixture_database).unwrap();
         assert_eq!(from_toml.public.origin, "https://toml.example");
-        assert!(!from_toml.public.ui);
+        assert!(from_toml.public.ui);
         assert_eq!(from_toml.public.max_bytes, 1024);
         assert_eq!(
             from_toml.public.retention,
