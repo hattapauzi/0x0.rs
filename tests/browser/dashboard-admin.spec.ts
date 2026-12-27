@@ -93,6 +93,21 @@ test('the audit log loads further pages, and a failed reload keeps them, marked 
   await page.unroute('**/api/v1/audit*');
   await press(page, 'Try again');
   await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // A further page that fails makes nothing old, and is what is tried again.
+  await page.route('**/api/v1/audit?before=*', (route) => route.abort());
+  await press(page, 'Load more');
+  await expect(page.getByRole('alert')).toContainText('Could not load more. The server cannot be reached.');
+  await expect(page.getByRole('alert')).not.toContainText('Old');
+  await page.unroute('**/api/v1/audit?before=*');
+  await press(page, 'Try again');
+  await expect(rows(page).nth(110)).toBeVisible();
+  await page.route('**/api/v1/audit*', (route) => route.abort());
+  await press(page, 'Reload');
+  await expect(page.getByRole('alert')).toContainText('Old');
+  await page.unroute('**/api/v1/audit*');
+  await press(page, 'Try again');
+  await expect(page.getByRole('alert')).toHaveCount(0);
   await expect(rows(page)).toHaveCount(100);
 });
 
@@ -278,6 +293,8 @@ test('a token secret is shown once, closing asks first, and then it is gone', as
   await press(page, 'Revoke: backup');
   await panel(page).getByRole('button', { name: 'Revoke token' }).click();
   await expect(row(page, 'backup')).toContainText('revoked');
+  // Its button went with the revocation.
+  await expect(heading(page, 'Tokens')).toBeFocused();
 });
 
 test('a lost answer about a token says that one may exist; a failed reload keeps the list', async ({ page }) => {
@@ -299,6 +316,30 @@ test('a lost answer about a token says that one may exist; a failed reload keeps
   await expect(row(page, 'mirror')).toContainText('active');
 });
 
+test('the back button neither drops a running change nor a secret without asking', async ({ page }) => {
+  await open(page, '/', 'Review');
+  await page.getByRole('link', { name: 'Tokens' }).click();
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/v1/tokens', async (route) => {
+    if (route.request().method() === 'POST') await released;
+    await route.continue();
+  });
+  await issue(page, 'back');
+  await expect(panel(page).getByRole('button', { name: 'Close' })).toBeDisabled();
+  await page.goBack();
+  await expect(panel(page)).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe('/tokens');
+  release();
+  await expect(panel(page).locator('code')).toBeVisible();
+
+  await page.goBack();
+  await expect(panel(page)).toContainText('The secret is not shown again.');
+  await press(page, 'Keep open');
+  await expect(panel(page).locator('code')).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe('/tokens');
+});
+
 for (const scheme of ['light', 'dark'] as const) {
   test(`the four pages and their panels on a phone, ${scheme}: no axe findings, no sideways scroll`, async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 640 });
@@ -317,7 +358,7 @@ for (const scheme of ['light', 'dark'] as const) {
     ] as const) {
       await page.goto(server.origin + path);
       await expect(heading(page, name)).toBeVisible();
-      await expect(rows(page).first()).toBeVisible();
+      await expect(page.getByText('Loading…')).toHaveCount(0);
       await check();
       if (!button) continue;
       await press(page, button);

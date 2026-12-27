@@ -137,9 +137,12 @@ function Revoke({ token, reload, onClose }: Props & { token: Token }) {
   const change = useChange(reload);
 
   async function apply() {
-    if (!(await change.send('revoking a token', () => api.change('DELETE', `/tokens/${token.id}`)))) return;
-    void reload();
-    onClose();
+    const done = await change.send('revoking a token', async () => {
+      await api.change('DELETE', `/tokens/${token.id}`);
+      // Closed on the fresh list, so that the focus does not go to a button that is about to go.
+      await reload();
+    });
+    if (done) onClose();
   }
 
   return (
