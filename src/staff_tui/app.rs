@@ -3464,8 +3464,10 @@ mod tests {
         for request in reqs {
             let _ = app.answer(
                 request,
-                Ok(json!({ "files": [file_json(s1, "a.jpg"), file_json(s2, "b.jpg"),
-                    file_json(s3, "c.jpg")], "next_after": null })),
+                Ok(
+                    json!({ "files": [file_json(s1, "a.jpg"), file_json(s2, "b.jpg"),
+                    file_json(s3, "c.jpg")], "next_after": null }),
+                ),
             );
         }
         let _ = app.event(key(KeyCode::Down));
@@ -3482,8 +3484,10 @@ mod tests {
         for request in reload {
             let _ = app.answer(
                 request,
-                Ok(json!({ "files": [file_json(s1, "a.jpg"), file_json(s3, "c.jpg")],
-                    "next_after": null })),
+                Ok(
+                    json!({ "files": [file_json(s1, "a.jpg"), file_json(s3, "c.jpg")],
+                    "next_after": null }),
+                ),
             );
         }
         assert_eq!(app.flagged.cursor, 1, "the list keeps its place");
@@ -3494,7 +3498,10 @@ mod tests {
         let (mut app, reqs) = App::new(admin_me());
         let _ = app.answer(reqs[0].clone(), Err(Failure::Unauthenticated));
         let _ = app.event(Event::Paste("p\u{e4}ss\tword\r\nsecond".to_owned()));
-        assert_eq!(app.reauth.as_ref().unwrap().password.as_str(), "p\u{e4}ssword");
+        assert_eq!(
+            app.reauth.as_ref().unwrap().password.as_str(),
+            "p\u{e4}ssword"
+        );
         let _ = app.event(Event::Paste("x".repeat(MAX_PASSWORD_BYTES)));
         assert_eq!(
             app.reauth.as_ref().unwrap().password.len(),
@@ -3527,7 +3534,9 @@ mod tests {
     fn shown(app: &App) -> String {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|f| crate::staff_tui::draw::draw(app, f)).unwrap();
+        terminal
+            .draw(|f| crate::staff_tui::draw::draw(app, f))
+            .unwrap();
         let buffer = terminal.backend().buffer();
         buffer.content.iter().map(|c| c.symbol()).collect()
     }
@@ -3559,10 +3568,15 @@ mod tests {
         let _ = app.answer(open[0].clone(), Ok(detail.clone()));
         let _ = app.answer(
             open[1].clone(),
-            Ok(json!({ "events": (9..69).rev().map(|seq| event_json(seq, "content_review"))
-                .collect::<Vec<_>>(), "next_before": 9 })),
+            Ok(
+                json!({ "events": (9..69).rev().map(|seq| event_json(seq, "content_review"))
+                .collect::<Vec<_>>(), "next_before": 9 }),
+            ),
         );
-        assert!(app.event(key(KeyCode::PageDown)).is_empty(), "not at the end yet");
+        assert!(
+            app.event(key(KeyCode::PageDown)).is_empty(),
+            "not at the end yet"
+        );
         let more = page_down_to_request(&mut app);
         assert_eq!(
             more.iter().map(|r| &r.kind).collect::<Vec<_>>(),
@@ -3571,7 +3585,11 @@ mod tests {
                 after: Some(cursor)
             }]
         );
-        assert!(shown(&app).contains("more links not shown"), "{}", shown(&app));
+        assert!(
+            shown(&app).contains("more links not shown"),
+            "{}",
+            shown(&app)
+        );
         assert!(app.event(key(KeyCode::PageDown)).is_empty(), "asked twice");
 
         // A page that fails can be asked for again.
@@ -3591,7 +3609,11 @@ mod tests {
                 before: Some(9)
             }]
         );
-        assert!(shown(&app).contains("more history not shown"), "{}", shown(&app));
+        assert!(
+            shown(&app).contains("more history not shown"),
+            "{}",
+            shown(&app)
+        );
         let purge = app.answer(
             older[0].clone(),
             Ok(json!({ "events": [event_json(2, "content_purge")], "next_before": null })),

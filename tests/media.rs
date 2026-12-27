@@ -4152,6 +4152,37 @@ async fn abandoned_op_pictures_client_frees_sidecar_within_two_seconds() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+#[tokio::test]
+async fn pictures_say_the_size_as_shown_natively_and_from_a_sidecar() {
+    let _raster = RASTER_SLOTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let native = frames_config(dir.path());
+    let sidecar = SandboxConfig {
+        socket: Some(test_sidecar(dir.path(), frames_config(dir.path()))),
+        ..frames_config(dir.path())
+    };
+    let plain = dir.path().join("plain.mp4");
+    fs::write(&plain, green_with_red_middle("p.mp4", "10", MP4)).unwrap();
+    let turned = encode(
+        "turned.mp4",
+        &[
+            "-display_rotation",
+            "90",
+            "-i",
+            plain.to_str().unwrap(),
+            "-c",
+            "copy",
+        ],
+    );
+    for (name, config) in [("native", &native), ("sidecar", &sidecar)] {
+        let got = pictures_of("mp4", &turned, Pick::At(vec![2000]), config)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got.size, Some((48, 64)), "{name}");
+        assert_eq!(got.frames.len(), 1, "{name}");
+    }
+}
+
 /// `tests/media-sandbox.sh` runs this against the real container.
 #[tokio::test]
 #[ignore = "needs MEDIA_FRAMES_SOCKET"]
@@ -4167,6 +4198,7 @@ async fn pictures_from_a_running_sidecar() {
         .await
         .unwrap();
     assert!(got.complete);
+    assert_eq!(got.size, Some((64, 48)));
     assert_eq!(got.frames.len(), 1);
     assert_eq!(got.frames[0].at_ms, 2000);
     assert_eq!(got.frames[0].background, None);

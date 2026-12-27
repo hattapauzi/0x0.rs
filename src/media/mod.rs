@@ -381,6 +381,8 @@ impl fmt::Debug for Picture {
 pub struct Pictures {
     pub frames: Vec<Picture>,
     pub complete: bool,
+    /// The size as it is shown, turned as the file says; `None` if it could not be read.
+    pub size: Option<(u32, u32)>,
 }
 
 /// A frame and when it is on screen.
@@ -617,12 +619,16 @@ fn write_raster(
     input_path: &Path,
     mode: DecodeMode,
 ) -> Result<(), MediaError> {
-    raster_dimensions(format, input_path)?;
+    let canvas = raster_dimensions(format, input_path)?;
     if format == ImageFormat::Gif {
         frames_on_screen(input_path)?;
     }
     let mut out = io::stdout().lock();
+    let pictures = matches!(mode, DecodeMode::Pictures(_));
     if let Some(frames) = animation(format, input_path)? {
+        if pictures {
+            write_size(&mut out, canvas)?;
+        }
         write_animation(&mut out, frames, format, input_path, mode)?;
     } else {
         if let DecodeMode::Pictures(Pick::At(ref times)) = mode
@@ -637,10 +643,19 @@ fn write_raster(
         let orientation = decoder.orientation().map_err(map_image_error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
         image.apply_orientation(orientation);
-        let with_bg = matches!(mode, DecodeMode::Pictures(_));
-        write_squares(&mut out, 0, &square_frames(image.into_rgba8()), with_bg)?;
+        if pictures {
+            write_size(&mut out, (image.width(), image.height()))?;
+        }
+        write_squares(&mut out, 0, &square_frames(image.into_rgba8()), pictures)?;
     }
     out.flush().map_err(|_| MediaError::Unavailable)
+}
+
+/// What precedes the picture records: the size they had before they were squared.
+fn write_size(out: &mut impl Write, (width, height): (u32, u32)) -> Result<(), MediaError> {
+    out.write_all(&width.to_be_bytes())
+        .and_then(|()| out.write_all(&height.to_be_bytes()))
+        .map_err(|_| MediaError::Unavailable)
 }
 
 /// The strict decoder refuses damage that `image` reads past, though not all of it; it lets

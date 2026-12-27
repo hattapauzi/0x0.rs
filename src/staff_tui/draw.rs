@@ -453,7 +453,9 @@ pub(super) fn file_lines(state: &FileViewState) -> FileLines {
 
     if state.next_after.is_some() {
         more_links = Some(lines.len());
-        lines.push(Line::raw("   ... more links not shown (PageDown loads them)"));
+        lines.push(Line::raw(
+            "   ... more links not shown (PageDown loads them)",
+        ));
     }
 
     if state.history_loaded && !state.history.is_empty() {
@@ -1449,7 +1451,11 @@ mod tests {
                 .draw(|f| draw_preview_pane(file, picture::Colours::detect(), f.area(), f))
                 .unwrap();
             let buffer = terminal.backend().buffer();
-            buffer.content.iter().map(|c| c.symbol()).collect::<String>()
+            buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
         };
         let all = shown(&file);
         assert!(all.contains("PHISHING") && all.contains("last"), "{all}");

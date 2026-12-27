@@ -325,7 +325,13 @@ mod tests {
         assert_eq!(arabic.width(), 40);
         assert_eq!(arabic.shorten(20).width(), 20);
         for c in [
-            '\u{3164}', '\u{115f}', '\u{1160}', '\u{ffa0}', '\u{180b}', '\u{17b4}', '\u{fff0}',
+            '\u{3164}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{ffa0}',
+            '\u{180b}',
+            '\u{17b4}',
+            '\u{fff0}',
             '\u{1d173}',
         ] {
             let shown = line(&format!("a{c}b"));

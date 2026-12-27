@@ -3,6 +3,7 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,7 @@ use crate::{
         scan::{self, MAX_CLOCK_SKEW, MAX_SIGNATURE_AGE},
     },
     jobs::JobKind,
-    media::sandbox,
+    media::sandbox::{self, SandboxConfig},
     retention::Retention,
 };
 
@@ -386,7 +387,7 @@ pub struct StatusMonitor {
     sockets: StatusSockets,
     server_settings: ServerSettings,
     ttl: Duration,
-    cache: Mutex<Option<CachedCounts>>,
+    cache: Arc<Mutex<Option<CachedCounts>>>,
 }
 
 impl StatusMonitor {
@@ -397,7 +398,7 @@ impl StatusMonitor {
             sockets,
             server_settings,
             ttl,
-            cache: Mutex::new(None),
+            cache: Arc::default(),
         }
     }
 
@@ -417,7 +418,9 @@ impl StatusMonitor {
     /// Returns cached counts (coalescing concurrent refreshes) and fresh component checks.
     pub async fn report(&self) -> StatusReport {
         let (counts, components) = tokio::join!(
-            self.counts_with(|| self.collect_counts()),
+            self.counts_with(|| {
+                collect_counts(self.catalog.clone(), self.server_settings.clone())
+            }),
             self.check_components()
         );
         StatusReport {
@@ -430,87 +433,52 @@ impl StatusMonitor {
     async fn counts_with<F, Fut>(&self, fetch: F) -> CountsSnapshot
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = CountsSnapshot>,
+        Fut: Future<Output = CountsSnapshot> + Send + 'static,
     {
         let arrived = Instant::now();
-        let mut guard = self.cache.lock().await;
+        let mut guard = Arc::clone(&self.cache).lock_owned().await;
         if let Some(cached) = guard.as_ref()
             && (cached.finished_at >= arrived || cached.finished_at.elapsed() < self.ttl)
         {
             return cached.snapshot.clone();
         }
-        let snapshot = fetch().await;
-        *guard = Some(CachedCounts {
-            finished_at: Instant::now(),
-            snapshot: snapshot.clone(),
+        // A task of its own: PostgreSQL goes on counting after a client leaves, so the lock must
+        // too. A panic frees it.
+        let fetch = fetch();
+        let refresh = tokio::spawn(async move {
+            let snapshot = fetch.await;
+            *guard = Some(CachedCounts {
+                finished_at: Instant::now(),
+                snapshot: snapshot.clone(),
+            });
+            snapshot
         });
-        snapshot
-    }
-
-    async fn collect_counts(&self) -> CountsSnapshot {
-        let pool = self.catalog.pool();
-        let counted_at = Utc::now();
-
-        // Sequential execution: running both coverage queries at once can exceed default container
-        // shared memory. Each runs in its own read-only transaction with a short lock_timeout.
-        let malware_res = read_part(pool, |tx| Box::pin(scan::coverage_on(&mut **tx))).await;
-        let nsfw_res = read_part(pool, |tx| Box::pin(nsfw::coverage_on(&mut **tx))).await;
-
-        let healthy = match (&malware_res, &nsfw_res) {
-            (Ok(malware), Ok(nsfw)) => Some(healthy(malware.as_ref(), nsfw.as_ref())),
-            _ => None,
-        };
-        let malware = malware_res.ok().flatten();
-        let nsfw = nsfw_res.ok().flatten();
-
-        let flagged = read_part(pool, |tx| Box::pin(count_flagged(tx))).await.ok();
-        let unchecked = read_part(pool, |tx| Box::pin(count_unchecked(tx)))
-            .await
-            .ok();
-        let blocked = read_part(pool, |tx| Box::pin(count_blocked(tx))).await.ok();
-
-        let storage = read_part(pool, |tx| Box::pin(count_storage(tx))).await.ok();
-        let jobs = read_part(pool, |tx| Box::pin(read_jobs(tx))).await.ok();
-
-        let scan_policy = read_part(pool, |tx| Box::pin(scan::newest(&mut **tx)))
-            .await
-            .ok()
-            .flatten();
-        let nsfw_policy = read_part(pool, |tx| Box::pin(nsfw::newest(&mut **tx)))
-            .await
-            .ok()
-            .flatten();
-        let settings = self.server_settings.collect(scan_policy, nsfw_policy);
-
-        CountsSnapshot {
-            counted_at,
-            healthy,
-            malware,
-            nsfw,
-            lists: ListCounts {
-                flagged,
-                unchecked,
-                blocked,
-            },
-            storage,
-            jobs,
-            settings,
+        match refresh.await {
+            Ok(snapshot) => snapshot,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
     }
 
     async fn check_components(&self) -> Vec<ComponentStatus> {
         let frames_enabled = self.catalog.scoring().is_some();
         let previews_enabled = self.server_settings.access_previews > 0;
+        let local = SandboxConfig::default();
         let (db, storage, scanner, media, frames, previews, scorer) = tokio::join!(
             self.check_database(),
             self.check_storage(),
             self.check_scanner(),
-            check_sandbox("media", self.sockets.media.as_deref(), true),
-            check_sandbox("frames", self.sockets.frames.as_deref(), frames_enabled),
+            check_sandbox("media", self.sockets.media.as_deref(), true, &local),
+            check_sandbox(
+                "frames",
+                self.sockets.frames.as_deref(),
+                frames_enabled,
+                &local
+            ),
             check_sandbox(
                 "previews",
                 self.sockets.previews.as_deref(),
-                previews_enabled
+                previews_enabled,
+                &local
             ),
             self.check_scorer(),
         );
@@ -616,10 +584,62 @@ impl StatusMonitor {
     }
 }
 
+async fn collect_counts(catalog: Catalog, server_settings: ServerSettings) -> CountsSnapshot {
+    let pool = catalog.pool();
+    let counted_at = Utc::now();
+
+    // Sequential execution: running both coverage queries at once can exceed default container
+    // shared memory. Each runs in its own read-only transaction with a short lock_timeout.
+    let malware_res = read_part(pool, |tx| Box::pin(scan::coverage_on(&mut **tx))).await;
+    let nsfw_res = read_part(pool, |tx| Box::pin(nsfw::coverage_on(&mut **tx))).await;
+
+    let healthy = match (&malware_res, &nsfw_res) {
+        (Ok(malware), Ok(nsfw)) => Some(healthy(malware.as_ref(), nsfw.as_ref())),
+        _ => None,
+    };
+    let malware = malware_res.ok().flatten();
+    let nsfw = nsfw_res.ok().flatten();
+
+    let flagged = read_part(pool, |tx| Box::pin(count_flagged(tx))).await.ok();
+    let unchecked = read_part(pool, |tx| Box::pin(count_unchecked(tx)))
+        .await
+        .ok();
+    let blocked = read_part(pool, |tx| Box::pin(count_blocked(tx))).await.ok();
+
+    let storage = read_part(pool, |tx| Box::pin(count_storage(tx))).await.ok();
+    let jobs = read_part(pool, |tx| Box::pin(read_jobs(tx))).await.ok();
+
+    let scan_policy = read_part(pool, |tx| Box::pin(scan::newest(&mut **tx)))
+        .await
+        .ok()
+        .flatten();
+    let nsfw_policy = read_part(pool, |tx| Box::pin(nsfw::newest(&mut **tx)))
+        .await
+        .ok()
+        .flatten();
+    let settings = server_settings.collect(scan_policy, nsfw_policy);
+
+    CountsSnapshot {
+        counted_at,
+        healthy,
+        malware,
+        nsfw,
+        lists: ListCounts {
+            flagged,
+            unchecked,
+            blocked,
+        },
+        storage,
+        jobs,
+        settings,
+    }
+}
+
 async fn check_sandbox(
     name: &'static str,
     socket: Option<&Path>,
     enabled: bool,
+    local: &SandboxConfig,
 ) -> ComponentStatus {
     if !enabled {
         return ComponentStatus {
@@ -629,10 +649,19 @@ async fn check_sandbox(
         };
     }
     let Some(socket) = socket else {
+        let programs = [&local.bwrap_bin, &local.ffprobe_bin, &local.ffmpeg_bin];
+        let (state, detail) = if programs.iter().all(|program| program.is_file()) {
+            (ComponentState::Ok, "local")
+        } else {
+            (
+                ComponentState::Failed,
+                "bwrap, ffprobe or ffmpeg is missing",
+            )
+        };
         return ComponentStatus {
             name,
-            state: ComponentState::Ok,
-            detail: Some("local".into()),
+            state,
+            detail: Some(detail.into()),
         };
     };
     let (state, detail) = if sandbox::answers(socket).await {
@@ -776,10 +805,7 @@ async fn read_jobs(tx: &mut Transaction<'static, Postgres>) -> Result<Vec<JobSta
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::Barrier;
 
@@ -805,7 +831,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
                 monitor
-                    .counts_with(|| async {
+                    .counts_with(|| async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         CountsSnapshot {
@@ -833,5 +859,70 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(timestamps.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    fn snapshot() -> CountsSnapshot {
+        CountsSnapshot {
+            counted_at: Utc::now(),
+            healthy: None,
+            malware: None,
+            nsfw: None,
+            lists: ListCounts {
+                flagged: None,
+                unchecked: None,
+                blocked: None,
+            },
+            storage: None,
+            jobs: None,
+            settings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_sandbox_without_its_programs_is_not_ok() {
+        let local = SandboxConfig {
+            bwrap_bin: "/nonexistent/bwrap".into(),
+            ..SandboxConfig::default()
+        };
+        let status = check_sandbox("previews", None, true, &local).await;
+        assert_eq!(status.state, ComponentState::Failed, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn a_count_outlives_its_request_and_a_failed_one_blocks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::local(dir.path()).unwrap();
+        let pool = PgPool::connect_lazy("postgres://fhost@127.0.0.1:1/fhost").unwrap();
+        let catalog = Catalog::new(pool, store, Limits::default()).unwrap();
+        let monitor = Arc::new(StatusMonitor::for_catalog(catalog));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                snapshot()
+            }
+        };
+
+        let left =
+            tokio::time::timeout(Duration::from_millis(20), monitor.counts_with(count)).await;
+        assert!(left.is_err(), "the count was too quick");
+        monitor.counts_with(count).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a second count was started"
+        );
+
+        *monitor.cache.lock().await = None;
+        let other = Arc::clone(&monitor);
+        let failed =
+            tokio::spawn(
+                async move { other.counts_with(|| async { panic!("count failed") }).await },
+            );
+        assert!(failed.await.unwrap_err().is_panic());
+        monitor.counts_with(count).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

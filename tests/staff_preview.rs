@@ -289,6 +289,19 @@ impl FakeMediaSidecar {
         frame_rgb: [u8; 3],
         final_status: u8,
     ) -> Self {
+        Self::start(paused_tx, wait_for_notify, Some(frame_rgb), final_status)
+    }
+
+    fn without_pictures(paused_tx: mpsc::Sender<()>, final_status: u8) -> Self {
+        Self::start(paused_tx, false, None, final_status)
+    }
+
+    fn start(
+        paused_tx: mpsc::Sender<()>,
+        wait_for_notify: bool,
+        frame_rgb: Option<[u8; 3]>,
+        final_status: u8,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("sidecar.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -366,31 +379,33 @@ impl FakeMediaSidecar {
                         }
                     }
                     // Emit 1 frame/picture record
-                    let pixels = vec![frame_rgb; 384 * 384]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<u8>>();
-                    if op == 3 {
-                        let mut rec = Vec::with_capacity(8 + pixels.len());
-                        rec.extend_from_slice(&0u64.to_be_bytes());
-                        rec.extend_from_slice(&pixels);
-                        let mut rh = [0u8; 9];
-                        rh[0..4].copy_from_slice(b"0X0R");
-                        rh[4] = 0;
-                        rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
-                        let _ = stream.write_all(&rh).await;
-                        let _ = stream.write_all(&rec).await;
-                    } else if op == 4 {
-                        let mut rec = Vec::with_capacity(9 + pixels.len());
-                        rec.extend_from_slice(&0u64.to_be_bytes());
-                        rec.push(0); // background None
-                        rec.extend_from_slice(&pixels);
-                        let mut rh = [0u8; 9];
-                        rh[0..4].copy_from_slice(b"0X0R");
-                        rh[4] = 0;
-                        rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
-                        let _ = stream.write_all(&rh).await;
-                        let _ = stream.write_all(&rec).await;
+                    if let Some(frame_rgb) = frame_rgb {
+                        let pixels = vec![frame_rgb; 384 * 384]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<u8>>();
+                        if op == 3 {
+                            let mut rec = Vec::with_capacity(8 + pixels.len());
+                            rec.extend_from_slice(&0u64.to_be_bytes());
+                            rec.extend_from_slice(&pixels);
+                            let mut rh = [0u8; 9];
+                            rh[0..4].copy_from_slice(b"0X0R");
+                            rh[4] = 0;
+                            rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
+                            let _ = stream.write_all(&rh).await;
+                            let _ = stream.write_all(&rec).await;
+                        } else if op == 4 {
+                            let mut rec = Vec::with_capacity(9 + pixels.len());
+                            rec.extend_from_slice(&0u64.to_be_bytes());
+                            rec.push(0); // background None
+                            rec.extend_from_slice(&pixels);
+                            let mut rh = [0u8; 9];
+                            rh[0..4].copy_from_slice(b"0X0R");
+                            rh[4] = 0;
+                            rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
+                            let _ = stream.write_all(&rh).await;
+                            let _ = stream.write_all(&rec).await;
+                        }
                     }
                     // Final STATUS_OK / STATUS_TIMEOUT len=0
                     let mut end_hdr = ok_hdr;
@@ -1666,4 +1681,189 @@ async fn preview_limits_disabled_slot_drop_and_upload_isolation(pool: PgPool) {
 
     let (st_pic, body_pic) = pic_holder.await.unwrap();
     assert_eq!(st_pic, 200, "{body_pic}");
+}
+
+/// The first picture's size as the preview states it, checked against the JPEG itself.
+async fn preview_size(addr: SocketAddr, session: &Session, subject: &str) -> (u64, u64) {
+    let (status, body) = post_preview(addr, session, subject).await;
+    assert_eq!(status, 200, "{body}");
+    let picture = &body["pictures"][0];
+    let jpeg = BASE64.decode(picture["jpeg"].as_str().unwrap()).unwrap();
+    let decoded = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg).unwrap();
+    let size = (
+        picture["width"].as_u64().unwrap(),
+        picture["height"].as_u64().unwrap(),
+    );
+    assert_eq!(size, (decoded.width().into(), decoded.height().into()));
+    size
+}
+
+/// A JPEG stored as `width` x `height`, shown as its Exif orientation says.
+fn jpeg_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
+    let jpeg = jpeg_rgba(RgbaImage::from_pixel(
+        width,
+        height,
+        Rgba([200, 40, 20, 255]),
+    ));
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+    out.extend_from_slice(&[
+        0x12,
+        0x01,
+        3,
+        0,
+        1,
+        0,
+        0,
+        0,
+        orientation,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[sqlx::test]
+async fn preview_proportions_follow_the_picture_as_it_is_shown(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let scratch = site.dir.path().join("scratch");
+    let sandbox = test_sandbox(&scratch);
+    let replica = site.replica_with(&scratch, ORIGIN, &[]).await;
+    let admin = login(replica.admin, "admin").await;
+    let workdir = tempfile::tempdir().unwrap();
+
+    for orientation in [5u8, 6, 7, 8] {
+        let jpeg = jpeg_with_orientation(400, 100, orientation);
+        let link = inspect_and_publish(&site.catalog, &jpeg, "turned", ".jpg", &sandbox).await;
+        let subject = site.content_subject(&link).await;
+        assert_eq!(
+            preview_size(replica.admin, &admin, &subject).await,
+            (96, 384),
+            "Exif orientation {orientation}"
+        );
+    }
+
+    let plain = make_mp4(
+        workdir.path(),
+        "plain.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xff0000:s=128x64:r=1:d=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+    );
+    let plain_path = workdir.path().join("plain.mp4");
+    assert!(!plain.is_empty());
+    for turn in ["90", "270"] {
+        let video = make_mp4(
+            workdir.path(),
+            &format!("turn{turn}.mp4"),
+            &[
+                "-display_rotation",
+                turn,
+                "-i",
+                plain_path.to_str().unwrap(),
+                "-c",
+                "copy",
+            ],
+        );
+        let link = inspect_and_publish(&site.catalog, &video, "turned", ".mp4", &sandbox).await;
+        // As v0.6.1 stored it: the size before the turn.
+        let changed = sqlx::query(
+            "UPDATE fhost.generation_facts SET media_width = 128, media_height = 64
+             WHERE generation = (SELECT generation FROM fhost.payloads WHERE digest = $1)",
+        )
+        .bind(sha(&video))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let subject = site.content_subject(&link).await;
+        assert_eq!(
+            preview_size(replica.admin, &admin, &subject).await,
+            (192, 384),
+            "video turned {turn}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn preview_shows_the_flagged_moment_of_an_animation(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let scratch = site.dir.path().join("scratch");
+    let sandbox = test_sandbox(&scratch);
+    let replica = site.replica_with(&scratch, ORIGIN, &[]).await;
+    let admin = login(replica.admin, "admin").await;
+    let workdir = tempfile::tempdir().unwrap();
+
+    let gif = make_mp4(
+        workdir.path(),
+        "flagged.gif",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x00ff00:s=64x64:r=1:d=5,drawbox=enable='eq(n,2)':color=red:t=fill",
+        ],
+    );
+    let still = png_rgba(RgbaImage::from_pixel(64, 64, Rgba([200, 40, 20, 255])));
+    for (bytes, extension, flagged) in [(&gif, ".gif", 2000_i64), (&still, ".png", 0)] {
+        let link = inspect_and_publish(&site.catalog, bytes, "flagged", extension, &sandbox).await;
+        sqlx::query(
+            "INSERT INTO fhost.media_scores
+                 (digest, model, frame_seconds, max_frames, score, frames, flagged_ms, scored_at)
+             VALUES ($1, repeat('a', 64), 5, 120, 0.95, 5, ARRAY[$2::bigint], clock_timestamp())",
+        )
+        .bind(sha(bytes))
+        .bind(flagged)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let subject = site.content_subject(&link).await;
+        let (status, body) = post_preview(replica.admin, &admin, &subject).await;
+        assert_eq!(status, 200, "{body}");
+        let times: Vec<u64> = body["pictures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["at_ms"].as_u64().unwrap())
+            .collect();
+        assert_eq!(times, vec![flagged.unsigned_abs()], "{extension}");
+    }
+}
+
+#[sqlx::test]
+async fn preview_out_of_time_before_the_first_picture_is_incomplete_not_damaged(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let scratch = site.dir.path().join("scratch");
+    let sandbox = test_sandbox(&scratch);
+    let video = multi_second_mp4(site.dir.path(), "late.mp4", 3, &[1]);
+    let link = inspect_and_publish(&site.catalog, &video, "late", ".mp4", &sandbox).await;
+    let (paused_tx, _paused_rx) = mpsc::channel();
+    // STATUS_TIMEOUT with no picture before it.
+    let sidecar = FakeMediaSidecar::without_pictures(paused_tx, 2);
+    let replica = site
+        .replica_with(
+            &scratch,
+            ORIGIN,
+            &[("ACCESS_PREVIEW_SOCKET", sidecar.socket.to_str().unwrap())],
+        )
+        .await;
+    let admin = login(replica.admin, "admin").await;
+    let subject = site.content_subject(&link).await;
+    let (status, body) = post_preview(replica.admin, &admin, &subject).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["pictures"].as_array().unwrap().len(), 0);
 }

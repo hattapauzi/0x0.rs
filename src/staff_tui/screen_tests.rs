@@ -943,7 +943,10 @@ fn a_check_that_is_off_is_not_a_problem() {
     assert!(!off.contains("UNKNOWN  NSFW"), "{off}");
     // With no malware policy at all the server says unhealthy: say why.
     let none = status(json!(false), Value::Null);
-    assert!(none.contains("UNHEALTHY  malware: no scan policy"), "{none}");
+    assert!(
+        none.contains("UNHEALTHY  malware: no scan policy"),
+        "{none}"
+    );
     let unread = status(Value::Null, Value::Null);
     assert!(unread.contains("UNKNOWN  NSFW coverage"), "{unread}");
     assert!(unread.contains("UNKNOWN  malware coverage"), "{unread}");

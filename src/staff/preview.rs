@@ -29,7 +29,7 @@ use crate::{
         decode_preview_facts,
     },
     media::{
-        self, Background, MediaError, POSTER_SOURCE_DEADLINE, Pick, Sampling,
+        self, Background, MediaError, POSTER_SOURCE_DEADLINE, Pick, Pictures, Sampling,
         sandbox::SandboxConfig,
     },
     nsfw::FRAME_SIDE,
@@ -171,8 +171,16 @@ impl Previews {
                 recheck_gate_tx(catalog.pool(), principal, &target.digest, target.generation)
                     .await?;
 
-                let pictures = decoded.map_err(map_media_error)?;
-                let (width, height) = match dimensions {
+                let pictures = match decoded {
+                    // Out of time before the first picture says nothing about the file.
+                    Err(MediaError::Timeout) => Pictures {
+                        frames: Vec::new(),
+                        complete: false,
+                        size: None,
+                    },
+                    decoded => decoded.map_err(map_media_error)?,
+                };
+                let (width, height) = match pictures.size.or(dimensions) {
                     Some((w, h)) if w > 0 && h > 0 => preview_dimensions(w, h),
                     _ => (FRAME_SIDE as u32, FRAME_SIDE as u32),
                 };
@@ -451,15 +459,14 @@ fn map_store_error(_err: StoreError) -> PreviewError {
 
 fn map_media_error(err: MediaError) -> PreviewError {
     match err {
-        MediaError::Invalid | MediaError::Timeout => {
-            PreviewError::NoPreview(NoPreviewReason::Damaged)
-        }
+        MediaError::Invalid => PreviewError::NoPreview(NoPreviewReason::Damaged),
         MediaError::TooLarge => PreviewError::NoPreview(NoPreviewReason::TooLarge),
         MediaError::Unsupported => PreviewError::NoPreview(NoPreviewReason::Unsupported),
         MediaError::Saturated(s) | MediaError::RateLimited(s) => {
             PreviewError::Unavailable(s.max(1))
         }
         MediaError::Busy
+        | MediaError::Timeout
         | MediaError::SandboxUnavailable
         | MediaError::Unavailable
         | MediaError::Restricted
@@ -495,10 +502,12 @@ fn classify_preview(
                 Some(MediaFacts::Image { width, height }) => Some((width, height)),
                 _ => None,
             };
-            let pick = Pick::Sampled(Sampling {
-                seconds: 1,
-                max_frames: pictures_limit as u32,
-            });
+            // The check's frames of an animation are timed as a video's are.
+            let pick =
+                flagged_pick(flagged_ms, pictures_limit).unwrap_or(Pick::Sampled(Sampling {
+                    seconds: 1,
+                    max_frames: pictures_limit as u32,
+                }));
             Ok(PreviewKind::Media {
                 facts,
                 dimensions,
@@ -517,14 +526,7 @@ fn classify_preview(
                 }) => (Some((width, height)), duration_ms),
                 _ => (None, None),
             };
-            let mut flagged: Vec<u64> = flagged_ms
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|&ms| u64::try_from(ms).ok())
-                .collect();
-            flagged.sort_unstable();
-            flagged.dedup();
-            let pick = if flagged.is_empty() {
+            let pick = flagged_pick(flagged_ms, pictures_limit).unwrap_or_else(|| {
                 let slots = pictures_limit.saturating_sub(2).max(1) as u64;
                 let seconds = duration_ms
                     .map(|ms| (ms / 1000).div_ceil(slots).clamp(1, 600) as u32)
@@ -533,9 +535,7 @@ fn classify_preview(
                     seconds,
                     max_frames: pictures_limit as u32,
                 })
-            } else {
-                Pick::At(spread_moments(&flagged, pictures_limit))
-            };
+            });
             Ok(PreviewKind::Media {
                 facts,
                 dimensions,
@@ -544,6 +544,18 @@ fn classify_preview(
         }
         _ => Err(PreviewError::NoPreview(NoPreviewReason::Unsupported)),
     }
+}
+
+/// The moments the NSFW check flagged, if any.
+fn flagged_pick(flagged_ms: Option<&[i64]>, limit: usize) -> Option<Pick> {
+    let mut flagged: Vec<u64> = flagged_ms
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|&ms| u64::try_from(ms).ok())
+        .collect();
+    flagged.sort_unstable();
+    flagged.dedup();
+    (!flagged.is_empty()).then(|| Pick::At(spread_moments(&flagged, limit)))
 }
 
 /// Picks up to `limit` ascending moments evenly across `moments` (inclusive of ends when `limit >= 2`).

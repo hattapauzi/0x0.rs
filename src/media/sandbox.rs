@@ -14,7 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -964,10 +964,11 @@ pub(super) async fn run_raster_pictures(
         ..SpawnLimits::raster()
     };
     let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let size = Arc::new(OnceLock::new());
     let max_records = pick.max_records();
     let res = spawn_and_collect_inner(
         cmd,
-        |out| read_picture_records(out, max_records, Arc::clone(&collected)),
+        |out| read_picture_records(out, max_records, Arc::clone(&size), Arc::clone(&collected)),
         config.frames_timeout,
         limits,
         false,
@@ -975,15 +976,18 @@ pub(super) async fn run_raster_pictures(
     )
     .await;
     let frames = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
+    let size = size.get().copied();
     match res {
         Ok(_) if frames.is_empty() => Err(MediaError::Invalid),
         Ok(_) => Ok(Pictures {
             frames,
             complete: true,
+            size,
         }),
         Err(SpawnError::Media(MediaError::Timeout)) if !frames.is_empty() => Ok(Pictures {
             frames,
             complete: false,
+            size,
         }),
         Err(err) => Err(raster_error(err)),
     }
@@ -1042,13 +1046,28 @@ async fn read_picture_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result
     })
 }
 
+fn decode_size(bytes: [u8; 8]) -> (u32, u32) {
+    let [a, b, c, d, e, f, g, h] = bytes;
+    (
+        u32::from_be_bytes([a, b, c, d]),
+        u32::from_be_bytes([e, f, g, h]),
+    )
+}
+
 /// Reads picture records incrementally into `collected` so partial frames survive a timeout.
 async fn read_picture_records<R: AsyncRead + Unpin>(
     reader: R,
     max: usize,
+    size: Arc<OnceLock<(u32, u32)>>,
     collected: Arc<std::sync::Mutex<Vec<Picture>>>,
 ) -> Result<(), MediaError> {
     let mut reader = tokio::io::BufReader::new(reader);
+    let mut header = [0u8; 8];
+    reader
+        .read_exact(&mut header)
+        .await
+        .map_err(|_| MediaError::Invalid)?;
+    let _ = size.set(decode_size(header));
     loop {
         if reader
             .fill_buf()
@@ -1127,6 +1146,20 @@ impl FrameJob<'_> {
         } else {
             self.input.to_str().ok_or(MediaError::Unavailable)
         }
+    }
+
+    /// The size the video is shown at. Read here, not from the stored facts: v0.6.1 stored
+    /// no turn.
+    async fn display_size(&self) -> Option<(u32, u32)> {
+        let args = ffprobe_args(self.format, self.input_arg().ok()?);
+        let out = self
+            .run(&self.config.ffprobe_bin, &args, |out| {
+                read_bounded(out, MAX_PROBE_BYTES)
+            })
+            .await
+            .ok()?;
+        let info = parse_probe_json(&out).ok()?;
+        Some((info.width, info.height))
     }
 
     /// Every picture of the video stream, as the file holds them or, with `edits`, as its
@@ -1644,6 +1677,7 @@ pub(super) async fn video_pictures(
         format,
         deadline: Instant::now() + config.frames_timeout,
     };
+    let size = job.display_size().await;
     let (to, mut from) = mpsc::channel(1);
     let collect = async {
         let mut frames = Vec::new();
@@ -1663,10 +1697,12 @@ pub(super) async fn video_pictures(
         Ok(()) => Ok(Pictures {
             frames,
             complete: true,
+            size,
         }),
         Err(MediaError::Timeout) if !frames.is_empty() => Ok(Pictures {
             frames,
             complete: false,
+            size,
         }),
         Err(err) => Err(err),
     }
@@ -2365,6 +2401,7 @@ async fn sidecar_pictures(
         .saturating_add(config.timeout);
     let max_records = pick.max_records();
     let mut frames = Vec::new();
+    let mut shown = None;
     let work = async {
         send_input(&mut stream, input, size).await?;
 
@@ -2372,6 +2409,14 @@ async fn sidecar_pictures(
             match read_reply_header(&mut stream).await? {
                 (STATUS_OK, 0) if !frames.is_empty() => return Ok(true),
                 (STATUS_TIMEOUT, 0) if !frames.is_empty() => return Ok(false),
+                (STATUS_OK, 8) if shown.is_none() => {
+                    let mut header = [0u8; 8];
+                    stream
+                        .read_exact(&mut header)
+                        .await
+                        .map_err(|_| MediaError::SandboxUnavailable)?;
+                    shown = Some(decode_size(header));
+                }
                 (STATUS_OK, PICTURE_RECORD) if frames.len() < max_records => {
                     let picture = read_picture_record(&mut stream)
                         .await
@@ -2385,12 +2430,17 @@ async fn sidecar_pictures(
     };
 
     match timeout(remaining, work).await {
-        Ok(Ok(complete)) => Ok(Pictures { frames, complete }),
+        Ok(Ok(complete)) => Ok(Pictures {
+            frames,
+            complete,
+            size: shown,
+        }),
         Ok(Err(MediaError::SandboxUnavailable)) => Err(MediaError::Invalid),
         Ok(Err(err)) => Err(err),
         Err(_) if !frames.is_empty() => Ok(Pictures {
             frames,
             complete: false,
+            size: shown,
         }),
         Err(_) => Err(MediaError::Timeout),
     }
@@ -2581,6 +2631,10 @@ async fn answer_pictures(
     job: FrameJob<'_>,
     pick: &Pick,
 ) -> io::Result<()> {
+    if let Some((width, height)) = job.display_size().await {
+        let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        write_sidecar_response(stream, STATUS_OK, &size).await?;
+    }
     let (to, from) = mpsc::channel::<(u64, Vec<u8>)>(1);
     answer_stream_job(
         stream,
