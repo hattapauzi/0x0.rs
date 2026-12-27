@@ -354,12 +354,17 @@ esc() { # Escape, then wait for what it closes: a key sent right after would rea
     gone "$1"
 }
 select_row() { # move the list cursor to the row that shows this text
-    local i
+    local before key=Up
     expect "$1"
-    for i in $(seq 0 150); do
-        screen | grep -qE "^ ?>\*? .*$1" && return 0
-        # From the top, and again when past it or a reload has moved the cursor.
-        if ((i % 40 == 0)); then step -N 100 Up; else step Down; fi
+    for _ in $(seq 1 150); do
+        before=$(screen)
+        grep -qE "^ ?>\*? .*$1" <<<"$before" && return 0
+        # One key at a time: with more on their way, the row seen here is not where Space lands.
+        step "$key"
+        # An end of the list turns it round; a reload may also have moved the cursor.
+        if [[ $(screen) == "$before" ]]; then
+            if [[ $key == Up ]]; then key=Down; else key=Up; fi
+        fi
     done
     fail "cannot move to the row: $1"
 }
