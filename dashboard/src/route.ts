@@ -49,9 +49,26 @@ export function path(route: Route): string {
   }
 }
 
+let held: { path: string; asked(): void } | null = null;
+
+/** Until released, the back button does not leave this page: `asked` is called instead. */
+export function hold(asked: () => void): () => void {
+  const mine = (held = { path: location.pathname, asked });
+  return () => {
+    if (held === mine) held = null;
+  };
+}
+
+// Inside the route's own listener: a second listener may run only after React has left the page.
 function subscribe(changed: () => void) {
-  addEventListener('popstate', changed);
-  return () => removeEventListener('popstate', changed);
+  const moved = (event: PopStateEvent) => {
+    if (!held || !event.isTrusted) return changed();
+    if (location.pathname === held.path) return;
+    history.pushState(null, '', held.path);
+    held.asked();
+  };
+  addEventListener('popstate', moved);
+  return () => removeEventListener('popstate', moved);
 }
 
 export function useRoute(): Route {
