@@ -160,7 +160,7 @@ if [[ -n ${NSFW_MODEL_FILE:-} ]]; then
     install_model
 fi
 # The server first: the worker deletes nothing until the server has marked the storage.
-dc up -d --wait --wait-timeout 90 app
+dc up -d --wait --wait-timeout 90 --scale clamav=0 app
 marked=""
 for _ in $(seq 1 60); do
     if [[ $(dc exec -T db psql -U fhost -d fhost -Atc 'SELECT count(*) FROM fhost.storage_marker') == 1 ]]; then
@@ -295,7 +295,7 @@ upload unscanned
 [[ $code == 200 ]]
 link=$(<"$TMP_CHECK")
 downloads
-dc up -d --wait --wait-timeout 90 app
+dc up -d --wait --wait-timeout 90 --scale clamav=0 app
 [[ $(policies) == "3 true" ]]
 upload 'no scanner'
 [[ $code == 503 ]]
@@ -431,7 +431,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SECRETS_DIR/staff.key" -out 
     -days 1 -subj "/CN=staff.internal.example" -addext "subjectAltName=DNS:staff.internal.example" >/dev/null 2>&1
 staff_origin=https://staff.internal.example
 SCAN_NSFW=off SCAN_VIRUS=off ACCESS_STAFF_ORIGIN=$staff_origin ACCESS_TRUSTED_PROXIES=127.0.0.1 \
-    offline up -d --wait --wait-timeout 90 app
+    offline up -d --wait --wait-timeout 90 --scale clamav=0 app
 app_id=$(dc ps -q app)
 docker run -d --name "$project-nginx" --network "container:$app_id" \
     -v "$SECRETS_DIR/staff.conf:/etc/nginx/conf.d/staff.conf:ro" \
@@ -450,7 +450,7 @@ page=$(staff -f "$staff_origin/") || { docker logs "$project-nginx" >&2; exit 1;
 # A build without the pages answers / too; only an asset shows that they are there.
 asset=$(grep -oE '/assets/[^"]+[.]js' <<<"$page" | head -n 1)
 [[ $(staff -o /dev/null -w '%{http_code} %{content_type}' "$staff_origin$asset") == "200 text/javascript; charset=utf-8" ]]
-for probe in healthz readyz; do
+for probe in healthz readyz metrics; do
     [[ $(staff -o /dev/null -w '%{http_code}' "$staff_origin/$probe") == 404 ]]
 done
 python3 -I - "$TMP_CHECK" <<'PY'
@@ -478,7 +478,7 @@ no_model
 SCAN_VIRUS=off offline up -d --scale clamav=0
 [[ $(model_exit) != 0 ]]
 dc logs model | grep -q 'model: download failed'
-SCAN_VIRUS=off offline up -d --wait --wait-timeout 90 app
+SCAN_VIRUS=off offline up -d --wait --wait-timeout 90 --scale clamav=0 app
 upload 'no model'
 [[ $code == 200 ]]
 [[ $(dc ps --status running --services | grep -cxE 'worker|nsfw|frames|previews') == 4 ]]
