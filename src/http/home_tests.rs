@@ -491,3 +491,35 @@ async fn root_method_not_allowed_headers_and_negotiation(pool: PgPool) {
         "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
 }
+
+#[sqlx::test]
+async fn plain_instructions_include_url_line_when_fetch_enabled(pool: PgPool) {
+    let (mut state, _dir) = test_state(
+        &pool,
+        "https://files.example.test",
+        false,
+        1024,
+        Retention::Permanent,
+    );
+
+    let off = public_for_test(state.clone())
+        .oneshot(Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let off_body = String::from_utf8(to_bytes(off.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(!off_body.contains("url="), "{off_body}");
+
+    let mut fetch = (*state.fetch).clone();
+    fetch.enabled = true;
+    state.fetch = Arc::new(fetch);
+
+    let on = public_for_test(state)
+        .oneshot(Request::builder().method(Method::GET).uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let on_body = String::from_utf8(to_bytes(on.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(
+        on_body.contains("Authorization: Bearer <token>") && on_body.contains("url=https://example.org/file"),
+        "{on_body}"
+    );
+}

@@ -183,7 +183,7 @@ impl Default for ServerSettings {
             server_drain_seconds: 120,
             database_max_connections: 16,
             public_origin: "http://127.0.0.1:8080".into(),
-            public_ui: true,
+            public_ui: false,
             public_max_bytes: 536_870_912,
             retention: Retention::Dynamic {
                 min_days: 30,

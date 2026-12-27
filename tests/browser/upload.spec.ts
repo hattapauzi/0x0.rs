@@ -52,6 +52,7 @@ test('keyboard-only upload, finite expiry, copy on click only, and privacy in li
   browser,
 }) => {
   const server = await spawnServer({
+    PUBLIC_UI: 'true',
     PUBLIC_RETENTION: 'fixed',
     PUBLIC_FIXED_DAYS: '7',
   });
@@ -145,7 +146,7 @@ test('keyboard-only upload, finite expiry, copy on click only, and privacy in li
 test('copy button falls back to selectable URL when clipboard API is unavailable', async ({
   browser,
 }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
@@ -184,6 +185,7 @@ test('paste upload works and shows permanent label when X-Expires is absent', as
   browser,
 }) => {
   const server = await spawnServer({
+    PUBLIC_UI: 'true',
     PUBLIC_RETENTION: 'permanent',
   });
   try {
@@ -220,7 +222,7 @@ test('paste upload works and shows permanent label when X-Expires is absent', as
 });
 
 test('drag-and-drop upload works', async ({ browser }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
@@ -251,7 +253,7 @@ test('drag-and-drop upload works', async ({ browser }) => {
 });
 
 test('upload shows progress and supports canceling in flight', async ({ browser }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
@@ -317,7 +319,7 @@ test('upload shows progress and supports canceling in flight', async ({ browser 
 });
 
 test('accessible error display for empty and prohibited uploads', async ({ browser }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
@@ -355,7 +357,7 @@ test('accessible error display for empty and prohibited uploads', async ({ brows
 });
 
 test('native HTML multipart form submission works without JavaScript', async ({ browser }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser, { javaScriptEnabled: false });
     const page = await context.newPage();
@@ -383,7 +385,7 @@ test('native HTML multipart form submission works without JavaScript', async ({ 
 test('malformed or out-of-range X-Expires shows unavailable instead of permanent', async ({
   browser,
 }) => {
-  const server = await spawnServer();
+  const server = await spawnServer({ PUBLIC_UI: 'true' });
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
@@ -420,12 +422,10 @@ test('malformed or out-of-range X-Expires shows unavailable instead of permanent
   }
 });
 
-test('UI disabled leaves plain-text GET instructions and POST uploads available', async ({
+test('UI disabled by default leaves plain-text GET instructions and POST uploads available', async ({
   browser,
 }) => {
-  const server = await spawnServer({
-    PUBLIC_UI: 'false',
-  });
+  const server = await spawnServer();
   try {
     const context = await createCleanContext(browser);
     const page = await context.newPage();
