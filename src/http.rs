@@ -55,7 +55,7 @@ use zero_host::{
 };
 
 use crate::{
-    config::{AccessSettings, PreviewSettings, PublicSettings},
+    config::{AccessSettings, FetchSettings, PreviewSettings, PublicSettings},
     db,
 };
 
@@ -138,11 +138,32 @@ impl Drop for UploadGuard {
     }
 }
 
+#[cfg(test)]
+pub(crate) type TestFetcher = Arc<
+    dyn Fn(
+            String,
+            Catalog,
+            zero_host::limits::Permit,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = (
+                            zero_host::limits::Permit,
+                            Result<(zero_host::catalog::Staged, Option<Vec<u8>>), zero_host::fetch::FetchError>,
+                        ),
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct PublicState {
     pub catalog: Catalog,
     pub settings: Arc<PublicSettings>,
     pub access: Arc<AccessSettings>,
+    pub fetch: Arc<FetchSettings>,
+    pub staff: Staff,
     pub media_config: Arc<SandboxConfig>,
     pub csv_cache: Arc<CsvCache>,
     pub poster_cache: PosterCache,
@@ -153,6 +174,8 @@ pub struct PublicState {
     pub server_drain: Duration,
     pub scan_wait: Duration,
     pub shutdown: ShutdownTracker,
+    #[cfg(test)]
+    pub(crate) test_fetcher: Option<TestFetcher>,
 }
 
 #[cfg(test)]
@@ -160,7 +183,9 @@ impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
         let access = AccessSettings::default();
         let limiter = Limiter::new(catalog.pool().clone(), access.limit_config());
+        let staff = Staff::new(catalog.pool().clone());
         Self {
+            staff,
             catalog,
             media_config: Arc::new(SandboxConfig::with_socket_and_scratch(
                 None,
@@ -170,6 +195,7 @@ impl PublicState {
             csv_cache: Arc::new(CsvCache::new(settings.scratch_dir().to_path_buf())),
             settings,
             access: Arc::new(access),
+            fetch: Arc::new(FetchSettings::default()),
             poster_cache: PosterCache::default(),
             limiter,
             scanner: None,
@@ -178,6 +204,8 @@ impl PublicState {
             server_drain: DEFAULT_DRAIN_TIMEOUT,
             scan_wait: DEFAULT_SCAN_WAIT,
             shutdown: ShutdownTracker::default(),
+            #[cfg(test)]
+            test_fetcher: None,
         }
     }
 }
@@ -363,6 +391,7 @@ pub async fn serve(
             .access
             .validate_upload_budget(state.settings.max_bytes)
             .is_err()
+        || state.fetch.validate(state.settings.max_bytes).is_err()
     {
         tracing::error!("invalid access settings");
         return Err(io::Error::new(

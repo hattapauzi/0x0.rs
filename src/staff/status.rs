@@ -72,6 +72,18 @@ pub const ALLOWED_SETTINGS: &[&str] = &[
     "SCAN_NSFW_FRAME_SECONDS",
     "SCAN_NSFW_MAX_FRAMES",
     "SCAN_NSFW_MAX_BYTES",
+    "FETCH_ENABLED",
+    "FETCH_MAX_BYTES",
+    "FETCH_SECONDS",
+    "FETCH_CONNECT_SECONDS",
+    "FETCH_IDLE_SECONDS",
+    "FETCH_REDIRECTS",
+    "FETCH_PORTS",
+    "FETCH_DENY_NETWORKS",
+    "FETCH_STARTS_PER_HOUR",
+    "FETCH_BYTES_PER_HOUR",
+    "FETCHES_PER_TOKEN",
+    "FETCHES_GLOBAL",
 ];
 
 /// Settings intentionally kept out of `GET /status`: secrets, credentials, paths, addresses,
@@ -149,6 +161,18 @@ pub struct ServerSettings {
     pub scan_nsfw_decode_seconds: u64,
     pub scan_nsfw_decoders: usize,
     pub scan_nsfw_uploads: usize,
+    pub fetch_enabled: bool,
+    pub fetch_max_bytes: u64,
+    pub fetch_seconds: u32,
+    pub fetch_connect_seconds: u32,
+    pub fetch_idle_seconds: u32,
+    pub fetch_redirects: u32,
+    pub fetch_ports: String,
+    pub fetch_deny_networks_count: usize,
+    pub fetch_starts_per_hour: u32,
+    pub fetch_bytes_per_hour: u64,
+    pub fetches_per_token: u32,
+    pub fetches_global: u32,
 }
 
 impl Default for ServerSettings {
@@ -190,6 +214,18 @@ impl Default for ServerSettings {
             scan_nsfw_decode_seconds: 120,
             scan_nsfw_decoders: 1,
             scan_nsfw_uploads: 4,
+            fetch_enabled: false,
+            fetch_max_bytes: 536_870_912,
+            fetch_seconds: 300,
+            fetch_connect_seconds: 10,
+            fetch_idle_seconds: 30,
+            fetch_redirects: 3,
+            fetch_ports: "80,443".into(),
+            fetch_deny_networks_count: 0,
+            fetch_starts_per_hour: 60,
+            fetch_bytes_per_hour: 2 * 1024 * 1024 * 1024,
+            fetches_per_token: 4,
+            fetches_global: 16,
         }
     }
 }
@@ -264,6 +300,18 @@ impl ServerSettings {
             SettingValue::new("SCAN_NSFW_DECODE_SECONDS", self.scan_nsfw_decode_seconds),
             SettingValue::new("SCAN_NSFW_DECODERS", self.scan_nsfw_decoders),
             SettingValue::new("SCAN_NSFW_UPLOADS", self.scan_nsfw_uploads),
+            SettingValue::new("FETCH_ENABLED", self.fetch_enabled),
+            SettingValue::new("FETCH_MAX_BYTES", self.fetch_max_bytes),
+            SettingValue::new("FETCH_SECONDS", self.fetch_seconds),
+            SettingValue::new("FETCH_CONNECT_SECONDS", self.fetch_connect_seconds),
+            SettingValue::new("FETCH_IDLE_SECONDS", self.fetch_idle_seconds),
+            SettingValue::new("FETCH_REDIRECTS", self.fetch_redirects),
+            SettingValue::new("FETCH_PORTS", &self.fetch_ports),
+            SettingValue::new("FETCH_DENY_NETWORKS", self.fetch_deny_networks_count),
+            SettingValue::new("FETCH_STARTS_PER_HOUR", self.fetch_starts_per_hour),
+            SettingValue::new("FETCH_BYTES_PER_HOUR", self.fetch_bytes_per_hour),
+            SettingValue::new("FETCHES_PER_TOKEN", self.fetches_per_token),
+            SettingValue::new("FETCHES_GLOBAL", self.fetches_global),
         ]);
         if let Some(policy) = scan_policy {
             out.push(SettingValue::new(

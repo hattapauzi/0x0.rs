@@ -27,6 +27,7 @@ use super::{PublicState, upload::UploadError};
 
 pub const MAX_PART_HEADERS_BYTES: usize = 16 * 1024;
 pub const MAX_FRAMING_BYTES: u64 = 1024 * 1024;
+pub const MAX_URL_FIELD_BYTES: u64 = 4096;
 const MAX_BOUNDARY_LEN: usize = 70;
 const MAX_CONTENT_TYPE_LEN: usize = 4096;
 const MAX_HEADER_LINES: usize = 64;
@@ -195,8 +196,15 @@ pub(crate) async fn receive_with_limits_and_lease(
         )
     };
 
-    let parse_fut = parse_single_file(
-        body, boundary, limits, deadline, tx, start_tx, &eof_ok, permit,
+    let parse_fut = parse_single_part(
+        body,
+        boundary,
+        limits,
+        deadline,
+        ExpectedPart::File,
+        Sink::Channel(tx, Some(start_tx)),
+        &eof_ok,
+        permit,
     );
 
     tokio::pin!(stage_fut);
@@ -229,6 +237,44 @@ pub(crate) async fn receive_with_limits_and_lease(
     }
 }
 
+/// Stream one RFC 7578 multipart request containing a single `url` field (<= 4096 bytes).
+pub async fn receive_url(
+    body: Body,
+    boundary: &str,
+    limits: MultipartLimits,
+) -> Result<String, UploadError> {
+    if !is_valid_boundary(boundary.as_bytes()) {
+        return Err(UploadError::BadRequest);
+    }
+    let deadline = Instant::now()
+        .checked_add(limits.total)
+        .ok_or(UploadError::Unavailable)?;
+    let url_limits = MultipartLimits {
+        max_payload: MAX_URL_FIELD_BYTES,
+        ..limits
+    };
+    let eof_ok = AtomicBool::new(false);
+    let mut out = Vec::new();
+    match parse_single_part(
+        body,
+        boundary,
+        url_limits,
+        deadline,
+        ExpectedPart::Url,
+        Sink::Memory(&mut out),
+        &eof_ok,
+        None,
+    )
+    .await
+    {
+        Ok(_) => String::from_utf8(out).map_err(|_| UploadError::BadRequest),
+        Err(UploadError::TooLarge | UploadError::Empty | UploadError::UrlField) => {
+            Err(UploadError::BadRequest)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn map_stage_error(err: zero_host::catalog::Error) -> UploadError {
     use zero_host::catalog::Error;
     match err {
@@ -249,14 +295,25 @@ fn map_stage_error(err: zero_host::catalog::Error) -> UploadError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedPart {
+    File,
+    Url,
+}
+
+enum Sink<'a> {
+    Channel(mpsc::Sender<Bytes>, Option<oneshot::Sender<()>>),
+    Memory(&'a mut Vec<u8>),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn parse_single_file(
+async fn parse_single_part(
     body: Body,
     boundary: &str,
     limits: MultipartLimits,
     deadline: Instant,
-    tx: mpsc::Sender<Bytes>,
-    start_tx: oneshot::Sender<()>,
+    expected: ExpectedPart,
+    sink: Sink<'_>,
     eof_ok: &AtomicBool,
     permit: Option<&mut Permit>,
 ) -> Result<Option<Vec<u8>>, UploadError> {
@@ -266,8 +323,7 @@ async fn parse_single_file(
         deadline,
         framing_bytes: 0,
         payload_bytes: 0,
-        tx: Some(tx),
-        start_tx: Some(start_tx),
+        sink: Some(sink),
         permit,
     };
 
@@ -279,22 +335,35 @@ async fn parse_single_file(
 
     // 2. Read and strictly validate the single part's headers (bounded before buffering).
     let raw_headers = reader.read_part_headers(&mut carry).await?;
-    let raw_filename = parse_part_headers(&raw_headers)?;
+    let disp = parse_part_headers(&raw_headers)?;
+    let raw_filename = match expected {
+        ExpectedPart::File => match disp.name.as_slice() {
+            b"file" => disp.filename,
+            b"url" => return Err(UploadError::UrlField),
+            _ => return Err(UploadError::BadRequest),
+        },
+        ExpectedPart::Url => {
+            if disp.name.as_slice() != b"url" || disp.filename.is_some() {
+                return Err(UploadError::BadRequest);
+            }
+            None
+        }
+    };
 
-    // 3. Stream file payload bytes until `\r\n--boundary`.
+    // 3. Stream part payload bytes until `\r\n--boundary`.
     reader.stream_part_payload(&delim, &mut carry).await?;
 
     // 4. Require closing `--` (reject second part or malformed delimiter), optional
     //    transport padding, optional CRLF + epilogue, and consume to HTTP EOF.
     reader.consume_close_and_epilogue(&mut carry).await?;
 
-    // 5. Reject zero-byte file after validating the entire form syntax and EOF.
+    // 5. Reject zero-byte part after validating the entire form syntax and EOF.
     if reader.payload_bytes == 0 {
         return Err(UploadError::Empty);
     }
 
     eof_ok.store(true, Ordering::Release);
-    drop(reader.tx.take());
+    drop(reader.sink.take());
     Ok(raw_filename)
 }
 
@@ -304,8 +373,7 @@ struct Parser<'a> {
     deadline: Instant,
     framing_bytes: u64,
     payload_bytes: u64,
-    tx: Option<mpsc::Sender<Bytes>>,
-    start_tx: Option<oneshot::Sender<()>>,
+    sink: Option<Sink<'a>>,
     permit: Option<&'a mut Permit>,
 }
 
@@ -336,17 +404,23 @@ impl Parser<'_> {
                 .map_err(super::upload::map_limit_error)?;
         }
 
-        if let Some(start_tx) = self.start_tx.take() {
-            let _ = start_tx.send(());
-        }
-        let tx = self.tx.as_ref().ok_or(UploadError::Unavailable)?;
-        while !chunk.is_empty() {
-            let slice = if chunk.len() > EMIT_SLICE_LIMIT {
-                chunk.split_to(EMIT_SLICE_LIMIT)
-            } else {
-                std::mem::take(&mut chunk)
-            };
-            tx.send(slice).await.map_err(|_| UploadError::Unavailable)?;
+        match self.sink.as_mut().ok_or(UploadError::Unavailable)? {
+            Sink::Channel(tx, start_tx) => {
+                if let Some(start) = start_tx.take() {
+                    let _ = start.send(());
+                }
+                while !chunk.is_empty() {
+                    let slice = if chunk.len() > EMIT_SLICE_LIMIT {
+                        chunk.split_to(EMIT_SLICE_LIMIT)
+                    } else {
+                        std::mem::take(&mut chunk)
+                    };
+                    tx.send(slice).await.map_err(|_| UploadError::Unavailable)?;
+                }
+            }
+            Sink::Memory(buf) => {
+                buf.extend_from_slice(&chunk);
+            }
         }
         Ok(())
     }
@@ -678,7 +752,12 @@ impl Parser<'_> {
     }
 }
 
-fn parse_part_headers(raw: &[u8]) -> Result<Option<Vec<u8>>, UploadError> {
+struct PartDisposition {
+    name: Vec<u8>,
+    filename: Option<Vec<u8>>,
+}
+
+fn parse_part_headers(raw: &[u8]) -> Result<PartDisposition, UploadError> {
     if raw.is_empty() {
         return Err(UploadError::BadRequest);
     }
@@ -738,9 +817,9 @@ fn parse_part_headers(raw: &[u8]) -> Result<Option<Vec<u8>>, UploadError> {
     parse_content_disposition(disposition)
 }
 
-/// Strictly parse `Content-Disposition: form-data; name="file"; filename="..."` on raw bytes,
+/// Strictly parse `Content-Disposition: form-data; name="..."; filename="..."` on raw bytes,
 /// preserving non-UTF-8 filename bytes intact for `zero_host::names::canonicalize`.
-fn parse_content_disposition(raw: &[u8]) -> Result<Option<Vec<u8>>, UploadError> {
+fn parse_content_disposition(raw: &[u8]) -> Result<PartDisposition, UploadError> {
     let (disp_type, mut rest) = match raw.iter().position(|&b| b == b';') {
         Some(idx) => (&raw[..idx], &raw[idx + 1..]),
         None => return Err(UploadError::BadRequest),
@@ -794,22 +873,19 @@ fn parse_content_disposition(raw: &[u8]) -> Result<Option<Vec<u8>>, UploadError>
         rest = tail.strip_prefix(b";").ok_or(UploadError::BadRequest)?;
     }
 
-    match name.as_deref() {
-        Some(b"file") => {}
-        _ => return Err(UploadError::BadRequest),
-    }
-
-    match (filename, filename_ext) {
+    let name = name.ok_or(UploadError::BadRequest)?;
+    let filename = match (filename, filename_ext) {
         (Some(plain), Some(ext)) => {
             if plain != ext {
                 return Err(UploadError::BadRequest);
             }
-            Ok(Some(plain))
+            Some(plain)
         }
-        (Some(plain), None) => Ok(Some(plain)),
-        (None, Some(ext)) => Ok(Some(ext)),
-        (None, None) => Ok(None),
-    }
+        (Some(plain), None) => Some(plain),
+        (None, Some(ext)) => Some(ext),
+        (None, None) => None,
+    };
+    Ok(PartDisposition { name, filename })
 }
 
 fn decode_rfc5987(raw: &[u8]) -> Result<Vec<u8>, UploadError> {

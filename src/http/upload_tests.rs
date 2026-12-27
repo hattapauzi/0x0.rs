@@ -1109,3 +1109,617 @@ async fn a_waiting_upload_keeps_its_slot(pool: PgPool) {
         () = observe => {}
     }
 }
+
+fn form_part(name: &str, filename: Option<&str>, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("--{B}\r\n").as_bytes());
+    match filename {
+        Some(f) => out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n\r\n")
+                .as_bytes(),
+        ),
+        None => out.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        ),
+    }
+    out.extend_from_slice(payload);
+    out.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+    out
+}
+
+async fn issue_fetch_token(pool: &PgPool, limiter: &zero_host::limits::Limiter) -> (uuid::Uuid, String) {
+    use zero_host::staff::{Secret, Staff, TokenScope};
+    let staff = Staff::new(pool.clone());
+    let _ = staff
+        .bootstrap("admin", Secret::new("test-password-123".into()))
+        .await;
+    let login = staff
+        .login(
+            limiter,
+            "203.0.113.10".parse().unwrap(),
+            "admin",
+            Secret::new("test-password-123".into()),
+        )
+        .await
+        .unwrap();
+    let issued = staff
+        .issue_token(&login.principal, "ci-fetch", TokenScope::Fetch)
+        .await
+        .unwrap();
+    (issued.summary.id, issued.token.expose().to_owned())
+}
+
+fn enable_fetch(state: &mut PublicState) {
+    let mut fetch = (*state.fetch).clone();
+    fetch.enabled = true;
+    state.fetch = Arc::new(fetch);
+}
+
+#[sqlx::test]
+async fn url_upload_disabled_ignores_auth_and_rejects_url_field(pool: PgPool) {
+    let (state, _dir) = test_state(&pool, 4096, Retention::default());
+    assert!(!state.fetch.enabled);
+
+    // 1. url field refused with 400 when FETCH_ENABLED=false.
+    let resp = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, "Bearer 0x0_deadbeef")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form_part(
+                    "url",
+                    None,
+                    b"https://example.org/a.txt",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Authorization header ignored for file uploads when FETCH_ENABLED=false.
+    let ok = public_for_test(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, "Bearer 0x0_deadbeef")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("note.txt", b"hello")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn url_upload_auth_form_validation_and_destination_refusals(pool: PgPool) {
+    let (mut state, _dir) = test_state(&pool, 4096, Retention::default());
+    enable_fetch(&mut state);
+    let (_token_id, token) = issue_fetch_token(&pool, &state.limiter).await;
+
+    // 1. Non-0x0_ Authorization header (e.g. proxy Basic auth) is ignored for file upload.
+    let proxy_ok = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form("proxy.txt", b"via-proxy")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_ok.status(), StatusCode::OK);
+
+    // 2. url field without 0x0_ token -> 401.
+    let no_tok = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form_part(
+                    "url",
+                    None,
+                    b"https://example.org/a.txt",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Wrong 0x0_ token -> 401 BEFORE reading body.
+    let bad_tok = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, "Bearer 0x0_wrong")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Form & URL validation errors -> 400.
+    let over_4096 = vec![b'a'; 4097];
+    for (ct, body) in [
+        (
+            format!("multipart/form-data; boundary={B}"),
+            form("file.txt", b"abc"),
+        ),
+        (
+            format!("multipart/form-data; boundary={B}"),
+            form_part("url", Some("a.txt"), b"https://example.org/a.txt"),
+        ),
+        (
+            format!("multipart/form-data; boundary={B}"),
+            form_part("url", None, &over_4096),
+        ),
+        (
+            format!("multipart/form-data; boundary={B}"),
+            form_part("url", None, b"not-a-url"),
+        ),
+    ] {
+        let resp = public_for_test(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, ct)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Refused destinations -> 422 "URL not allowed" without leaking reason.
+    for refused in [
+        "http://127.0.0.1/a.txt",
+        "http://169.254.169.254/latest/meta-data/",
+        "ftp://8.8.8.8/a.txt",
+        "https://upload.example.test/a.txt",
+    ] {
+        let resp = public_for_test(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={B}"),
+                    )
+                    .body(Body::from(form_part("url", None, refused.as_bytes())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        let body = String::from_utf8(
+            to_bytes(resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("URL not allowed"), "{refused}: {body}");
+    }
+}
+
+#[sqlx::test]
+async fn url_upload_enforces_same_gates_and_token_revocation(pool: PgPool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zero_host::{
+        catalog::{Limits, nsfw, scan},
+        fetch::{FetchError, original_url_filename},
+        media::Sampling,
+    };
+
+    let (mut state, dir) = test_state(&pool, 64 * 1024, Retention::Fixed { days: 7 });
+    enable_fetch(&mut state);
+
+    // Mock clamd returning INFECTED for bytes containing "EICAR-TEST".
+    let clamd_sock = dir.path().join("clamd.sock");
+    let clamd_listener = tokio::net::UnixListener::bind(&clamd_sock).unwrap();
+    tokio::spawn(async move {
+        let signed = sqlx::types::chrono::Utc::now()
+            .format("%a %b %e %H:%M:%S %Y")
+            .to_string();
+        while let Ok((mut stream, _)) = clamd_listener.accept().await {
+            let signed = signed.clone();
+            tokio::spawn(async move {
+                let mut cmd = [0u8; 9];
+                if stream.read_exact(&mut cmd).await.is_err() {
+                    return;
+                }
+                if &cmd == b"zVERSION\0" {
+                    let reply = format!("ClamAV 1.5.5/28218/{signed}\0");
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                } else if &cmd == b"zINSTREAM" {
+                    let mut nul = [0u8; 1];
+                    let _ = stream.read_exact(&mut nul).await;
+                    let mut payload = Vec::new();
+                    loop {
+                        let Ok(len) = stream.read_u32().await else {
+                            return;
+                        };
+                        if len == 0 {
+                            break;
+                        }
+                        let mut buf = vec![0u8; len as usize];
+                        if stream.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        payload.extend_from_slice(&buf);
+                    }
+                    if payload.windows(10).any(|w| w == b"EICAR-TEST") {
+                        let _ = stream.write_all(b"stream: Eicar-Signature FOUND\0").await;
+                    } else {
+                        let _ = stream.write_all(b"stream: OK\0").await;
+                    }
+                }
+            });
+        }
+    });
+
+    // Fake NSFW scorer returning 0.95 (over threshold 0.8) for PNG images.
+    let scorer_sock = dir.path().join("scorer.sock");
+    let scorer_listener = tokio::net::UnixListener::bind(&scorer_sock).unwrap();
+    tokio::spawn(zero_host::nsfw::scorer::serve(
+        scorer_listener,
+        [1; 32],
+        |_| Some(0.95),
+        std::future::pending(),
+    ));
+
+    let scanner = zero_host::scan::Scanner::new(clamd_sock, 64 * 1024);
+    let scorer = zero_host::nsfw::Scorer::new(scorer_sock, Duration::from_secs(5));
+    let decoder = dir.path().join("fake-raster-decoder.sh");
+    // Outputs "2x2\n" for decode-raster size validation, or one frame record
+    // (8-byte ms + FRAME_BYTES) when invoked with --frame-seconds for NSFW scoring.
+    std::fs::write(
+        &decoder,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *--frame-seconds*) exec /usr/bin/head -c {} /dev/zero ;;\n  *) printf '2x2\\n' ;;\nesac\n",
+            8 + zero_host::nsfw::FRAME_BYTES
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let scratch_dir = dir.path().join("scratch");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let mut frames = zero_host::media::sandbox::SandboxConfig::with_socket_and_scratch(
+        None,
+        64 * 1024,
+        scratch_dir,
+    );
+    frames.decode_bin = Some(decoder);
+    state.media_config = Arc::new(frames.clone());
+    state.scanner = Some(scanner.clone());
+    state.catalog = state
+        .catalog
+        .clone()
+        .with_scanner(scanner)
+        .with_scorer(scorer, frames);
+
+    scan::apply(
+        &pool,
+        true,
+        7,
+        Some(&nsfw::Policy {
+            revision: 0,
+            mode: nsfw::Mode::Reject,
+            threshold: 0.8,
+            sampling: Sampling {
+                seconds: 5,
+                max_frames: 4,
+            },
+            max_bytes: 64 * 1024,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Pre-block a payload digest so fetching it via URL is refused (451).
+    let blocked_bytes = b"previously-banned-content";
+    let blocked_staged = state
+        .catalog
+        .stage(stream::iter([Ok(Bytes::from_static(blocked_bytes))]).boxed())
+        .await
+        .unwrap();
+    state
+        .catalog
+        .ensure_scanned(
+            state.scanner.as_ref().unwrap(),
+            &blocked_staged,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let blocked_link = state
+        .catalog
+        .publish(
+            blocked_staged,
+            CanonicalName::new("banned", ".txt"),
+            ByteKind::Text,
+            Retention::Fixed { days: 7 },
+        )
+        .await
+        .unwrap();
+    let content_subj: uuid::Uuid = sqlx::query_scalar(
+        "SELECT p.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = $1",
+    )
+    .bind(&blocked_link.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE fhost.payloads SET blocked = true WHERE subject_id = $1")
+        .bind(content_subj)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 1x1 PNG bytes for NSFW reject gate.
+    let mut png_buf = Vec::new();
+    image::DynamicImage::new_rgba8(2, 2)
+        .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+        .unwrap();
+
+    // Local HTTP server serving test payloads for each gate.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let png_arc = Arc::new(png_buf);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let png = Arc::clone(&png_arc);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let payload: &[u8] = if req.contains("/eicar.txt") {
+                    b"EICAR-TEST-FILE"
+                } else if req.contains("/blocked.txt") {
+                    blocked_bytes
+                } else if req.contains("/nsfw.png") {
+                    png.as_slice()
+                } else if req.contains("/bad.exe") {
+                    b"plain-text-with-bad-ext"
+                } else {
+                    b"clean-fetched-file"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(payload).await;
+            });
+        }
+    });
+
+    let (token_id, token) = issue_fetch_token(&pool, &state.limiter).await;
+    let revoke_on_url = Arc::new(AtomicBool::new(false));
+    let revoke_flag = Arc::clone(&revoke_on_url);
+    let pool_for_hook = pool.clone();
+    state.test_fetcher = Some(Arc::new(move |raw_url, catalog, mut permit| {
+        let revoke = Arc::clone(&revoke_flag);
+        let pool = pool_for_hook.clone();
+        Box::pin(async move {
+            let parsed = reqwest::Url::parse(&raw_url).unwrap();
+            let target = format!("http://{}{}", srv_addr, parsed.path());
+            let resp = reqwest::get(&target).await.unwrap();
+            let bytes = resp.bytes().await.unwrap();
+            permit.charge(bytes.len() as u64).await.unwrap();
+            if revoke.load(Ordering::SeqCst) {
+                sqlx::query("UPDATE fhost.api_tokens SET revoked_at = clock_timestamp() WHERE id = $1")
+                    .bind(token_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let staged = catalog
+                .stage_with(
+                    stream::iter([Ok(bytes)]).boxed(),
+                    Limits::default(),
+                    900_000,
+                )
+                .await
+                .map_err(|_| FetchError::Unavailable);
+            let name = original_url_filename(&parsed);
+            (permit, staged.map(|s| (s, name)))
+        })
+    }));
+
+    let post_url = |url: &str| {
+        public_for_test(state.clone()).oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form_part("url", None, url.as_bytes())))
+                .unwrap(),
+        )
+    };
+
+    // Clean URL upload succeeds and uses original URL segment name.
+    let ok = post_url("https://public.example.test/hello.txt").await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(ok.headers().contains_key("x-expires"));
+    let ok_body = String::from_utf8(to_bytes(ok.into_body(), 1024).await.unwrap().to_vec()).unwrap();
+    assert!(ok_body.trim().ends_with(".txt"), "{ok_body}");
+
+    // Same gates: EICAR (451), blocked digest (451), NSFW reject (451), prohibited .exe (415).
+    assert_eq!(
+        post_url("https://public.example.test/eicar.txt").await.unwrap().status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert_eq!(
+        post_url("https://public.example.test/blocked.txt").await.unwrap().status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert_eq!(
+        post_url("https://public.example.test/nsfw.png").await.unwrap().status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert_eq!(
+        post_url("https://public.example.test/bad.exe").await.unwrap().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Revoking token mid-fetch refuses before publishing (401).
+    revoke_on_url.store(true, Ordering::SeqCst);
+    assert_eq!(
+        post_url("https://public.example.test/revoked.txt").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test]
+async fn url_upload_rate_limit_and_client_disconnect(pool: PgPool) {
+    use zero_host::{
+        catalog::Limits,
+        fetch::{FetchError, original_url_filename},
+        limits::{LimitConfig, Limiter},
+    };
+
+    let (mut state, _dir) = test_state(&pool, 4096, Retention::default());
+    enable_fetch(&mut state);
+    state.limiter = Limiter::new(
+        pool.clone(),
+        LimitConfig {
+            fetch_starts_per_hour: 1,
+            ..LimitConfig::default()
+        },
+    );
+    let (_token_id, token) = issue_fetch_token(&pool, &state.limiter).await;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let started_hook = Arc::clone(&started);
+    let dropped_hook = Arc::clone(&dropped);
+    let block_first = Arc::new(AtomicBool::new(false));
+    let block_hook = Arc::clone(&block_first);
+    state.test_fetcher = Some(Arc::new(move |raw_url, catalog, mut permit| {
+        let started = Arc::clone(&started_hook);
+        let dropped = Arc::clone(&dropped_hook);
+        let should_block = block_hook.load(Ordering::SeqCst);
+        Box::pin(async move {
+            struct DropFlag(Arc<AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            if should_block {
+                let _guard = DropFlag(dropped);
+                started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            let parsed = reqwest::Url::parse(&raw_url).unwrap();
+            let data = Bytes::from_static(b"fetched-once");
+            permit.charge(data.len() as u64).await.unwrap();
+            let staged = catalog
+                .stage_with(
+                    stream::iter([Ok(data)]).boxed(),
+                    Limits::default(),
+                    900_000,
+                )
+                .await
+                .map_err(|_| FetchError::Unavailable);
+            (permit, staged.map(|s| (s, original_url_filename(&parsed))))
+        })
+    }));
+
+    // 1. First URL upload succeeds; second exceeds fetch_starts_per_hour=1 -> 429.
+    let first = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form_part("url", None, b"https://public.example.test/one.txt")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let limited = public_for_test(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={B}"),
+                )
+                .body(Body::from(form_part("url", None, b"https://public.example.test/two.txt")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Dropping the request future mid-fetch (client disconnect) cancels the in-flight fetch.
+    state.limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    block_first.store(true, Ordering::SeqCst);
+    let router = public_for_test(state);
+    let handle = tokio::spawn(async move {
+        let _ = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={B}"),
+                    )
+                    .body(Body::from(form_part("url", None, b"https://public.example.test/hang.txt")))
+                    .unwrap(),
+            )
+            .await;
+    });
+    started.notified().await;
+    handle.abort();
+    let _ = handle.await;
+    assert!(dropped.load(Ordering::SeqCst));
+}
