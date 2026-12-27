@@ -18,6 +18,7 @@ use zero_host::{
     },
     limits::{Class, LimitError, Permit, RateKey},
     media,
+    metrics::{Metrics, UploadOutcome, UploadSource},
     names::{NameError, canonicalize},
     scan::Scanner,
     staff::{StaffError, TOKEN_PREFIX},
@@ -58,23 +59,27 @@ pub enum UploadError {
 }
 
 impl UploadError {
-    fn outcome_label(self) -> &'static str {
+    fn metric_outcome(self) -> UploadOutcome {
         match self {
-            Self::BadRequest | Self::UrlField => "bad_request",
-            Self::Unauthorized => "unauthorized",
-            Self::Restricted => "restricted",
-            Self::Timeout => "timeout",
-            Self::TooLarge => "too_large",
-            Self::UnsupportedMedia => "unsupported_media",
-            Self::Empty => "empty",
-            Self::Unscannable => "unscannable",
-            Self::UrlNotAllowed => "url_not_allowed",
-            Self::BadGateway => "bad_gateway",
-            Self::GatewayTimeout => "gateway_timeout",
-            Self::RateLimited(_) => "rate_limited",
-            Self::Saturated(_) => "saturated",
-            Self::Unavailable => "unavailable",
+            Self::BadRequest | Self::UrlField => UploadOutcome::BadRequest,
+            Self::Unauthorized => UploadOutcome::Unauthorized,
+            Self::Restricted => UploadOutcome::Restricted,
+            Self::Timeout => UploadOutcome::Timeout,
+            Self::TooLarge => UploadOutcome::TooLarge,
+            Self::UnsupportedMedia => UploadOutcome::UnsupportedMedia,
+            Self::Empty => UploadOutcome::Empty,
+            Self::Unscannable => UploadOutcome::Unscannable,
+            Self::UrlNotAllowed => UploadOutcome::UrlNotAllowed,
+            Self::BadGateway => UploadOutcome::BadGateway,
+            Self::GatewayTimeout => UploadOutcome::GatewayTimeout,
+            Self::RateLimited(_) => UploadOutcome::RateLimited,
+            Self::Saturated(_) => UploadOutcome::Saturated,
+            Self::Unavailable => UploadOutcome::Unavailable,
         }
+    }
+
+    fn outcome_label(self) -> &'static str {
+        self.metric_outcome().as_str()
     }
 
     fn into_public(self) -> PublicError {
@@ -115,13 +120,78 @@ pub(super) fn map_limit_error(err: LimitError) -> UploadError {
     }
 }
 
+struct UploadMetricsGuard<'a> {
+    metrics: &'a Metrics,
+    source: UploadSource,
+    started: Instant,
+    in_flight: bool,
+    finished: bool,
+}
+
+impl<'a> UploadMetricsGuard<'a> {
+    fn new(metrics: &'a Metrics, source: UploadSource) -> Self {
+        Self {
+            metrics,
+            source,
+            started: Instant::now(),
+            in_flight: false,
+            finished: false,
+        }
+    }
+
+    fn set_source(&mut self, source: UploadSource) {
+        self.source = source;
+    }
+
+    fn enter_in_flight(&mut self) {
+        if !self.in_flight {
+            self.metrics.begin_upload(self.source);
+            self.in_flight = true;
+        }
+    }
+
+    fn leave_in_flight(&mut self) {
+        if self.in_flight {
+            self.metrics.end_in_flight(self.source);
+            self.in_flight = false;
+        }
+    }
+
+    fn finish(mut self, outcome: UploadOutcome) {
+        self.leave_in_flight();
+        self.metrics
+            .record_upload_finished(self.source, outcome, self.started.elapsed());
+        self.finished = true;
+    }
+}
+
+impl Drop for UploadMetricsGuard<'_> {
+    fn drop(&mut self) {
+        self.leave_in_flight();
+        if !self.finished {
+            self.metrics.record_upload_finished(
+                self.source,
+                UploadOutcome::Aborted,
+                self.started.elapsed(),
+            );
+        }
+    }
+}
+
 pub async fn upload(State(state): State<PublicState>, request: Request) -> Response {
     let accept = request.headers().get(header::ACCEPT).cloned();
-    match handle_upload(state, request).await {
-        Ok(response) => response,
-        Err(err) => err
-            .into_public()
-            .response(accept.as_ref(), Surface::Canonical),
+    let mut metrics_guard = UploadMetricsGuard::new(&state.metrics, UploadSource::File);
+    let result = handle_upload(&state, request, &mut metrics_guard).await;
+    match result {
+        Ok(response) => {
+            metrics_guard.finish(UploadOutcome::Ok);
+            response
+        }
+        Err(err) => {
+            metrics_guard.finish(err.metric_outcome());
+            err.into_public()
+                .response(accept.as_ref(), Surface::Canonical)
+        }
     }
 }
 
@@ -252,7 +322,11 @@ fn map_fetch_error(err: FetchError) -> UploadError {
     }
 }
 
-async fn handle_upload(state: PublicState, request: Request) -> Result<Response, UploadError> {
+async fn handle_upload(
+    state: &PublicState,
+    request: Request,
+    metrics_guard: &mut UploadMetricsGuard<'_>,
+) -> Result<Response, UploadError> {
     if state.shutdown.is_stopping() {
         return Err(UploadError::Unavailable);
     }
@@ -275,7 +349,8 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
     if state.fetch.enabled
         && let Some(bearer) = extract_fetch_bearer(request.headers())?
     {
-        return handle_url_upload(&state, request, ip, &bearer).await;
+        metrics_guard.set_source(UploadSource::Url);
+        return handle_url_upload(state, request, ip, &bearer, metrics_guard).await;
     }
 
     let boundary = multipart::parse_boundary(request.headers())?;
@@ -302,14 +377,22 @@ async fn handle_upload(state: PublicState, request: Request) -> Result<Response,
         .map_err(map_limit_error)?;
 
     let upload_guard = state.shutdown.begin_upload();
+    metrics_guard.enter_in_flight();
     let keep_alive = permit.keep_alive();
-    let result = run_file_upload(&state, request, &boundary, ip, &key, &mut permit).await;
+    let result = run_file_upload(state, request, &boundary, ip, &key, &mut permit).await;
     drop(keep_alive);
     let _ = permit.release().await;
+    metrics_guard.leave_in_flight();
     drop(upload_guard);
     match result {
-        Err(UploadError::UrlField) if state.fetch.enabled => Err(UploadError::Unauthorized),
-        Err(UploadError::UrlField) => Err(UploadError::BadRequest),
+        Err(UploadError::UrlField) if state.fetch.enabled => {
+            metrics_guard.set_source(UploadSource::Url);
+            Err(UploadError::Unauthorized)
+        }
+        Err(UploadError::UrlField) => {
+            metrics_guard.set_source(UploadSource::Url);
+            Err(UploadError::BadRequest)
+        }
         other => other,
     }
 }
@@ -319,6 +402,7 @@ async fn handle_url_upload(
     request: Request,
     ip: IpAddr,
     bearer: &str,
+    metrics_guard: &mut UploadMetricsGuard<'_>,
 ) -> Result<Response, UploadError> {
     let token_id = verify_fetch_token(state, bearer).await?;
     let boundary = multipart::parse_boundary(request.headers())?;
@@ -344,10 +428,12 @@ async fn handle_url_upload(
         .map_err(map_limit_error)?;
 
     let upload_guard = state.shutdown.begin_upload();
+    metrics_guard.enter_in_flight();
     let keep_alive = permit.keep_alive();
     let result = run_url_upload(state, &raw_url, bearer, token_id, ip, &key, &mut permit).await;
     drop(keep_alive);
     let _ = permit.release().await;
+    metrics_guard.leave_in_flight();
     drop(upload_guard);
 
     let outcome = match &result {
@@ -369,6 +455,7 @@ async fn run_url_upload(
 ) -> Result<Response, UploadError> {
     let scanner = required_scanner(state).await?;
 
+    let recv_started = Instant::now();
     #[cfg(test)]
     let (staged, raw_filename) = if let Some(hook) = &state.test_fetcher {
         let taken = std::mem::replace(
@@ -389,6 +476,9 @@ async fn run_url_upload(
 
     #[cfg(not(test))]
     let (staged, raw_filename) = fetch_real(state, raw_url, permit).await?;
+    state
+        .metrics
+        .record_upload_receive(UploadSource::Url, recv_started.elapsed(), staged.size());
 
     finish_staged_upload(
         state,
@@ -399,6 +489,7 @@ async fn run_url_upload(
         key,
         permit,
         Some(bearer),
+        UploadSource::Url,
     )
     .await
 }
@@ -438,9 +529,24 @@ async fn run_file_upload(
     // Without a healthy scanner no body byte is read.
     let scanner = required_scanner(state).await?;
 
+    let recv_started = Instant::now();
     let (staged, raw_filename) =
         multipart::receive(request.into_body(), boundary, state, Some(permit)).await?;
-    finish_staged_upload(state, scanner, staged, raw_filename, ip, key, permit, None).await
+    state
+        .metrics
+        .record_upload_receive(UploadSource::File, recv_started.elapsed(), staged.size());
+    finish_staged_upload(
+        state,
+        scanner,
+        staged,
+        raw_filename,
+        ip,
+        key,
+        permit,
+        None,
+        UploadSource::File,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +559,7 @@ async fn finish_staged_upload(
     key: &RateKey,
     permit: &mut Permit,
     fetch_bearer: Option<&str>,
+    source: UploadSource,
 ) -> Result<Response, UploadError> {
     let received = Instant::now();
 
@@ -473,7 +580,12 @@ async fn finish_staged_upload(
     })?;
 
     // Before any decoder sees the bytes.
-    check(state, scanner, &staged, name.extension(), received, permit).await?;
+    let checks_started = Instant::now();
+    let check_res = check(state, scanner, &staged, name.extension(), received, permit).await;
+    state
+        .metrics
+        .record_upload_checks(source, checks_started.elapsed());
+    check_res?;
 
     // Validate media-signature uploads once before publication; never probe on page view.
     // Skip wasted decode/sandbox work when the canonical extension cannot serve inline media.

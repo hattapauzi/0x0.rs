@@ -28,13 +28,14 @@ use std::{
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{Method, StatusCode, Uri, header},
-    middleware::Next,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ipnet::IpNet;
 use sqlx::PgPool;
+use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{Notify, watch},
@@ -46,9 +47,10 @@ use zero_host::{
     csv::CsvCache,
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
+    metrics::{HttpListener, Metrics},
     scan::Scanner,
     staff::{
-        Staff,
+        Secret, Staff,
         preview::Previews,
         status::{ServerSettings, StatusMonitor, StatusSockets},
     },
@@ -174,6 +176,8 @@ pub struct PublicState {
     pub server_drain: Duration,
     pub scan_wait: Duration,
     pub shutdown: ShutdownTracker,
+    pub metrics: Arc<Metrics>,
+    pub metrics_token: Option<Secret>,
     #[cfg(test)]
     pub(crate) test_fetcher: Option<TestFetcher>,
 }
@@ -182,7 +186,9 @@ pub struct PublicState {
 impl PublicState {
     pub(crate) fn for_test(catalog: Catalog, settings: Arc<PublicSettings>) -> Self {
         let access = AccessSettings::default();
-        let limiter = Limiter::new(catalog.pool().clone(), access.limit_config());
+        let metrics = Arc::new(Metrics::default());
+        let limiter =
+            Limiter::new(catalog.pool().clone(), access.limit_config()).with_metrics(Arc::clone(&metrics));
         let staff = Staff::new(catalog.pool().clone());
         Self {
             staff,
@@ -204,6 +210,8 @@ impl PublicState {
             server_drain: DEFAULT_DRAIN_TIMEOUT,
             scan_wait: DEFAULT_SCAN_WAIT,
             shutdown: ShutdownTracker::default(),
+            metrics,
+            metrics_token: None,
             #[cfg(test)]
             test_fetcher: None,
         }
@@ -225,6 +233,7 @@ pub(crate) fn public_for_test(state: PublicState) -> Router {
 
 pub fn public(state: PublicState) -> Router {
     let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
+    let metrics = Arc::clone(&state.metrics);
     Router::new()
         .route(
             "/",
@@ -247,6 +256,10 @@ pub fn public(state: PublicState) -> Router {
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(trusted, client::layer))
+        .layer(middleware::from_fn_with_state(
+            (metrics, HttpListener::Public),
+            count_http_requests,
+        ))
 }
 
 async fn grid_js() -> Response {
@@ -335,6 +348,25 @@ struct InternalState {
     shutdown: ShutdownTracker,
 }
 
+#[derive(Clone)]
+struct MetricsEndpointState {
+    pool: PgPool,
+    shutdown: ShutdownTracker,
+    metrics: Arc<Metrics>,
+    status: Arc<StatusMonitor>,
+    token: Secret,
+}
+
+async fn count_http_requests(
+    State((metrics, listener)): State<(Arc<Metrics>, HttpListener)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let resp = next.run(req).await;
+    metrics.record_http_response(listener, resp.status().as_u16());
+    resp
+}
+
 #[cfg(test)]
 pub fn internal(pool: PgPool) -> Router {
     internal_with_staff(pool, None)
@@ -349,15 +381,29 @@ pub fn internal_with_staff(pool: PgPool, staff_state: Option<staff::StaffState>)
     internal_with_staff_and_shutdown(pool, staff_state, shutdown)
 }
 
+#[cfg(test)]
 pub fn internal_with_staff_and_shutdown(
     pool: PgPool,
     staff_state: Option<staff::StaffState>,
     shutdown: ShutdownTracker,
 ) -> Router {
+    internal_with_all(pool, staff_state, shutdown, Arc::new(Metrics::default()), None)
+}
+
+fn internal_with_all(
+    pool: PgPool,
+    staff_state: Option<staff::StaffState>,
+    shutdown: ShutdownTracker,
+    metrics: Arc<Metrics>,
+    metrics_endpoint: Option<MetricsEndpointState>,
+) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(InternalState { pool, shutdown });
+    if let Some(metrics_state) = metrics_endpoint {
+        router = router.route("/metrics", get(serve_metrics).with_state(metrics_state));
+    }
     if let Some(staff_state) = staff_state {
         let trusted = staff_state.trusted_proxies.clone();
         router = router.merge(staff::outside_v1(staff_state.clone()));
@@ -369,7 +415,50 @@ pub fn internal_with_staff_and_shutdown(
             .layer(axum::middleware::from_fn_with_state(trusted, client::layer));
         router = router.nest("/api/v1", api);
     }
-    router
+    router.layer(middleware::from_fn_with_state(
+        (metrics, HttpListener::Admin),
+        count_http_requests,
+    ))
+}
+
+async fn serve_metrics(State(state): State<MetricsEndpointState>, headers: HeaderMap) -> Response {
+    if !valid_bearer_token(&headers, &state.token) {
+        return no_store(StatusCode::UNAUTHORIZED);
+    }
+    let shared = state.status.metrics_snapshot().await;
+    let body = state
+        .metrics
+        .render(&state.pool, state.shutdown.is_stopping(), shared.as_ref());
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, zero_host::metrics::CONTENT_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn valid_bearer_token(headers: &HeaderMap, expected: &Secret) -> bool {
+    let mut vals = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(val) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    let Some((scheme, token)) = raw.trim().split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let token = token.trim_start();
+    bool::from(token.as_bytes().ct_eq(expected.expose().as_bytes()))
 }
 
 pub async fn serve(
@@ -403,6 +492,16 @@ pub async fn serve(
     let (scan_stop_tx, scan_stop_rx) = watch::channel(false);
     state.catalog = state.catalog.with_scan_stop(scan_stop_rx);
 
+    let status_monitor = if state.access.staff_origin.is_some() || state.metrics_token.is_some() {
+        Some(Arc::new(StatusMonitor::new(
+            state.catalog.clone(),
+            state.status_sockets.clone(),
+            state.status_settings.clone(),
+        )))
+    } else {
+        None
+    };
+
     let staff_state = match state.access.staff_origin.as_deref() {
         Some(origin) => {
             let trusted: Arc<[IpNet]> = state.access.trusted_proxies.as_slice().into();
@@ -412,11 +511,6 @@ pub async fn serve(
                 preview.pictures as usize,
                 preview.text_bytes as usize,
                 state.access.preview_sandbox(state.settings.scratch_dir()),
-            );
-            let status_monitor = StatusMonitor::new(
-                state.catalog.clone(),
-                state.status_sockets.clone(),
-                state.status_settings.clone(),
             );
             let built = staff::StaffState::new(
                 staff_service,
@@ -435,12 +529,20 @@ pub async fn serve(
                 tracing::error!("invalid staff_origin");
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid staff_origin")
             })?
-            .with_status(status_monitor)
+            .with_status(Arc::clone(status_monitor.as_ref().expect("status monitor")))
             .with_shutdown(state.shutdown.clone());
             Some(built)
         }
         None => None,
     };
+
+    let metrics_endpoint = state.metrics_token.as_ref().map(|token| MetricsEndpointState {
+        pool: pool.clone(),
+        shutdown: state.shutdown.clone(),
+        metrics: Arc::clone(&state.metrics),
+        status: Arc::clone(status_monitor.as_ref().expect("status monitor")),
+        token: token.clone(),
+    });
 
     if !db::ready(&pool).await {
         tracing::error!("database schema is not ready");
@@ -504,6 +606,7 @@ pub async fn serve(
     });
 
     let shutdown = state.shutdown.clone();
+    let metrics = Arc::clone(&state.metrics);
     let drain_total = state.server_drain;
 
     let public_server = tokio::spawn(async move {
@@ -520,8 +623,14 @@ pub async fn serve(
     let admin_server = tokio::spawn(async move {
         axum::serve(
             admin_listener,
-            internal_with_staff_and_shutdown(admin_pool, staff_state, admin_shutdown)
-                .into_make_service_with_connect_info::<SocketAddr>(),
+            internal_with_all(
+                admin_pool,
+                staff_state,
+                admin_shutdown,
+                metrics,
+                metrics_endpoint,
+            )
+            .into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(wait_for_stop(admin_stop_rx))
         .await

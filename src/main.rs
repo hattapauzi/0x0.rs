@@ -28,6 +28,7 @@ use zero_host::{
     csv::CsvCache,
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
+    metrics::Metrics,
     media::{self, sandbox::SandboxConfig},
     nsfw,
     scan::Scanner,
@@ -795,7 +796,8 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         settings.public.max_bytes,
         settings.public.scratch_dir().to_path_buf(),
     ));
-    let limiter = Limiter::new(pool.clone(), limit_config);
+    let metrics = Arc::new(Metrics::default());
+    let limiter = Limiter::new(pool.clone(), limit_config).with_metrics(Arc::clone(&metrics));
     let staff = Staff::new(pool.clone());
     let scanner = settings
         .scan_clamd_socket
@@ -820,6 +822,8 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
         server_drain: settings.server_drain,
         scan_wait: settings.scan_wait,
         shutdown: http::ShutdownTracker::default(),
+        metrics,
+        metrics_token: settings.metrics_token,
         #[cfg(test)]
         test_fetcher: None,
     };

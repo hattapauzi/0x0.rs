@@ -277,6 +277,8 @@ services:
       PUBLIC_BIND: 0.0.0.0:8080
       ADMIN_BIND: 0.0.0.0:8082
       SERVER_DRAIN_SECONDS:
+      METRICS_TOKEN:
+      METRICS_TOKEN_FILE:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://127.0.0.1:${PUBLIC_PORT:-8081}}
       STORAGE_BACKEND: local
       STORAGE_ROOT: /var/lib/0x0/data
