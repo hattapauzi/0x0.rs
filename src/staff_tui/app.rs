@@ -983,8 +983,10 @@ impl App {
 
         if let Some(flow) = self.action.as_mut()
             && flow.state == action::State::Unknown
+            && flow.reload_ids.remove(&request.id)
+            && result.is_err()
         {
-            flow.reload_ids.remove(&request.id);
+            flow.reload_failed = true;
         }
 
         let screen_scoped = matches!(
@@ -1257,10 +1259,12 @@ impl App {
                     } else {
                         self.previous_screen
                     };
-                    self.screen_epoch += 1;
                     self.file = None;
                     self.screen = back;
                 }
+                // A page asked for before this reload must not land in the new list.
+                self.screen_epoch += 1;
+                self.reset_list_loading();
                 self.load_current_screen()
             }
             Failure::Conflict(reason) => {
@@ -1501,9 +1505,15 @@ impl App {
         );
         update_list(&mut self.unchecked, remove_unchecked, kind);
 
+        // `allow` answers per file, and another block can keep one of them blocked.
+        if kind == ActionKind::Allow {
+            self.blocked.rows.retain(|r| {
+                !acted_subjects.contains(&r.subject)
+                    || outcomes.get(&r.subject).is_none_or(|(blocked, _)| *blocked)
+            });
+        }
         let remove_blocked = match kind {
             ActionKind::Recheck => true,
-            ActionKind::Allow => outcomes.values().any(|(blocked, _)| !*blocked),
             ActionKind::Restore => any_unblocked,
             _ => false,
         };
@@ -2892,5 +2902,74 @@ mod tests {
         } else {
             panic!("expected ActionPreview");
         }
+    }
+
+    #[test]
+    fn allowing_several_keeps_blocked_rows_that_stay_blocked() {
+        let (mut app, reqs) = App::new(admin_me());
+        let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = app.answer(
+            reqs[2].clone(),
+            Ok(json!({ "files": [file_json(s1, "a.jpg"), file_json(s2, "b.jpg")], "next_after": null })),
+        );
+        app.review_tab = ReviewTab::Blocked;
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s1, s2]));
+        let _ = app.apply_action_success(
+            ActionKind::Allow,
+            &json!({ "results": [
+                { "subject_id": s1.to_string(), "digest_blocked": false },
+                { "subject_id": s2.to_string(), "digest_blocked": true },
+            ] }),
+        );
+        let left: Vec<Uuid> = app.blocked.rows.iter().map(|r| r.subject).collect();
+        assert_eq!(left, vec![s2]);
+    }
+
+    #[test]
+    fn a_page_asked_before_a_not_found_reload_is_dropped() {
+        let (mut app, reqs) = App::new(admin_me());
+        let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "a.jpg")], "next_after": s1.to_string() })),
+        );
+        let next = app.event(key(KeyCode::PageDown));
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s1]));
+        let preview = app.issue(RequestKind::ActionPreview { body: json!({}) });
+        app.action.as_mut().unwrap().request_id = Some(preview.id);
+        let reload = app.answer(preview, Err(Failure::NotFound));
+        assert!(!reload.is_empty());
+        let _ = app.answer(
+            next[0].clone(),
+            Ok(json!({ "files": [file_json(s2, "stale.jpg")], "next_after": null })),
+        );
+        assert_eq!(app.flagged.rows.len(), 1, "stale page must be dropped");
+        assert!(!app.flagged.loading_more);
+    }
+
+    #[test]
+    fn a_failed_reload_after_an_unknown_result_is_remembered() {
+        let (mut app, reqs) = App::new(admin_me());
+        let s1 = Uuid::new_v4();
+        let _ = app.answer(
+            reqs[0].clone(),
+            Ok(json!({ "files": [file_json(s1, "a.jpg")], "next_after": null })),
+        );
+        app.action = Some(action::Flow::for_files(Role::Admin, vec![s1]));
+        let apply = app.issue(RequestKind::ActionApply {
+            kind: ActionKind::Ban,
+            body: json!({}),
+        });
+        app.action.as_mut().unwrap().request_id = Some(apply.id);
+        let reload = app.answer(apply, Err(Failure::Unknown));
+        for (i, request) in reload.into_iter().enumerate() {
+            let result = if i == 0 {
+                Err(Failure::Offline)
+            } else {
+                Ok(json!({ "files": [], "next_after": null }))
+            };
+            let _ = app.answer(request, result);
+        }
+        assert!(app.action.as_ref().unwrap().reload_failed);
     }
 }

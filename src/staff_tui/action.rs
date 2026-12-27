@@ -198,6 +198,7 @@ pub struct Flow {
     pub elapsed_seconds: u64,
     pub request_id: Option<u64>,
     pub reload_ids: BTreeSet<u64>,
+    pub reload_failed: bool,
 }
 
 fn offered_for_files(role: Role) -> Vec<ActionKind> {
@@ -244,6 +245,7 @@ impl Flow {
             elapsed_seconds: 0,
             request_id: None,
             reload_ids: BTreeSet::new(),
+            reload_failed: false,
         }
     }
 
@@ -298,6 +300,7 @@ impl Flow {
             elapsed_seconds: 0,
             request_id: None,
             reload_ids: BTreeSet::new(),
+            reload_failed: false,
         }
     }
 
@@ -459,17 +462,17 @@ impl Flow {
         if let Some((num, mult)) = unit
             && let Ok(n) = num.parse::<u64>()
         {
-            return n
-                .checked_mul(mult)
-                .filter(|&secs| secs > 0)
-                .map(HoldValue::Seconds)
-                .ok_or("hold duration must be greater than zero");
+            return match n.checked_mul(mult) {
+                None => Err("duration is too long"),
+                Some(0) => Err("duration must be greater than zero"),
+                Some(secs) => Ok(HoldValue::Seconds(secs)),
+            };
         }
         if let Ok(secs) = trimmed.parse::<u64>() {
             return if secs > 0 {
                 Ok(HoldValue::Seconds(secs))
             } else {
-                Err("hold duration must be greater than zero")
+                Err("duration must be greater than zero")
             };
         }
         if DateTime::parse_from_rfc3339(trimmed).is_ok() {
@@ -890,5 +893,9 @@ mod tests {
         );
         assert!(Flow::parse_hold("0").is_err());
         assert!(Flow::parse_hold("not-a-hold").is_err());
+        assert_eq!(
+            Flow::parse_hold("999999999999999999d"),
+            Err("duration is too long")
+        );
     }
 }

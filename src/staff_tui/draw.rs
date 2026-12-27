@@ -816,7 +816,12 @@ fn draw_action(flow: &Flow, area: Rect, frame: &mut Frame) {
             lines.push(Line::raw(
                 "The confirmation was sent, but the connection dropped.",
             ));
-            if flow.reload_ids.is_empty() {
+            if flow.reload_ids.is_empty() && flow.reload_failed {
+                lines.push(Line::raw("Reload failed: what is shown may be old."));
+                lines.push(Line::raw(
+                    "Press Enter or Esc, then r, before acting again.",
+                ));
+            } else if flow.reload_ids.is_empty() {
                 lines.push(Line::raw(
                     "Reloaded current state. Press Enter or Esc to close and review before acting again.",
                 ));
@@ -1328,5 +1333,21 @@ mod tests {
         terminal.draw(|f| draw(&app, f)).unwrap();
         let running_text = buffer_text(terminal.backend());
         assert!(running_text.contains("14s"), "{running_text}");
+    }
+
+    #[test]
+    fn unknown_result_says_when_the_reload_failed() {
+        let (mut app, _) = App::new(admin_me());
+        let mut flow = crate::staff_tui::action::Flow::for_files(Role::Admin, vec![Uuid::new_v4()]);
+        flow.state = crate::staff_tui::action::State::Unknown;
+        app.action = Some(flow);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        assert!(buffer_text(terminal.backend()).contains("Reloaded current state"));
+        app.action.as_mut().unwrap().reload_failed = true;
+        terminal.draw(|f| draw(&app, f)).unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(!text.contains("Reloaded current state"), "{text}");
+        assert!(text.contains("Reload failed"), "{text}");
     }
 }
