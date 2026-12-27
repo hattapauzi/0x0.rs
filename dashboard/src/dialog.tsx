@@ -2,6 +2,7 @@
 // session check hides the page around it.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import './dialog.css';
+import { hold } from './route';
 
 interface Props {
   title: string;
@@ -25,13 +26,15 @@ export function Dialog({ title, busy = false, question, onClose, children }: Pro
     if (!dialog.open) dialog.showModal();
     return () => {
       dialog.close();
-      // The opener may be gone, as the button of a removed row is.
-      if (opener?.isConnected) return opener.focus();
-      const title = document.querySelector<HTMLElement>('main h1');
-      if (title) {
-        title.tabIndex = -1;
-        title.focus();
-      }
+      // After the commit: the opener may be removed by the very render that removes this panel.
+      queueMicrotask(() => {
+        if (opener?.isConnected) return opener.focus();
+        const title = document.querySelector<HTMLElement>('main h1');
+        if (title) {
+          title.tabIndex = -1;
+          title.focus();
+        }
+      });
     };
   }, []);
 
@@ -41,6 +44,11 @@ export function Dialog({ title, busy = false, question, onClose, children }: Pro
     addEventListener('beforeunload', warn);
     return () => removeEventListener('beforeunload', warn);
   }, [busy]);
+
+  // The back button would take the page, and this panel with it, away: stay, and ask where one is asked.
+  useEffect(() => {
+    if (busy || question) return hold(() => busy || setAsking(true));
+  }, [busy, question]);
 
   function close() {
     if (busy) return;

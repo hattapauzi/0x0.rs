@@ -30,7 +30,7 @@
   font-weight: 600;
 }
 
-.rows {
+.files {
   margin: 12px 0;
   padding: 0;
   list-style: none;
@@ -38,14 +38,14 @@
 }
 
 /* Nothing in a row may paint outside it, whatever a name holds. */
-.rows li {
+.files li {
   display: flex;
   overflow: hidden;
   contain: paint;
   border-bottom: 1px solid var(--line);
 }
 
-.rows label {
+.files label {
   display: grid;
   flex: none;
   place-items: center;
@@ -54,12 +54,12 @@
   cursor: pointer;
 }
 
-.rows input {
+.files input {
   width: 20px;
   min-height: 20px;
 }
 
-.rows a {
+.files a {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -69,32 +69,28 @@
   text-decoration: none;
 }
 
-.rows a:focus-visible {
+.files a:focus-visible {
   outline-offset: -3px;
 }
 
-.rows li:has([aria-current]) {
+.files li:has([aria-current]) {
   background: var(--pick);
 }
 
-.rows .name {
+.files .name {
   display: flex;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.rows .name bdi:first-child {
+.files .name bdi:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
 }
 
-.rows .name bdi:last-child {
+.files .name bdi:last-child {
   flex: none;
-}
-
-.soft {
-  color: var(--soft);
 }
 
 .bulk {

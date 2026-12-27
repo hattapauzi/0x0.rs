@@ -114,6 +114,10 @@ input {
   margin-bottom: 14px;
 }
 
+.soft {
+  color: var(--soft);
+}
+
 .notice {
   display: flex;
   flex-wrap: wrap;

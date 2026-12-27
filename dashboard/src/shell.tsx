@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Accounts } from './accounts';
 import { ApiError, api } from './api';
+import { Audit } from './audit';
 import { parseLink } from './link';
-import { Browse, plain } from './lists';
-import { go, path, useRoute, type Route } from './route';
+import { Browse } from './lists';
+import { follow, go, path, useRoute, type Route } from './route';
 import { useSession } from './session';
+import { StatusPage } from './status';
+import { Tokens } from './tokens';
 import type { Alias } from './types';
 
 const titles = {
@@ -16,6 +20,15 @@ const titles = {
   tokens: 'Tokens',
 } as const;
 
+const pages: Partial<Record<keyof typeof titles, (props: { route: Route }) => ReactNode>> = {
+  review: Review,
+  files: Review,
+  status: StatusPage,
+  audit: Audit,
+  accounts: Accounts,
+  tokens: Tokens,
+};
+
 export function Shell() {
   const { me, signOut } = useSession();
   const route = useRoute();
@@ -25,18 +38,14 @@ export function Shell() {
 
   const link = (name: keyof typeof titles) => {
     const to: Route = name === 'review' ? { page: name, list: 'flagged' } : { page: name };
-    const follow = (event: MouseEvent) => {
-      if (!plain(event)) return;
-      event.preventDefault();
-      setMore(false);
-      go(to);
-    };
     return (
-      <a href={path(to)} onClick={follow} aria-current={page === name ? 'page' : undefined}>
+      <a href={path(to)} onClick={(event) => follow(event, to) && setMore(false)} aria-current={page === name ? 'page' : undefined}>
         {titles[name]}
       </a>
     );
   };
+
+  const Page = pages[page];
 
   return (
     <>
@@ -64,13 +73,7 @@ export function Shell() {
         </nav>
         <Find />
       </header>
-      <main className="page">
-        {route.page === 'files' || page === 'review' ? (
-          <Review route={route} />
-        ) : (
-          <h1>{titles[page]}</h1>
-        )}
-      </main>
+      <main className="page">{Page ? <Page route={route} /> : <h1>{titles[page]}</h1>}</main>
     </>
   );
 }

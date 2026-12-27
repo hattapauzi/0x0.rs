@@ -49,13 +49,51 @@ export function path(route: Route): string {
   }
 }
 
+let held: { path: string; asked(): void } | null = null;
+
+/** Until released, the back button does not leave this page: `asked` is called instead. */
+export function hold(asked: () => void): () => void {
+  const mine = (held = { path: location.pathname, asked });
+  return () => {
+    if (held === mine) held = null;
+  };
+}
+
+// Inside the route's own listener: a second listener may run only after React has left the page.
 function subscribe(changed: () => void) {
-  addEventListener('popstate', changed);
-  return () => removeEventListener('popstate', changed);
+  const moved = (event: PopStateEvent) => {
+    if (!held || !event.isTrusted) return changed();
+    if (location.pathname === held.path) return;
+    history.pushState(null, '', held.path);
+    held.asked();
+  };
+  addEventListener('popstate', moved);
+  return () => removeEventListener('popstate', moved);
 }
 
 export function useRoute(): Route {
   return parse(useSyncExternalStore(subscribe, () => location.pathname));
+}
+
+interface Click {
+  button: number;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  preventDefault(): void;
+}
+
+/** A click this page may take over, not one that opens a new tab or window. */
+export const plain = (event: Click) =>
+  event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+
+/** A click on a link to a page: false when the browser is to open it itself, as in a new tab. */
+export function follow(event: Click, route: Route): boolean {
+  if (!plain(event)) return false;
+  event.preventDefault();
+  go(route);
+  return true;
 }
 
 export function go(route: Route, state: unknown = null) {

@@ -6,7 +6,7 @@ import { size } from './format';
 import { Load, useLoad } from './load';
 import type { ListKind } from './actions';
 import { listReason, nameParts, visible } from './names';
-import { go, path, type List, type Route } from './route';
+import { follow, go, path, plain, type List, type Route } from './route';
 import type { FileList, FileSummary, Status } from './types';
 import './lists.css';
 
@@ -67,10 +67,6 @@ export function Name({ name }: { name: string | null }) {
   );
 }
 
-export function plain(event: MouseEvent) {
-  return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
-}
-
 /** Keyed by `kind`: another list starts afresh, another file of this list does not. */
 export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) {
   const list = useList(kind);
@@ -124,7 +120,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
           {list.rows.length === 0 && (
             <p>{list.hasMore ? 'Nothing on this page. There are more pages.' : 'Nothing on this list.'}</p>
           )}
-          <ul className="rows" ref={rows}>
+          <ul className="files" ref={rows}>
             {list.rows.map((row) => (
               <Row
                 key={row.subject}
@@ -184,11 +180,7 @@ function Tabs({ kind }: { kind: List }) {
               key={list}
               href={path(to)}
               aria-current={kind === list ? 'page' : undefined}
-              onClick={(event) => {
-                if (!plain(event)) return;
-                event.preventDefault();
-                go(to);
-              }}
+              onClick={(event) => follow(event, to)}
             >
               {title} {counts?.[list] ?? ''}
             </a>
