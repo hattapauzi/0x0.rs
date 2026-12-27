@@ -124,23 +124,27 @@ impl DestinationPolicy {
             return Err(DestinationError::NotAllowed);
         }
 
-        let own_resolved = self.resolve_own_ips(connect_timeout).await;
-
         let checked = if let Some(ip) = parse_host_ip(raw_host) {
+            let own_resolved = timeout(connect_timeout, self.resolve_own_ips())
+                .await
+                .map_err(|_| DestinationError::NotAllowed)?;
             if !self.allow_ip(ip, &own_resolved) {
                 return Err(DestinationError::NotAllowed);
             }
             vec![SocketAddr::new(ip, port)]
         } else {
             let lookup_host = raw_host.strip_suffix('.').unwrap_or(raw_host).to_owned();
-            let addrs: Vec<SocketAddr> = timeout(
-                connect_timeout,
-                tokio::net::lookup_host((lookup_host.as_str(), port)),
-            )
+            let (own_resolved, resolved) = timeout(connect_timeout, async {
+                tokio::join!(
+                    self.resolve_own_ips(),
+                    tokio::net::lookup_host((lookup_host.as_str(), port))
+                )
+            })
             .await
-            .map_err(|_| DestinationError::NotAllowed)?
-            .map_err(|_| DestinationError::NotAllowed)?
-            .collect();
+            .map_err(|_| DestinationError::NotAllowed)?;
+            let addrs: Vec<SocketAddr> = resolved
+                .map_err(|_| DestinationError::NotAllowed)?
+                .collect();
             if addrs.is_empty() {
                 return Err(DestinationError::NotAllowed);
             }
@@ -155,12 +159,10 @@ impl DestinationPolicy {
         Ok((raw_host.to_owned(), port, checked))
     }
 
-    async fn resolve_own_ips(&self, connect_timeout: Duration) -> HashSet<IpAddr> {
+    async fn resolve_own_ips(&self) -> HashSet<IpAddr> {
         let mut own = HashSet::new();
         for (host, port) in &self.own_ports {
-            if let Ok(Ok(addrs)) =
-                timeout(connect_timeout, tokio::net::lookup_host((host.as_str(), *port))).await
-            {
+            if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), *port)).await {
                 for addr in addrs {
                     own.insert(addr.ip().to_canonical());
                 }
