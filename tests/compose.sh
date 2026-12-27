@@ -9,14 +9,20 @@ SECRETS_DIR=""
 TMP_CHECK=""
 TMP_ENV=""
 
+# The staff host's Nginx example is run exactly as the README has it.
+nginx_example=$(awk '
+    /^```nginx$/ { inside = 1; block = ""; next }
+    inside && /^```$/ { if (block ~ /server_name staff[.]internal[.]example;/) { printf "%s", block; found++ } inside = 0 }
+    inside { block = block $0 "\n" }
+    END { exit found != 1 }
+' README.md) || { echo "ERROR: README.md needs exactly one nginx block for the staff host" >&2; exit 1; }
+
 dc() {
     docker compose -p "$project" "$@"
 }
 
 cleanup() {
-    if [[ -n "${proxy_pid:-}" ]]; then
-        kill "$proxy_pid" 2>/dev/null || true
-    fi
+    docker rm -f "$project-nginx" >/dev/null 2>&1 || true
     dc down --volumes --remove-orphans >/dev/null 2>&1 || true
     if [[ -n "${TMP_CHECK:-}" && -f "$TMP_CHECK" ]]; then
         rm -f "$TMP_CHECK"
@@ -418,49 +424,35 @@ rc=0
 dc exec -T nsfw test -e /models/model.onnx || rc=$?
 [[ $rc -eq 1 ]]
 [[ $(dc ps --status running --services | grep -cxE 'app|worker|nsfw|frames|previews') == 5 ]]
-# One staff preview succeeds even when SCAN_NSFW=off.
-tls_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+# The dashboard through the README's Nginx example, and one staff preview, which succeeds even
+# when SCAN_NSFW=off. Nginx shares app's network, so the example's 127.0.0.1:8082 is its admin port.
+printf '%s\n' "$nginx_example" > "$SECRETS_DIR/staff.conf"
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SECRETS_DIR/staff.key" -out "$SECRETS_DIR/staff.pem" \
-    -days 1 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" >/dev/null 2>&1
-python3 -I - "$tls_port" "$ADMIN_PORT" "$SECRETS_DIR/staff.pem" "$SECRETS_DIR/staff.key" >/dev/null 2>&1 <<'PY' &
-import http.server, ssl, sys, urllib.request
-tls_port, admin_port, cert, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
-class Proxy(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(n) if n else b""
-        req = urllib.request.Request(f"http://127.0.0.1:{admin_port}{self.path}", data=body, method="POST")
-        for k, v in self.headers.items():
-            if k.lower() not in ("host", "content-length", "connection"):
-                req.add_header(k, v)
-        req.add_header("Host", self.headers.get("Host", ""))
-        try:
-            with urllib.request.urlopen(req) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                for k, v in resp.headers.items():
-                    if k.lower() != "transfer-encoding":
-                        self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            data = e.read()
-            self.send_response(e.code)
-            for k, v in e.headers.items():
-                if k.lower() != "transfer-encoding":
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(data)
-    do_GET = do_POST
-    def log_message(self, *args): pass
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", tls_port), Proxy)
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain(cert, key)
-srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-srv.serve_forever()
-PY
-proxy_pid=$!
-SCAN_NSFW=off SCAN_VIRUS=off ACCESS_STAFF_ORIGIN="https://localhost:$tls_port" offline up -d --wait --wait-timeout 90 app
+    -days 1 -subj "/CN=staff.internal.example" -addext "subjectAltName=DNS:staff.internal.example" >/dev/null 2>&1
+staff_origin=https://staff.internal.example
+SCAN_NSFW=off SCAN_VIRUS=off ACCESS_STAFF_ORIGIN=$staff_origin ACCESS_TRUSTED_PROXIES=127.0.0.1 \
+    offline up -d --wait --wait-timeout 90 app
+app_id=$(dc ps -q app)
+docker run -d --name "$project-nginx" --network "container:$app_id" \
+    -v "$SECRETS_DIR/staff.conf:/etc/nginx/conf.d/staff.conf:ro" \
+    -v "$SECRETS_DIR/staff.pem:/etc/nginx/staff.pem:ro" \
+    -v "$SECRETS_DIR/staff.key:/etc/nginx/staff.key:ro" \
+    nginx:stable-alpine >/dev/null
+app_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$app_id" | head -n 1)
+staff() {
+    curl -q -sS --noproxy '*' --resolve "staff.internal.example:443:$app_ip" --cacert "$SECRETS_DIR/staff.pem" "$@"
+}
+for _ in $(seq 1 30); do
+    staff -o /dev/null "$staff_origin/" 2>/dev/null && break
+    sleep 1
+done
+page=$(staff -f "$staff_origin/") || { docker logs "$project-nginx" >&2; exit 1; }
+# A build without the pages answers / too; only an asset shows that they are there.
+asset=$(grep -oE '/assets/[^"]+[.]js' <<<"$page" | head -n 1)
+[[ $(staff -o /dev/null -w '%{http_code} %{content_type}' "$staff_origin$asset") == "200 text/javascript; charset=utf-8" ]]
+for probe in healthz readyz; do
+    [[ $(staff -o /dev/null -w '%{http_code}' "$staff_origin/$probe") == 404 ]]
+done
 python3 -I - "$TMP_CHECK" <<'PY'
 import struct, sys, zlib
 def chunk(t, d):
@@ -473,18 +465,15 @@ png_link=$(curl -fsS --noproxy '*' -F "file=@$TMP_CHECK;filename=smoke.png" "htt
 png_id=${png_link##*/}
 png_id=${png_id%%.*}
 subj=$(dc exec -T db psql -U fhost -d fhost -Atc "SELECT p.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = '$png_id'")
-staff_origin="https://localhost:$tls_port"
-csrf=$(curl -fsS --resolve "localhost:$tls_port:127.0.0.1" --cacert "$SECRETS_DIR/staff.pem" --cookie-jar "$SECRETS_DIR/cookies" \
+csrf=$(staff -f --cookie-jar "$SECRETS_DIR/cookies" \
     -H "Origin: $staff_origin" -H "Content-Type: application/json" \
     -d "{\"name\":\"admin\",\"password\":\"$admin_password\"}" \
     "$staff_origin/api/v1/sessions" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
-prev_json=$(curl -fsS --resolve "localhost:$tls_port:127.0.0.1" --cacert "$SECRETS_DIR/staff.pem" --cookie "$SECRETS_DIR/cookies" \
+prev_json=$(staff -f --cookie "$SECRETS_DIR/cookies" \
     -H "Origin: $staff_origin" -H "Content-Type: application/json" -H "x-csrf-token: $csrf" \
     -d '{}' "$staff_origin/api/v1/files/$subj/preview")
 python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["kind"]=="pictures" and len(d["pictures"])==1, d' "$prev_json"
-kill "$proxy_pid" 2>/dev/null || true
-wait "$proxy_pid" 2>/dev/null || true
-proxy_pid=""
+docker rm -f "$project-nginx" >/dev/null
 no_model
 SCAN_VIRUS=off offline up -d --scale clamav=0
 [[ $(model_exit) != 0 ]]
