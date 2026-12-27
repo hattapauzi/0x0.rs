@@ -17,6 +17,7 @@ pub mod tokens;
 use std::{
     fs,
     io::{self, IsTerminal, Stdout, Write},
+    os::fd::{AsRawFd, RawFd},
     panic::PanicHookInfo,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,7 +35,7 @@ use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 use uuid::Uuid;
 use zero_host::staff::{SESSION_COOKIE_NAME, impact::ActionKind};
@@ -213,6 +214,34 @@ fn with_warning(result: Result<(), CliError>, unfinished: Option<String>) -> Res
     }
 }
 
+/// Resolves when the terminal behind `fd` is gone. SIGHUP reaches only a session leader, so a
+/// program started by a script hears nothing, and crossterm spins on the end of input.
+fn hang_up(fd: RawFd) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    // Never joined: it ends with the process.
+    std::thread::spawn(move || {
+        let mut watched = libc::pollfd {
+            fd,
+            events: 0, // hang-up and error are reported anyway
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one valid pollfd, and the count says one.
+            let ready = unsafe { libc::poll(&mut watched, 1, -1) };
+            if ready > 0 {
+                break;
+            }
+            if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                // Cannot watch: never report a hang-up that may not be one.
+                std::mem::forget(tx);
+                return;
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     api: &Arc<Mutex<Api>>,
@@ -223,6 +252,8 @@ async fn run_loop(
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|_| failed("cannot watch signals"))?;
     let mut sighup = signal(SignalKind::hangup()).map_err(|_| failed("cannot watch signals"))?;
+
+    let mut hung_up = hang_up(io::stdin().as_raw_fd());
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     spawn_requests(api, &tx, initial_reqs);
@@ -247,6 +278,7 @@ async fn run_loop(
             _ = sigint.recv() => return Err(CliError::Interrupted(130)),
             _ = sigterm.recv() => return Err(CliError::Interrupted(143)),
             _ = sighup.recv() => return Err(CliError::Interrupted(129)),
+            _ = &mut hung_up => return Err(CliError::Interrupted(129)),
             Some((req, res)) = rx.recv() => {
                 let follow = app.answer(req, res);
                 spawn_requests(api, &tx, follow);
@@ -517,6 +549,17 @@ fn map_http_response(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[tokio::test]
+    async fn a_hang_up_is_noticed_without_a_signal() {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut hung_up = hang_up(reader.as_raw_fd());
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut hung_up).await;
+        assert!(early.is_err(), "reported while open: {early:?}");
+        drop(writer);
+        let gone = tokio::time::timeout(Duration::from_secs(5), hung_up).await;
+        assert_eq!(gone, Ok(Ok(())));
+    }
 
     #[test]
     fn preview_gets_640s_and_8mib_limits() {
