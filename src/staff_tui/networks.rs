@@ -203,7 +203,7 @@ pub(super) fn draw(networks: &Networks, area: Rect, frame: &mut Frame) {
                     pad_safe(&l.name, 24),
                     pad_safe(&l.link, 22),
                     pad_safe(&l.state, 8),
-                    l.created_at.shorten(16)
+                    l.created_at.minute()
                 )
             });
         }
@@ -213,7 +213,7 @@ pub(super) fn draw(networks: &Networks, area: Rect, frame: &mut Frame) {
                 let until = n
                     .expires_at
                     .as_ref()
-                    .map_or_else(|| "permanent".to_owned(), ToString::to_string);
+                    .map_or_else(|| "permanent".to_owned(), |e| e.minute().to_string());
                 format!(
                     "{}  {}  {}",
                     pad_safe(&n.network, 30),

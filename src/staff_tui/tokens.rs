@@ -88,7 +88,7 @@ pub(super) fn draw(tokens: &Paged<TokenRow>, area: Rect, frame: &mut Frame) {
             "{}  {}  {}  {}",
             pad_safe(&t.name, 36),
             pad_safe(&t.scope, 6),
-            pad_safe(&t.created_at, 19),
+            pad_safe(&t.created_at.minute(), 16),
             if t.revoked { "REVOKED" } else { "active" }
         )
     });

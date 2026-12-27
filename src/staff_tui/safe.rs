@@ -20,6 +20,11 @@ impl Safe {
         self.0.width()
     }
 
+    /// A server time down to the minute: cutting the middle would lose the date.
+    pub fn minute(&self) -> Safe {
+        Safe(self.0.chars().take(16).collect())
+    }
+
     pub fn shorten(&self, columns: usize) -> Safe {
         if self.width() <= columns {
             return self.clone();

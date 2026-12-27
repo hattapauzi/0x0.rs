@@ -886,3 +886,44 @@ fn the_list_says_why_a_file_is_listed_in_full_at_80_columns() {
     assert!(shown.contains("blocked: quarantine (manual)"), "{shown}");
     assert!(shown.contains("not checked: nsfw unsupported"), "{shown}");
 }
+
+#[test]
+fn list_columns_show_the_date_of_a_server_time_not_its_tail() {
+    let at = "2026-12-27T10:11:12.361091+00:00";
+    let id = Uuid::new_v4();
+    let tokens = open(
+        '7',
+        json!({ "tokens": [{ "id": id.to_string(), "name": "ci", "scope": "fetch",
+            "created_at": at, "revoked_at": null }], "next_after": null }),
+    );
+    assert!(
+        screen(&tokens).contains("2026-12-27T10:11"),
+        "{}",
+        screen(&tokens)
+    );
+
+    let mut app = open(
+        '3',
+        json!({ "networks": [{ "id": id.to_string(), "network": "203.0.113.0/24",
+            "reason": "policy_violation", "created_at": at, "expires_at": at }],
+            "next_after": null }),
+    );
+    assert!(
+        screen(&app).contains("2026-12-27T10:11"),
+        "{}",
+        screen(&app)
+    );
+    let links = only(press(&mut app, KeyCode::Enter));
+    app.answer(
+        links,
+        Ok(
+            json!({ "links": [{ "id": "abc", "extension": ".txt", "canonical_name": "a.txt",
+            "state": "active", "created_at": at }] }),
+        ),
+    );
+    assert!(
+        screen(&app).contains("2026-12-27T10:11"),
+        "{}",
+        screen(&app)
+    );
+}
