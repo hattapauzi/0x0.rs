@@ -36,7 +36,7 @@ const TASKS: [task: string, spec: string, title: string][] = [
   ['a: remove link; restore one link', 'actions', 'remove one of two links'],
   ['a: set and release a hold', 'actions', 'set a hold and release it; both need the phrase'],
   ['a: purge; p: retry a purge', 'actions', 'purge closes the shown preview, and the retry completes it'],
-  ['a: allow; the next file', 'actions', 'allow takes a file off Flagged; "Next file" opens the next one only when asked'],
+  ['a: allow; the next file', 'whole', 'one whole review by keyboard only, at ${width} pixels'],
   ['a: act on the selection', 'actions', 'several files at once need the bulk phrase and leave the list'],
   ['a: mark reviewed', 'actions', 'mark reviewed'],
   ['a: recheck', 'actions', 'recheck forgets a malware block whose bytes are gone'],
@@ -62,7 +62,12 @@ test('each task of the terminal interface names a test that runs at 1280 and 390
     // From the title to the end of its `test(` line: the tag that puts it on a phone too.
     const onPhone = source
       .split('\n')
-      .some((line) => line.includes(title) && (line.includes("tag: '@phone'") || PHONE_PREVIEWS.test(`dashboard-${spec}.spec.ts ${title}`)));
+      // A title with the width in it sets its own window, once for each of the two.
+      .some(
+        (line) =>
+          line.includes(title) &&
+          (title.includes('${width}') || line.includes("tag: '@phone'") || PHONE_PREVIEWS.test(`dashboard-${spec}.spec.ts ${title}`)),
+      );
     expect(onPhone, `${task}: "${title}" in dashboard-${spec}.spec.ts`).toBe(true);
   }
 });
