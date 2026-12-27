@@ -576,7 +576,7 @@ docker compose up -d --build
 
 Natively: replace the binary, run `0x0 migrate`, restart the server and the workers, and install `bubblewrap` and `ffmpeg` on the server if it should make [previews](#previews).
 
-- **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads and staff actions wait while the indexes are built.
+- **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads wait while the indexes are built. Upgrade at a quiet time and avoid staff actions until it is done; if `migrate` or a staff action fails during the upgrade, run it again.
 - Do not leave a v0.6.1 server or worker running next to v0.7 for longer than the upgrade: it does not remove a [reviewed](#reviewed-files) mark when it blocks a file.
 - Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1200m`; if `.env` sets it, raise it by 192 MiB. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
 - Add `proxy_read_timeout 660s;` to the [staff host of your proxy](#host-separation-tls-and-proxy-trust).
