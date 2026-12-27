@@ -128,3 +128,24 @@ pub(super) fn draw(audit: &Paged<AuditRow, i64>, area: Rect, frame: &mut Frame) 
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn the_dashboard_names_actions_as_the_terminal_does() {
+        let dashboard: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../dashboard/src/audit-names.json")).unwrap();
+        let terminal = AuditAction::ALL
+            .into_iter()
+            .map(|action| {
+                let raw = action.as_str();
+                (raw.to_owned(), readable(raw).as_str().to_owned())
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(dashboard, terminal);
+    }
+}
