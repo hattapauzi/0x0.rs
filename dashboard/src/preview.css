@@ -1,0 +1,39 @@
+.preview .btn {
+  margin: 4px 0;
+}
+
+.shot {
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 176px;
+}
+
+.shot img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* No transition, so that "Blur again" is immediate. No pointer: a dragged image shows without its filter. */
+.shot.blurred img {
+  filter: blur(28px);
+  pointer-events: none;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.preview pre {
+  max-height: 60vh;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}

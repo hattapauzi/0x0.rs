@@ -5,6 +5,7 @@ import { offset, size } from './format';
 import { Name } from './lists';
 import { Load, useLoad } from './load';
 import { auditName, listReason, malwareLine, visible, when } from './names';
+import { Preview } from './preview';
 import { useSession } from './session';
 import type { AuditList, FileDetail, Link, Nsfw, Purge, Restriction } from './types';
 import './file.css';
@@ -73,7 +74,7 @@ export function FilePage({ subject, back }: { subject: string; back(): void }) {
                 .filter(Boolean)
                 .join(', ')}
             </p>
-            {/* Task 5: the preview goes here. */}
+            <Preview subject={subject} />
             {data.nsfw && <Score nsfw={data.nsfw} />}
             <Reasons file={data} />
             <Section title="Malware and hold">
