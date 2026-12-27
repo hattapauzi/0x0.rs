@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
 use super::{
@@ -450,7 +450,8 @@ fn draw_file_details(state: &FileViewState, area: Rect, frame: &mut Frame) {
     }
 
     let visible: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).collect();
-    frame.render_widget(Paragraph::new(visible), area);
+    // A link name alone is wider than 80 columns; its state must not be cut off.
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_preview_pane(

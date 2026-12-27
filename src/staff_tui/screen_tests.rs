@@ -852,3 +852,18 @@ fn a_role_check_that_changes_nothing_keeps_a_moderators_form() {
     );
     assert!(app.dialog.is_some());
 }
+
+#[test]
+fn a_long_link_keeps_its_state_and_expiry_on_the_file_page_at_80_columns() {
+    let subject = Uuid::new_v4();
+    let (mut app, _) = App::new(me(Role::Admin));
+    let requests = open_file(&mut app, subject);
+    let mut detail = file_detail(subject, &[None]);
+    detail["links"][0]["id"] = json!("a".repeat(64));
+    detail["links"][0]["canonical_name"] = json!("holiday.jpg");
+    detail["links"][0]["expires_at"] = json!("2027-12-27T03:02:13Z");
+    assert!(app.answer(requests[0].clone(), Ok(detail)).is_empty());
+    let shown = screen(&app);
+    assert!(shown.contains("active"), "{shown}");
+    assert!(shown.contains("2027-12-27"), "{shown}");
+}
