@@ -79,6 +79,10 @@
   box-shadow: inset 4px 0 var(--blue);
 }
 
+.files li.marked {
+  background: var(--pick);
+}
+
 .files .name {
   display: flex;
   font-weight: 600;

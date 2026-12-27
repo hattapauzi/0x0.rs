@@ -1,6 +1,12 @@
 import { expect, test } from 'vitest';
 import {
+  afterApply,
   applyBody,
+  describe,
+  doneLine,
+  impactLines,
+  nextRow,
+  words,
   holdFor,
   leaves,
   offered,
@@ -198,4 +204,85 @@ test('apply repeats the previewed body with its confirmation', () => {
 test('allow and restore may take as long as in the terminal interface', () => {
   expect((['allow', 'restore'] as Action[]).map(seconds)).toEqual([360, 360]);
   expect((['purge', 'quarantine', 'recheck'] as Action[]).map(seconds)).toEqual([120, 120, 120]);
+});
+
+test('what a refused or lost apply means', () => {
+  expect(afterApply('ban', 'unknown')).toBe('unknown');
+  expect(afterApply('purge', 'conflict')).toBe('unknown');
+  expect(afterApply('ban', 'conflict')).toBe('again');
+  for (const kind of ['signed-out', 'forbidden', 'gone', 'busy', 'invalid'] as const) {
+    expect(afterApply('purge', kind), kind).toBe('refused');
+  }
+});
+
+test('a network is one target: bulk phrase, first links only, and named without names', () => {
+  const target = { network: 'n' };
+  expect(previewBody('remove_link', target, 'spam')).toStrictEqual({
+    action: { type: 'remove_link', network_id: 'n' },
+    reason: 'spam',
+  });
+  const many: Impact = {
+    ...impact,
+    affected: { targets: ['a', 'b'], aliases: [], alias_count: 2, more: true },
+    scope: 'link',
+    requires_bulk_consent: true,
+  };
+  expect(phrase(many)).toBe('apply bulk 2');
+  expect(impactLines(target, many)).toContain('Acts on 2 links.');
+  const more = 'The network has more links than one action takes: only the first 100 links are included.';
+  expect(impactLines(target, many)).toContain(more);
+  // A block acts on files: 100 links of the network can be 37 of them.
+  expect(impactLines(target, { ...many, scope: 'digest' })).toEqual(expect.arrayContaining([more, 'Acts on 2 files.']));
+  expect(describe('quarantine', target)).toBe('Quarantine: the links of a network');
+});
+
+test('the impact in sentences', () => {
+  const lines = impactLines({ files: ['t'] }, {
+    ...impact,
+    reversible: false,
+    rename_bypass: true,
+    irreversible: ['bytes_and_derivatives_destroyed', 'something_new'],
+    deadlines: { hold_until: null, content: [{ subject: 't', hold_until: '2027-01-01T00:00:00+00:00' }] },
+  });
+  expect(lines).toContain('Acts on 1 file.');
+  expect(lines).toContain('Affects 3 links.');
+  expect(lines).toContain('The whole file, with every link to it.');
+  expect(lines).toContain('Cannot be undone.');
+  expect(lines).toContain('The same file can still be uploaded under another name.');
+  expect(lines).toContain('The stored file and everything made from it are destroyed.');
+  expect(lines).toContain('Something new');
+  expect(lines).toContain('Uploads of the same file are refused.');
+  expect(lines.filter((line) => line.startsWith('Held now until'))).toHaveLength(1);
+  expect(impactLines(restrictions([restriction('manual', 'ban')]), { ...impact, scope: 'restriction' })[0]).toBe(
+    'Acts on 1 block.',
+  );
+});
+
+test('a change is named by IDs', () => {
+  expect(describe('ban', { files: ['a'] })).toBe('Ban: file a');
+  expect(describe('ban', { files: ['a', 'b'] })).toBe('Ban: 2 files');
+  expect(describe('remove_link', { links: ['l'], file: 'f' })).toBe('Remove link: 1 link of file f');
+  expect(describe('restore', restrictions([restriction('manual', 'ban')]))).toBe('Restore: 1 block of file f');
+  expect([words('policy_violation'), words('nsfw')]).toEqual(['Policy violation', 'NSFW']);
+});
+
+test('what to say after an action', () => {
+  const blocked = (digest_blocked: boolean) => ({
+    results: [
+      { subject_id: 'a', restriction_id: null, link_restricted: null, digest_blocked, hold_until: null, visible_links_remaining: false },
+    ],
+  });
+  expect(doneLine('ban', blocked(true))).toBe('Ban: done.');
+  expect(doneLine('ban', blocked(true), 3)).toBe('Ban: 3 files. Done.');
+  expect(doneLine('allow', blocked(true))).toBe('Allow: done. Another block still applies.');
+  expect(doneLine('restore', blocked(false))).toBe('Restore: done.');
+  expect(doneLine('purge', { ...blocked(true), purge_status: 'pending' })).toContain('the purge is pending');
+});
+
+test('the next row after some have left', () => {
+  expect(nextRow(['a', 'b', 'c'], ['a'])).toBe('b');
+  expect(nextRow(['a', 'b', 'c', 'd'], ['b', 'c'])).toBe('d');
+  expect(nextRow(['a', 'b'], ['b'])).toBeUndefined();
+  expect(nextRow(['a', 'b'], ['elsewhere'])).toBeUndefined();
+  expect(nextRow(['a', 'b'], [])).toBeUndefined();
 });
