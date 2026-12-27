@@ -265,8 +265,14 @@ for (const scheme of ['light', 'dark'] as const) {
 }
 
 test('a network blocked through a cut connection shows every block that was made', async ({ page, browserName }) => {
+  // Past one page: the twin would otherwise be out of sight.
+  server.sql(
+    `INSERT INTO fhost.network_bans (id, network, reason, created_by, created_at)
+     SELECT gen_random_uuid(), ('10.9.0.0'::inet + n)::cidr, 'abuse', id, now()
+     FROM fhost.staff_accounts, generate_series(1, 2000) n WHERE name = 'admin'`,
+  );
   await open(page);
-  await expect(page.getByRole('button', { name: 'Block a network' })).toBeVisible();
+  await expect(rows(page)).toHaveCount(100);
   await press(page, 'Block a network');
   await panel(page).getByLabel('Address or network').fill('192.0.2.77');
   const statuses = server.cutFirstAnswer('/api/v1/networks');

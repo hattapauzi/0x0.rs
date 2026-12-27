@@ -521,7 +521,7 @@ test('a token issued through a cut connection shows both in the list, and marks 
   server.sql(
     `INSERT INTO fhost.api_tokens (id, name, scope, verifier_hash, created_by)
      SELECT gen_random_uuid(), 'filler', 'fetch', sha256(gen_random_uuid()::text::bytea), id
-     FROM fhost.staff_accounts, generate_series(1, 120) WHERE name = 'admin'`,
+     FROM fhost.staff_accounts, generate_series(1, 2000) WHERE name = 'admin'`,
   );
   await open(page, '/tokens', 'Tokens');
   await expect(rows(page)).toHaveCount(100);

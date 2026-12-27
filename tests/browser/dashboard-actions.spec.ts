@@ -861,3 +861,27 @@ test('"Next file" goes once a reload no longer lists that file; the counts say t
   await expect(row(page, second)).toHaveCount(0);
   await expect(pane(page).getByRole('button', { name: 'Next file' })).toHaveCount(0);
 });
+
+test('a moderator restores the block of staff beside a malware block, and only that', async ({ page }) => {
+  const file = await upload('both-blocks');
+  await open(page, file);
+  await act(page, 'Ban');
+  server.sql(
+    `INSERT INTO fhost.restrictions (id, scope, digest, source, kind, reason, created_by_kind)
+     VALUES (gen_random_uuid(), 'digest', ${bytes(file)}, 'scanner', 'malware', 'malware', 'system')`,
+  );
+  server.sql('UPDATE fhost.staff_sessions SET revoked_at = now() WHERE revoked_at IS NULL');
+  await page.context().clearCookies();
+  await open(page, file, server.moderator);
+  await actButton(page).click();
+  await combo(page, 'Action').selectOption({ label: 'Restore' });
+  const malware = panel(page).getByRole('checkbox', { name: /Malware/ });
+  await expect(malware).toBeDisabled();
+  await expect(panel(page)).toContainText('cannot be restored by you');
+  await panel(page).getByRole('checkbox', { name: /Ban/ }).check();
+  await combo(page, 'Reason').selectOption({ label: 'False positive' });
+  await button(page, 'Continue').click();
+  await button(page, 'Restore').click();
+  await expect(panel(page)).toHaveCount(0);
+  expect(blocks(file)).toBe('malware');
+});

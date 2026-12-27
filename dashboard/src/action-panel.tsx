@@ -231,7 +231,7 @@ export function ActionPanel(props: Props) {
           </label>
           {picks?.more && (
             <p className="soft">
-              Only removing or restoring on the links shown on the page is offered: load more there first.
+              Remove link and Restore cover only the links shown on the page: load more there first.
             </p>
           )}
           {picks && (action === 'remove_link' || action === 'restore') && (
@@ -352,7 +352,7 @@ export function ActionPanel(props: Props) {
             Unknown result. {describe(shown.action, shown.target)}. It may or may not have been done.
           </p>
           <p>Nothing is sent again by itself. Check how things stand now, read again behind this panel.</p>
-          {shown.impact.affected.aliases.length > 1 && (
+          {(shown.impact.affected.aliases.length > 1 || 'network' in shown.target) && (
             <>
               <p>Links to check:</p>
               <Links of={shown.impact.affected.aliases} count={shown.impact.affected.alias_count} />
