@@ -153,7 +153,16 @@ function Score({ nsfw }: { nsfw: Nsfw }) {
   const times = nsfw.over_threshold_when_scored_ms;
   return (
     <Section title={nsfw.score === null ? 'No NSFW score' : `NSFW score ${nsfw.score.toFixed(2)}`}>
-      {nsfw.score !== null && <meter min={0} max={1} value={nsfw.score} aria-label="NSFW score" />}
+      {nsfw.score !== null && <meter
+        min={0}
+        max={1}
+        value={nsfw.score}
+        // Past the threshold the bar turns from the good colour to the bad one.
+        optimum={0}
+        low={nsfw.threshold ?? 1}
+        high={nsfw.threshold ?? 1}
+        aria-label="NSFW score"
+      />}
       {nsfw.threshold !== null && <p>Flagged from {nsfw.threshold.toFixed(2)}</p>}
       {/* A single picture has one time, zero, which says nothing. */}
       {times && times.some((ms) => ms > 0) && <p>Over the threshold when scored at {times.map(offset).join(', ')}</p>}

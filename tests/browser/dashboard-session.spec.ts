@@ -201,7 +201,8 @@ test('a tab that becomes visible is hidden until /me has answered, and aborts no
   await expect(page.getByText('Checking your session')).toBeVisible();
   await expect(review(page)).toBeHidden();
   counts();
-  await expect(page.getByRole('navigation', { name: 'Lists' }).getByRole('link')).toHaveText([
+  // By CSS: the page is still hidden, so its links have no role.
+  await expect(page.locator('nav[aria-label="Lists"] a')).toHaveText([
     'Flagged 0',
     'Not checked 0',
     'Blocked 0',
@@ -335,7 +336,7 @@ test('after an upgrade the page says it is older and offers a reload', async ({ 
   await expect(page.getByText('older than the server')).toBeVisible();
   await expect(review(page)).toBeVisible();
   await page.unroute('**/api/v1/me');
-  await page.getByRole('button', { name: 'Reload' }).click();
+  await page.getByRole('status').getByRole('button', { name: 'Reload' }).click();
   await expect(review(page)).toBeVisible();
   await expect(page.getByText('older than the server')).toHaveCount(0);
 });
