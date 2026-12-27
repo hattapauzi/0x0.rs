@@ -213,6 +213,13 @@ test('the keyboard never lands on "Remove blur" by itself', async ({ page }) => 
   expect(await filterOf(page)).toContain('blur(');
 });
 
+test('a fast second click on the blur button blurs again', async ({ page }) => {
+  await open(page, 'picture');
+  await show(page).click();
+  await button(page, 'Remove blur').dblclick();
+  expect(await filterOf(page)).toContain('blur(');
+});
+
 test('the blur goes off and on, and the next file starts blurred and closed', async ({ page }) => {
   const sent = previewRequests(page);
   await open(page, 'picture');
@@ -359,6 +366,8 @@ test('busy says how long to wait and asks again only on a click; incomplete says
   await show(page).click();
   await expect(preview(page)).toContainText('not every picture could be made');
   expect(await filterOf(page)).toContain('blur(');
+  // Narrower than the pane, so the width is the drawn size: twice the delivered 40.
+  expect((await picture(page).boundingBox())!.width).toBe(80);
   expect(sent).toHaveLength(3);
 });
 

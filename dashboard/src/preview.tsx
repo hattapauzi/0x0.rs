@@ -111,8 +111,8 @@ function Pictures({ pictures, complete }: { pictures: PreviewPicture[]; complete
       </div>
       {text && <p role="status">{text}</p>}
       <div className="controls">
-        {/* The second click of a double click is not a wish to see it clear. */}
-        <button className="btn" onClick={(event) => event.detail < 2 && setClear(!clear)}>
+        {/* The second click of a double click may blur, never unblur. */}
+        <button className="btn" onClick={(event) => (clear || event.detail < 2) && setClear(!clear)}>
           {clear ? 'Blur again' : 'Remove blur'}
         </button>
         {pictures.length > 1 && (
