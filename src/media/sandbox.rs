@@ -2640,7 +2640,11 @@ async fn answer_pictures(
     job: FrameJob<'_>,
     pick: &Pick,
 ) -> io::Result<()> {
-    if let Some((width, height)) = job.display_size().await {
+    let size = tokio::select! {
+        size = job.display_size() => size,
+        () = hung_up(stream.as_raw_fd()) => return Ok(()),
+    };
+    if let Some((width, height)) = size {
         let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
         write_sidecar_response(stream, STATUS_OK, &size).await?;
     }
