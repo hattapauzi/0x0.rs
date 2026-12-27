@@ -330,7 +330,7 @@ services:
       - frames_run:/run/0x0-frames:ro
       - previews_run:/run/0x0-previews:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1200m}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1400m}
     ports:
       - "127.0.0.1:${PUBLIC_PORT:-8081}:8080"
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
@@ -401,7 +401,7 @@ services:
       - nsfw_run:/run/0x0-nsfw:ro
       - frames_run:/run/0x0-frames:ro
     tmpfs:
-      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1200m}
+      - /var/lib/0x0/scratch:rw,nosuid,nodev,noexec,mode=0700,uid=10001,gid=10001,size=${SCRATCH_SIZE:-1400m}
     secrets:
       - database_url
     # One object delete can take 30 s.

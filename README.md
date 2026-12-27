@@ -78,7 +78,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `SCRATCH_SIZE` | `1200m` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each), NSFW-checked or [previewed by staff](#previews), so it must grow with that setting; see [scratch space](#settings-and-limits). |
+| `SCRATCH_SIZE` | `1400m` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each), NSFW-checked or [previewed by staff](#previews), so it must grow with that setting; see [scratch space](#settings-and-limits). |
 | `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video that `media` probes or makes a poster from. |
 | `MEDIA_TMP` | `128m` | Temporary space of `media`, in memory. Must be more than `MEDIA_MAX_INPUT_BYTES` plus 16 MiB, or `media` does not start. |
 | `MEDIA_MEMORY` | `512m` | Memory limit of `media`, which includes that temporary space. |
@@ -327,7 +327,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
-**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus 2 × `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (384 MiB) for [staff previews](#previews), which keep two copies of a picture while they decode it and one of a video, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. The default of `1200m` fits that while the previews are of videos or of pictures well below the limit; two pictures near the limit previewed at the same moment as all the rest need 1376 MiB, as do several large files at once. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus 2 × `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (384 MiB) for [staff previews](#previews), which keep two copies of a picture while they decode it and one of a video, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. That is 1376 MiB, which the default of `1400m` fits. Several large files inspected at once need more. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -578,7 +578,7 @@ Natively: replace the binary, run `0x0 migrate`, restart the server and the work
 
 - **You need not stop v0.6.1 processes first.** The migration only adds a table and indexes; it changes nothing that v0.6.1 reads or writes, and a running v0.6.1 server or worker keeps working. Uploads wait while the indexes are built. Upgrade at a quiet time and avoid staff actions until it is done; if `migrate` or a staff action fails during the upgrade, run it again. An upload can fail once too, from a lock conflict with the migration; sending it again works.
 - Do not leave a v0.6.1 server or worker running next to v0.7 for longer than the upgrade: it does not remove a [reviewed](#reviewed-files) mark when it blocks a file.
-- Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1200m`; if `.env` sets it, raise it by 192 MiB, or by 384 MiB if staff preview pictures near `SCAN_NSFW_MAX_BYTES`. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
+- Compose starts a new container, `previews` (512 MiB at most, `PREVIEWS_MEMORY`). `SCRATCH_SIZE` now defaults to `1400m`; if `.env` sets it, raise it by 384 MiB. If you raised `SCAN_NSFW_MAX_BYTES`, raise `PREVIEWS_TMP` and `PREVIEWS_MEMORY` with it, as for `frames`, or `previews` does not start.
 - Add `proxy_read_timeout 660s;` to the [staff host of your proxy](#host-separation-tls-and-proxy-trust).
 - `0x0 staff tui` needs a v0.7 server. Older `0x0 staff` commands keep working.
 
@@ -908,7 +908,7 @@ Not run on ARM64, only because these scripts are wired into the x86-64 jobs alon
 
 ## Storage, Permissions, and Media Isolation
 
-- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs`, [`SCRATCH_SIZE`](#compose-service-limits), defaulting to `1200m`). Local storage is single-host only.
+- **Local disk:** Separate `./data` and `./scratch` directories owned by UID/GID `10001:10001` with mode `0700` (in Compose, `/var/lib/0x0/data` is a named volume and `/var/lib/0x0/scratch` is a bounded `tmpfs`, [`SCRATCH_SIZE`](#compose-service-limits), defaulting to `1400m`). Local storage is single-host only.
 - **Private S3-compatible storage:** Use a dedicated private bucket that has **never** had versioning enabled (neither enabled nor suspended), with an enabled `AbortIncompleteMultipartUpload` lifecycle rule. Grant object reads (`HEAD`, ranges), writes (multipart initiate/upload/complete/abort), deletes, and `s3:ListBucket` on AWS so signed `HEAD` on absent keys returns `404` rather than `403`. HTTPS is required outside loopback.
 - **Storage marker:** When it starts, the server stores one small object in its storage and records its ID in the database. Leave it there. A worker that cannot find it deletes nothing. If it is lost, restart the server: it writes a new one. If storage is unreachable at startup, the server still serves and tries again.
 - **Moving storage:** Follow this order:

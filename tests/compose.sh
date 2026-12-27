@@ -363,7 +363,7 @@ limits_of() { docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}
 scratch_kib() { dc exec -T "$1" df -k --output=size /var/lib/0x0/scratch | tail -n 1 | tr -d ' '; }
 [[ $(limits_of media) == "536870912 64 1000000000" ]]
 [[ $(limits_of clamav) == "3221225472 64 0" ]]
-[[ $(scratch_kib app) == 1228800 && $(scratch_kib worker) == 1228800 ]]
+[[ $(scratch_kib app) == 1433600 && $(scratch_kib worker) == 1433600 ]]
 # Every limit is set from the shell or .env.
 SCAN_NSFW_SCORE_SECONDS=17 SCAN_NSFW_DECODE_SECONDS=90 SCAN_NSFW_DECODERS=2 SCAN_NSFW_MAX_BYTES=134217728 \
     NSFW_THREADS=1 NSFW_MEMORY=600m NSFW_FRAMES_TMP=200m NSFW_FRAMES_MEMORY=600m NSFW_FRAMES_CPUS=0.5 NSFW_PIDS=80 NSFW_FRAMES_PIDS=96 \
