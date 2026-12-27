@@ -240,7 +240,7 @@ export function ActionPanel(props: Props) {
                       pick={setPicked}
                       disabled={!restorable(me.role, entry, picks.purged)}
                     >
-                      <Block of={entry} />
+                      <Block of={entry} links={picks.links} />
                       {!restorable(me.role, entry, picks.purged) && ' (cannot be restored by you)'}
                     </Pick>
                   ))}
@@ -293,7 +293,7 @@ export function ActionPanel(props: Props) {
             <ul>
               {shown.target.restrictions.map((entry) => (
                 <li key={entry.id}>
-                  <Block of={entry} />
+                  <Block of={entry} links={picks?.links} />
                 </li>
               ))}
             </ul>
@@ -370,10 +370,19 @@ function Pick(props: {
   );
 }
 
-function Block({ of }: { of: Restriction }) {
+// Which link, or two blocks of one kind could not be told apart.
+function Block({ of, links }: { of: Restriction; links?: Link[] }) {
+  const link = links?.find((one) => one.subject === of.link_subject);
   return (
     <>
-      {words(of.kind)}, {of.scope === 'digest' ? 'whole file' : 'one link'},{' '}
+      {words(of.kind)}, {of.scope === 'digest' ? 'whole file' : 'one link'}
+      {link && (
+        <>
+          {' '}
+          <bdi>/{visible(link.id + link.extension)}</bdi>
+        </>
+      )}
+      ,{' '}
       {of.source === 'manual' ? 'by staff' : 'automatic'}, {words(of.reason)}, {when(of.created_at)}
     </>
   );

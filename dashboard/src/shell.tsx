@@ -106,7 +106,8 @@ function Find() {
     const mine = (running.current = new AbortController());
     try {
       const found = await api.get<Alias>(`/files?link=${name}`, mine.signal);
-      if (mine.signal.aborted) return;
+      // Not away from an open panel: what became of its action would go unsaid.
+      if (mine.signal.aborted || document.querySelector('dialog.panel[open]')) return;
       setText('');
       go({ page: 'files', subject: found.content_subject });
     } catch (error) {

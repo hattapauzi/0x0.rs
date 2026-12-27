@@ -229,8 +229,9 @@ export function impactLines(target: Target, impact: Impact): string[] {
   const { affected, deadlines } = impact;
   const noun = 'restrictions' in target ? 'block' : impact.scope === 'link' ? 'link' : 'file';
   const said = (from: Record<string, string>, code: string) => from[code] ?? words(code);
+  // An expired hold keeps its time in the database, and protects nothing.
   const held = deadlines.content
-    .flatMap(({ hold_until }) => (hold_until === null ? [] : [hold_until]))
+    .flatMap(({ hold_until }) => (hold_until !== null && Date.parse(hold_until) > Date.now() ? [hold_until] : []))
     .sort((a, b) => Date.parse(a) - Date.parse(b));
   const latest = held.at(-1);
   return [

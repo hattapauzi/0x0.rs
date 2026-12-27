@@ -210,6 +210,18 @@ test('remove one of two links', async ({ page }) => {
   expect(blocks(file)).toBe('link_remove');
   expect(await served(file)).toBe(RESTRICTED);
   expect(await served(other)).toBe(200);
+
+  // The block says which link it is on, where it is picked and where it is confirmed.
+  await actButton(page).click();
+  await combo(page, 'Action').selectOption({ label: 'Restore' });
+  await panel(page).getByRole('checkbox', { name: new RegExp(`one link /${file.id}`) }).check();
+  await combo(page, 'Reason').selectOption({ label: 'False positive' });
+  await button(page, 'Continue').click();
+  await expect(panel(page).getByRole('listitem').first()).toContainText(`one link /${file.id}.txt`);
+  await button(page, 'Restore').click();
+  await expect(panel(page)).toHaveCount(0);
+  expect(blocks(file)).toBe('');
+  expect(await served(file)).toBe(200);
 });
 
 test('set a hold and release it; both need the phrase', async ({ page }) => {
@@ -651,6 +663,23 @@ test('focus goes into the panel and back; Escape during the question aborts it',
   answer();
   await page.waitForTimeout(500);
   await expect(panel(page)).toHaveCount(0);
+});
+
+test('a pasted link that is answered late does not lead away from an open panel', async ({ page }) => {
+  const file = await upload('searching');
+  const sought = await upload('sought');
+  await open(page, file);
+  const answer = await hold(page, '**/api/v1/files?link=*');
+  const field = page.getByLabel('Link to a file');
+  await field.fill(sought.link);
+  await field.press('Enter');
+  await preview(page, 'Ban');
+  const answered = page.waitForResponse((response) => response.url().includes('link='));
+  answer();
+  await answered;
+  await page.waitForTimeout(300);
+  await expect(panel(page)).toContainText('check, then confirm');
+  expect(new URL(page.url()).pathname).toBe(`/files/${file.subject}`);
 });
 
 for (const scheme of ['light', 'dark'] as const) {
