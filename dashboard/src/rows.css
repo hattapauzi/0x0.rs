@@ -42,3 +42,10 @@
   align-items: center;
   text-decoration: none;
 }
+
+/* A link that stands alone is a touch target like a button. */
+.page > p > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
