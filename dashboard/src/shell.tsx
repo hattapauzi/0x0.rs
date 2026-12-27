@@ -6,6 +6,7 @@ import { parseLink } from './link';
 import { Browse } from './lists';
 import { follow, go, path, useRoute, type Route } from './route';
 import { useSession } from './session';
+import { Networks } from './networks';
 import { StatusPage } from './status';
 import { Tokens } from './tokens';
 import type { Alias } from './types';
@@ -24,6 +25,7 @@ const pages: Partial<Record<keyof typeof titles, (props: { route: Route }) => Re
   review: Review,
   files: Review,
   status: StatusPage,
+  networks: Networks,
   audit: Audit,
   accounts: Accounts,
   tokens: Tokens,

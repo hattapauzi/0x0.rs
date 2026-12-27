@@ -8,6 +8,7 @@ import { Name, narrow } from './lists';
 import { Load, useLoad, type Loaded } from './load';
 import { auditName, listReason, malwareLine, visible, when } from './names';
 import { Preview } from './preview';
+import { AddNetwork } from './networks';
 import { useSession } from './session';
 import type { ApplyResult, AuditList, FileDetail, Link, Nsfw, Purge, Restriction } from './types';
 import './file.css';
@@ -55,6 +56,8 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
   // Actions are offered only on what has just been read: after an unknown result, not before that.
   const fresh = [file, history, purge].every(settled);
   const [acting, setActing] = useState<'act' | 'retry'>();
+  const [blocking, setBlocking] = useState<string>();
+  const [blocked, setBlocked] = useState<string>();
 
   const moreLinks = () =>
     file.more(async (signal) => {
@@ -110,9 +113,10 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
             <Restrictions list={data.restrictions} links={data.links} />
             <Section title="Links">
               {data.links.length === 0 && <p>No links.</p>}
+              {blocked && <p role="status">Network {visible(blocked)} is blocked.</p>}
               <ul className="entries">
                 {data.links.map((link) => (
-                  <LinkEntry key={link.subject} link={link} />
+                  <LinkEntry key={link.subject} link={link} block={setBlocking} />
                 ))}
               </ul>
               {data.next_after !== null && (
@@ -188,6 +192,15 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
             void reload();
             acted(action, target, result);
           }}
+        />
+      )}
+      {blocking !== undefined && (
+        // Nothing on this page says which networks are blocked, so nothing is read again.
+        <AddNetwork
+          address={blocking}
+          reload={async () => {}}
+          onAdded={(network) => setBlocked(network.network)}
+          onClose={() => setBlocking(undefined)}
         />
       )}
       {acting === 'retry' && <RetryPurge subject={subject} onClose={() => setActing(undefined)} onDone={reload} />}
@@ -272,7 +285,10 @@ function Restrictions({ list, links }: { list: Restriction[]; links: Link[] }) {
   );
 }
 
-function LinkEntry({ link }: { link: Link }) {
+/** The server sends an address only while it may be shown; a page left open goes on past that. */
+const disclosed = (until: string) => Date.now() < Date.parse(until);
+
+function LinkEntry({ link, block }: { link: Link; block(address: string): void }) {
   const creator = link.attribution;
   return (
     <li>
@@ -288,6 +304,14 @@ function LinkEntry({ link }: { link: Link }) {
           Uploaded {when(creator.created_at)} from <bdi>{visible(creator.client_ip)}</bdi>, shown until{' '}
           {when(creator.disclosure_until)}
         </span>
+      )}
+      {creator && disclosed(creator.disclosure_until) && (
+        <button
+          className="btn"
+          onClick={() => disclosed(creator.disclosure_until) && block(creator.client_ip)}
+        >
+          Block this address
+        </button>
       )}
     </li>
   );
