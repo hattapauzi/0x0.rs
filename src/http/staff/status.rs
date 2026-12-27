@@ -157,6 +157,8 @@ struct ComponentView {
     name: &'static str,
     state: &'static str,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_age_seconds: Option<i64>,
 }
 
 impl From<&ComponentStatus> for ComponentView {
@@ -165,6 +167,7 @@ impl From<&ComponentStatus> for ComponentView {
             name: comp.name,
             state: comp.state.as_str(),
             detail: comp.detail.clone(),
+            signature_age_seconds: comp.signature_age_seconds,
         }
     }
 }

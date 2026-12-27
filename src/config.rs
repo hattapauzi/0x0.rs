@@ -15,7 +15,7 @@ use zero_host::{
     jobs::{EXPIRED_LINK_DAYS, JobKind},
     media::{Sampling, sandbox::SandboxConfig},
     nsfw::Scorer,
-    staff::status::ServerSettings,
+    staff::{Secret as StaffSecret, status::ServerSettings},
 };
 
 mod access;
@@ -578,6 +578,7 @@ pub struct Settings {
     pub public_bind: SocketAddr,
     pub admin_bind: SocketAddr,
     pub server_drain: Duration,
+    pub metrics_token: Option<StaffSecret>,
     pub database: PgConnectOptions,
     pub database_max_connections: u32,
     pub public: PublicSettings,
@@ -687,6 +688,7 @@ impl fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("public_bind", &self.public_bind)
             .field("admin_bind", &self.admin_bind)
+            .field("metrics_token", &self.metrics_token)
             .field("database", &"[REDACTED]")
             .field("public", &self.public)
             .finish()
@@ -765,6 +767,7 @@ struct ServerConfig {
     public_bind: Option<String>,
     admin_bind: Option<String>,
     drain_seconds: Option<u32>,
+    metrics_token: Option<String>,
 }
 
 impl Settings {
@@ -938,6 +941,11 @@ impl Settings {
             3600,
             "server: SERVER_DRAIN_SECONDS must be between 10 and 3600",
         )?;
+        let metrics_token = load_metrics_token(
+            lookup("METRICS_TOKEN"),
+            lookup("METRICS_TOKEN_FILE"),
+            file.server.metrics_token,
+        )?;
 
         let database = load_database(
             lookup("DATABASE_URL"),
@@ -1017,6 +1025,7 @@ impl Settings {
             public_bind,
             admin_bind,
             server_drain,
+            metrics_token,
             database,
             database_max_connections,
             public,
@@ -1219,6 +1228,37 @@ pub(super) fn read_secret_file(
         bytes.pop_if(|byte| *byte == b'\r');
     }
     String::from_utf8(bytes).map_err(|_| ConfigError(invalid_msg))
+}
+
+fn load_metrics_token(
+    direct: Option<String>,
+    file: Option<String>,
+    fallback: Option<String>,
+) -> Result<Option<StaffSecret>, ConfigError> {
+    const GUIDANCE: &str =
+        "metrics: token must be 32 to 256 printable non-whitespace ASCII characters";
+    let token = match (direct, file) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError(
+                "metrics: set only one of METRICS_TOKEN and METRICS_TOKEN_FILE",
+            ));
+        }
+        (Some(raw), None) => Some(raw),
+        (None, Some(path)) => Some(read_secret_file(
+            &path,
+            "metrics: METRICS_TOKEN_FILE exceeds 8192 bytes",
+            "metrics: provide a readable METRICS_TOKEN_FILE",
+            GUIDANCE,
+        )?),
+        (None, None) => fallback,
+    };
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(ConfigError(GUIDANCE));
+    }
+    Ok(Some(StaffSecret::new(token)))
 }
 
 fn load_database(
@@ -2264,6 +2304,68 @@ mod tests {
                 })
                 .is_err(),
                 "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_token_validation_file_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+
+        let unset = load(&path, &["check"], fixture_database).unwrap();
+        assert!(unset.metrics_token.is_none());
+
+        let valid32 = "a".repeat(32);
+        let from_env = load(&path, &["check"], |key| match key {
+            "METRICS_TOKEN" => Some(valid32.clone()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(
+            from_env.metrics_token.as_ref().unwrap().expose(),
+            valid32
+        );
+        let dbg = format!("{from_env:?}");
+        assert!(!dbg.contains(&valid32));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // METRICS_TOKEN_FILE strips trailing CRLF and rejects setting both.
+        let tok_file = dir.path().join("metrics.tok");
+        let valid256 = "z".repeat(256);
+        fs::write(&tok_file, format!("{valid256}\r\n")).unwrap();
+        let from_file = load(&path, &["check"], |key| match key {
+            "METRICS_TOKEN_FILE" => Some(tok_file.to_str().unwrap().into()),
+            _ => fixture_database(key),
+        })
+        .unwrap();
+        assert_eq!(
+            from_file.metrics_token.as_ref().unwrap().expose(),
+            valid256
+        );
+        assert!(
+            load(&path, &["check"], |key| match key {
+                "METRICS_TOKEN" => Some(valid32.clone()),
+                "METRICS_TOKEN_FILE" => Some(tok_file.to_str().unwrap().into()),
+                _ => fixture_database(key),
+            })
+            .is_err()
+        );
+
+        // Reject too short, too long, whitespace, and non-ASCII.
+        let short31 = "a".repeat(31);
+        let long257 = "a".repeat(257);
+        let space = format!("{} b", "a".repeat(30));
+        let non_ascii = format!("{}é", "a".repeat(31));
+        for bad in [&short31, &long257, &space, &non_ascii] {
+            assert!(
+                load(&path, &["check"], |key| match key {
+                    "METRICS_TOKEN" => Some(bad.clone()),
+                    _ => fixture_database(key),
+                })
+                .is_err(),
+                "{bad:?}"
             );
         }
     }

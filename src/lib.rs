@@ -4,6 +4,7 @@ pub mod fetch;
 pub mod jobs;
 pub mod limits;
 pub mod media;
+pub mod metrics;
 pub mod names;
 pub mod nsfw;
 pub mod retention;

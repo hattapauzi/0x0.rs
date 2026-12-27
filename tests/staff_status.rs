@@ -941,6 +941,8 @@ async fn exhaustive_settings_classification(pool: PgPool) {
         "SCAN_NSFW_MAX_BYTES",
         "ACCESS_TRUSTED_PROXIES",
         "ACCESS_STAFF_ORIGIN",
+        "METRICS_TOKEN",
+        "METRICS_TOKEN_FILE",
         "ACCESS_DEVELOPMENT",
         "ACCESS_ATTRIBUTION_DAYS",
         "ACCESS_LOGIN_ATTEMPTS",

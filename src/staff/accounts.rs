@@ -67,7 +67,8 @@ impl TryFrom<&str> for Role {
     }
 }
 
-/// Redacted, zeroize-on-drop password wrapper.
+/// Redacted, zeroize-on-drop secret wrapper.
+#[derive(Clone)]
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {

@@ -104,6 +104,8 @@ pub const HIDDEN_SETTINGS: &[&str] = &[
     "STORAGE_SECRET_KEY_FILE",
     "ACCESS_TRUSTED_PROXIES",
     "ACCESS_STAFF_ORIGIN",
+    "METRICS_TOKEN",
+    "METRICS_TOKEN_FILE",
     "MEDIA_SANDBOX_SOCKET",
     "SCAN_CLAMD_SOCKET",
     "SCAN_NSFW_SCORER_SOCKET",
@@ -408,6 +410,7 @@ pub struct ComponentStatus {
     pub name: &'static str,
     pub state: ComponentState,
     pub detail: Option<String>,
+    pub signature_age_seconds: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -449,6 +452,20 @@ struct CachedCounts {
     snapshot: CountsSnapshot,
 }
 
+const METRICS_REFRESH_WAIT: Duration = Duration::from_secs(3);
+
+struct CachedMetrics {
+    finished_at: Instant,
+    report: StatusReport,
+}
+
+#[derive(Default)]
+struct MetricsCache {
+    latest: Option<CachedMetrics>,
+    refreshing: bool,
+    notify: Arc<tokio::sync::Notify>,
+}
+
 /// Caches expensive table counts for `ACCESS_STATUS_SECONDS` while checking components freshly.
 pub struct StatusMonitor {
     catalog: Catalog,
@@ -456,6 +473,7 @@ pub struct StatusMonitor {
     server_settings: ServerSettings,
     ttl: Duration,
     cache: Arc<Mutex<Option<CachedCounts>>>,
+    metrics_cache: Arc<std::sync::Mutex<MetricsCache>>,
 }
 
 impl StatusMonitor {
@@ -467,6 +485,7 @@ impl StatusMonitor {
             server_settings,
             ttl,
             cache: Arc::default(),
+            metrics_cache: Arc::default(),
         }
     }
 
@@ -496,6 +515,112 @@ impl StatusMonitor {
             counts,
             components,
         }
+    }
+
+    /// Returns a shared status snapshot for `/metrics`:
+    /// - Immediately returns a snapshot younger than `ACCESS_STATUS_SECONDS`.
+    /// - Renews older snapshots in the background (coalesced) and never waits over 3 seconds.
+    /// - Returns `None` if no snapshot younger than `3 * ACCESS_STATUS_SECONDS` exists.
+    pub async fn metrics_snapshot(&self) -> Option<StatusReport> {
+        let catalog = self.catalog.clone();
+        let sockets = self.sockets.clone();
+        let settings = self.server_settings.clone();
+        let ttl = self.ttl;
+        self.metrics_snapshot_with(ttl, METRICS_REFRESH_WAIT, || async move {
+            let monitor = Self::new(catalog, sockets, settings);
+            monitor.report().await
+        })
+        .await
+    }
+
+    async fn metrics_snapshot_with<F, Fut>(
+        &self,
+        ttl: Duration,
+        wait_cap: Duration,
+        fetch: F,
+    ) -> Option<StatusReport>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = StatusReport> + Send + 'static,
+    {
+        let max_age = ttl.saturating_mul(3);
+        let (usable, is_fresh, notify) = {
+            let mut guard = self
+                .metrics_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let latest_usable = guard
+                .latest
+                .as_ref()
+                .filter(|c| c.finished_at.elapsed() < max_age)
+                .map(|c| (c.report.clone(), c.finished_at.elapsed() < ttl));
+            if let Some((report, true)) = latest_usable {
+                return Some(report);
+            }
+            if !guard.refreshing {
+                guard.refreshing = true;
+                let cache = Arc::clone(&self.metrics_cache);
+                let notify = Arc::clone(&guard.notify);
+                tokio::spawn(async move {
+                    struct ResetGuard {
+                        cache: Arc<std::sync::Mutex<MetricsCache>>,
+                        notify: Arc<tokio::sync::Notify>,
+                    }
+                    impl Drop for ResetGuard {
+                        fn drop(&mut self) {
+                            let mut guard = self
+                                .cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.refreshing = false;
+                            self.notify.notify_waiters();
+                        }
+                    }
+                    let _reset = ResetGuard {
+                        cache: Arc::clone(&cache),
+                        notify,
+                    };
+                    let report = fetch().await;
+                    let mut guard = cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.latest = Some(CachedMetrics {
+                        finished_at: Instant::now(),
+                        report,
+                    });
+                });
+            }
+            let notify = Arc::clone(&guard.notify);
+            (
+                latest_usable.map(|(r, _)| r),
+                false,
+                notify,
+            )
+        };
+        let _ = is_fresh;
+        if let Some(report) = usable {
+            return Some(report);
+        }
+        let notified = notify.notified();
+        if let Some(cached) = self
+            .metrics_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest
+            .as_ref()
+            .filter(|c| c.finished_at.elapsed() < max_age)
+            .map(|c| c.report.clone())
+        {
+            return Some(cached);
+        }
+        let _ = timeout(wait_cap, notified).await;
+        self.metrics_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest
+            .as_ref()
+            .filter(|c| c.finished_at.elapsed() < max_age)
+            .map(|c| c.report.clone())
     }
 
     async fn counts_with<F, Fut>(&self, fetch: F) -> CountsSnapshot
@@ -568,6 +693,7 @@ impl StatusMonitor {
             name: "database",
             state,
             detail,
+            signature_age_seconds: None,
         }
     }
 
@@ -589,6 +715,7 @@ impl StatusMonitor {
             name: "storage",
             state,
             detail,
+            signature_age_seconds: None,
         }
     }
 
@@ -598,6 +725,7 @@ impl StatusMonitor {
                 name: "malware scanner",
                 state: ComponentState::Off,
                 detail: None,
+                signature_age_seconds: None,
             };
         };
         let pool = self.catalog.pool();
@@ -610,24 +738,26 @@ impl StatusMonitor {
             Ok::<_, crate::scan::ScanError>((engine, now))
         })
         .await;
-        let (state, detail) = match res {
+        let (state, detail, signature_age_seconds) = match res {
             Ok(Ok((engine, now))) => {
-                let age = format_signature_age(now.timestamp() - engine.signed_at.timestamp());
+                let age_secs = now.timestamp() - engine.signed_at.timestamp();
+                let age = format_signature_age(age_secs);
                 if engine.signed_at < now - MAX_SIGNATURE_AGE
                     || engine.signed_at > now + MAX_CLOCK_SKEW
                 {
-                    (ComponentState::Failed, Some(format!("{age} (stale)")))
+                    (ComponentState::Failed, Some(format!("{age} (stale)")), Some(age_secs))
                 } else {
-                    (ComponentState::Ok, Some(age))
+                    (ComponentState::Ok, Some(age), Some(age_secs))
                 }
             }
-            Ok(Err(_)) => (ComponentState::Failed, Some("unavailable".into())),
-            Err(_) => (ComponentState::Failed, Some("timeout".into())),
+            Ok(Err(_)) => (ComponentState::Failed, Some("unavailable".into()), None),
+            Err(_) => (ComponentState::Failed, Some("timeout".into()), None),
         };
         ComponentStatus {
             name: "malware scanner",
             state,
             detail,
+            signature_age_seconds,
         }
     }
 
@@ -637,6 +767,7 @@ impl StatusMonitor {
                 name: "scorer",
                 state: ComponentState::Off,
                 detail: None,
+                signature_age_seconds: None,
             };
         };
         let (state, detail) = match timeout(COMPONENT_TIMEOUT, scorer.model()).await {
@@ -648,6 +779,7 @@ impl StatusMonitor {
             name: "scorer",
             state,
             detail,
+            signature_age_seconds: None,
         }
     }
 }
@@ -714,6 +846,7 @@ async fn check_sandbox(
             name,
             state: ComponentState::Off,
             detail: None,
+            signature_age_seconds: None,
         };
     }
     let Some(socket) = socket else {
@@ -730,6 +863,7 @@ async fn check_sandbox(
             name,
             state,
             detail: Some(detail.into()),
+            signature_age_seconds: None,
         };
     };
     let (state, detail) = if sandbox::answers(socket).await {
@@ -741,6 +875,7 @@ async fn check_sandbox(
         name,
         state,
         detail,
+        signature_age_seconds: None,
     }
 }
 
@@ -992,5 +1127,67 @@ mod tests {
         assert!(failed.await.unwrap_err().is_panic());
         monitor.counts_with(count).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn metrics_snapshot_coalesces_refreshes_returns_stale_and_drops_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::local(dir.path()).unwrap();
+        let pool = PgPool::connect_lazy("postgres://fhost@127.0.0.1:1/fhost").unwrap();
+        let catalog = Catalog::new(pool, store, Limits::default()).unwrap();
+        let monitor = Arc::new(StatusMonitor::for_catalog(catalog));
+        let ttl = Duration::from_millis(80);
+        let wait_cap = Duration::from_millis(60);
+
+        let dummy_report = || StatusReport {
+            version: "test",
+            counts: snapshot(),
+            components: Vec::new(),
+        };
+
+        // 1. Slow first fetch exceeding wait_cap returns None within wait_cap.
+        let started = Instant::now();
+        let first = monitor
+            .metrics_snapshot_with(ttl, wait_cap, move || async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                dummy_report()
+            })
+            .await;
+        assert!(first.is_none());
+        assert!(started.elapsed() < Duration::from_millis(110));
+
+        // Wait for background refresh to finish populating cache; next call gets it immediately.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let cached = monitor
+            .metrics_snapshot_with(ttl, wait_cap, move || async move {
+                panic!("should hit fresh cache");
+            })
+            .await;
+        assert!(cached.is_some());
+
+        // 2. Past ttl but < 3*ttl: returns cached immediately while triggering background refresh.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refreshes_clone = Arc::clone(&refreshes);
+        let stale_ok = monitor
+            .metrics_snapshot_with(ttl, wait_cap, move || async move {
+                refreshes_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                dummy_report()
+            })
+            .await;
+        assert!(stale_ok.is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+        // 3. Past 3*ttl: expired snapshot is withheld if refresh does not beat wait_cap.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let expired = monitor
+            .metrics_snapshot_with(ttl, wait_cap, move || async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                dummy_report()
+            })
+            .await;
+        assert!(expired.is_none());
     }
 }

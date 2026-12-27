@@ -11,6 +11,8 @@ use subtle::ConstantTimeEq;
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
+use crate::metrics::{LimitKind, Metrics};
+
 type HmacSha256 = Hmac<Sha256>;
 
 const EPOCH_ADVISORY_LOCK_ID: i64 = 7_418_293_105_912_347;
@@ -290,6 +292,7 @@ pub struct Limiter {
     pool: PgPool,
     config: Arc<LimitConfig>,
     drop_tasks: Arc<Semaphore>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl fmt::Debug for Limiter {
@@ -306,6 +309,18 @@ impl Limiter {
             pool,
             config: Arc::new(config),
             drop_tasks: Arc::new(Semaphore::new(MAX_DROP_TASKS)),
+            metrics: None,
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn record_rejection(&self, kind: LimitKind) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_limit_rejection(kind);
         }
     }
 
@@ -591,6 +606,20 @@ impl Limiter {
             {
                 let retry_after_secs = secs_until(earliest_window_expiry, now);
                 let _ = tx.rollback().await;
+                let kind = if starts_used >= u64::from(policy.max_starts) {
+                    match class {
+                        Class::Upload => LimitKind::UploadStarts,
+                        Class::Fetch => LimitKind::FetchStarts,
+                        Class::Login => LimitKind::LoginAttempts,
+                        Class::ExpensiveWork => LimitKind::CostlyJobsPerClient,
+                    }
+                } else {
+                    match class {
+                        Class::Fetch => LimitKind::FetchBytes,
+                        _ => LimitKind::UploadBytes,
+                    }
+                };
+                self.record_rejection(kind);
                 return Err(LimitError::ClientRateLimited { retry_after_secs });
             }
         }
@@ -616,6 +645,12 @@ impl Limiter {
             if client_count >= i64::from(policy.max_per_client) {
                 let earliest: Option<DateTime<Utc>> = counts.get("client_earliest");
                 let _ = tx.rollback().await;
+                self.record_rejection(match class {
+                    Class::Upload => LimitKind::UploadsPerClient,
+                    Class::Fetch => LimitKind::FetchesPerToken,
+                    Class::ExpensiveWork => LimitKind::CostlyJobsPerClient,
+                    Class::Login => LimitKind::LoginAttempts,
+                });
                 return Err(LimitError::ClientRateLimited {
                     retry_after_secs: secs_until(earliest, now),
                 });
@@ -625,6 +660,12 @@ impl Limiter {
             if global_count >= i64::from(policy.max_global) {
                 let earliest: Option<DateTime<Utc>> = counts.get("global_earliest");
                 let _ = tx.rollback().await;
+                self.record_rejection(match class {
+                    Class::Upload => LimitKind::UploadsGlobal,
+                    Class::Fetch => LimitKind::FetchesGlobal,
+                    Class::ExpensiveWork => LimitKind::CostlyJobsGlobal,
+                    Class::Login => LimitKind::LoginAttempts,
+                });
                 return Err(LimitError::GlobalSaturated {
                     retry_after_secs: secs_until(earliest, now),
                 });
@@ -632,7 +673,7 @@ impl Limiter {
 
             if let Some(window_dur) = policy.window {
                 let window_ms = to_millis(window_dur)?;
-                record_window_start(
+                if let Err(err) = record_window_start(
                     &mut tx,
                     policy.scope,
                     &h_curr,
@@ -642,7 +683,13 @@ impl Limiter {
                     now,
                     window_ms,
                 )
-                .await?;
+                .await
+                {
+                    if matches!(err, LimitError::GlobalSaturated { .. }) {
+                        self.record_rejection(LimitKind::GlobalKeys);
+                    }
+                    return Err(err);
+                }
             }
 
             let slot_id = Uuid::new_v4();
@@ -681,7 +728,7 @@ impl Limiter {
         let mut charged_start = None;
         if let Some(window_dur) = policy.window {
             let window_ms = to_millis(window_dur)?;
-            let expires_at = record_window_start(
+            let expires_at = match record_window_start(
                 &mut tx,
                 policy.scope,
                 &h_curr,
@@ -691,7 +738,16 @@ impl Limiter {
                 now,
                 window_ms,
             )
-            .await?;
+            .await
+            {
+                Ok(exp) => exp,
+                Err(err) => {
+                    if matches!(err, LimitError::GlobalSaturated { .. }) {
+                        self.record_rejection(LimitKind::GlobalKeys);
+                    }
+                    return Err(err);
+                }
+            };
             charged_start = Some((h_curr, expires_at));
         }
 
@@ -1046,6 +1102,10 @@ impl PermitInner {
         let remaining = policy.max_bytes.saturating_sub(bytes_used);
         if remaining < needed {
             let _ = tx.rollback().await;
+            self.limiter.record_rejection(match self.class {
+                Class::Fetch => LimitKind::FetchBytes,
+                _ => LimitKind::UploadBytes,
+            });
             return Err(LimitError::ClientRateLimited {
                 retry_after_secs: secs_until(earliest_expiry, now),
             });
@@ -1093,6 +1153,7 @@ impl PermitInner {
                     i32::try_from(self.limiter.config.max_keys_per_scope).unwrap_or(i32::MAX);
                 if key_count >= max_keys {
                     let _ = tx.rollback().await;
+                    self.limiter.record_rejection(LimitKind::GlobalKeys);
                     return Err(LimitError::GlobalSaturated {
                         retry_after_secs: 1,
                     });

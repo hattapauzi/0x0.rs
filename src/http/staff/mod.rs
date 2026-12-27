@@ -112,8 +112,8 @@ impl StaffState {
         })
     }
 
-    pub fn with_status(mut self, status: StatusMonitor) -> Self {
-        self.status = Arc::new(status);
+    pub fn with_status(mut self, status: Arc<StatusMonitor>) -> Self {
+        self.status = status;
         self
     }
 
