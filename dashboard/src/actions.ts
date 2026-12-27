@@ -236,8 +236,8 @@ export function impactLines(target: Target, impact: Impact): string[] {
   return [
     `Acts on ${count(affected.targets.length, noun)}.`,
     `Affects ${count(affected.alias_count, 'link')}.`,
-    affected.more &&
-      `The network has more links than one action takes: only the first ${affected.targets.length} are included.`,
+    // The server takes the first 100 links, which may be fewer files.
+    affected.more && 'The network has more links than one action takes: only the first 100 links are included.',
     said(SCOPES, impact.scope),
     impact.reversible ? 'Can be undone.' : 'Cannot be undone.',
     impact.permanent && 'Does not end by itself.',
@@ -252,9 +252,9 @@ export function impactLines(target: Target, impact: Impact): string[] {
   ].filter((line): line is string => typeof line === 'string');
 }
 
-/** What to say once the server has said that it was done. */
-export function doneLine(action: Action, { results, purge_status }: ApplyResult): string {
-  let line = `${LABELS[action]}: done.`;
+/** What to say once the server has said that it was done. `files`: how many, where no one file is meant. */
+export function doneLine(action: Action, { results, purge_status }: ApplyResult, files?: number): string {
+  let line = files === undefined ? `${LABELS[action]}: done.` : `${LABELS[action]}: ${count(files, 'file')}. Done.`;
   if (purge_status === 'pending') line += ' The stored file is not fully deleted yet: the purge is pending.';
   if ((action === 'allow' || action === 'restore') && results.some((r) => r.digest_blocked)) {
     line += ' Another block still applies.';

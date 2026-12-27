@@ -229,9 +229,10 @@ test('a network is one target: bulk phrase, first links only, and named without 
   };
   expect(phrase(many)).toBe('apply bulk 2');
   expect(impactLines(target, many)).toContain('Acts on 2 links.');
-  expect(impactLines(target, many)).toContain(
-    'The network has more links than one action takes: only the first 2 are included.',
-  );
+  const more = 'The network has more links than one action takes: only the first 100 links are included.';
+  expect(impactLines(target, many)).toContain(more);
+  // A block acts on files: 100 links of the network can be 37 of them.
+  expect(impactLines(target, { ...many, scope: 'digest' })).toEqual(expect.arrayContaining([more, 'Acts on 2 files.']));
   expect(describe('quarantine', target)).toBe('Quarantine: the links of a network');
 });
 
@@ -272,6 +273,7 @@ test('what to say after an action', () => {
     ],
   });
   expect(doneLine('ban', blocked(true))).toBe('Ban: done.');
+  expect(doneLine('ban', blocked(true), 3)).toBe('Ban: 3 files. Done.');
   expect(doneLine('allow', blocked(true))).toBe('Allow: done. Another block still applies.');
   expect(doneLine('restore', blocked(false))).toBe('Restore: done.');
   expect(doneLine('purge', { ...blocked(true), purge_status: 'pending' })).toContain('the purge is pending');
