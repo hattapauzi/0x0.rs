@@ -177,8 +177,7 @@ impl Lost {
             Self::Change(Op::UpdateAccount(_)) => {
                 "The account may have changed: check it before trying again."
             }
-            Self::Change(_) => "Check what is shown before trying again.",
-            Self::Action(_) => "Check the audit log before trying again.",
+            Self::Change(_) | Self::Action(_) => "Check the audit log before trying again.",
         };
         vec![
             safe::line(&format!(
