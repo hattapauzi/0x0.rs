@@ -229,15 +229,16 @@ export function impactLines(target: Target, impact: Impact): string[] {
   const { affected, deadlines } = impact;
   const noun = 'restrictions' in target ? 'block' : impact.scope === 'link' ? 'link' : 'file';
   const said = (from: Record<string, string>, code: string) => from[code] ?? words(code);
+  // An expired hold keeps its time in the database, and protects nothing.
   const held = deadlines.content
-    .flatMap(({ hold_until }) => (hold_until === null ? [] : [hold_until]))
+    .flatMap(({ hold_until }) => (hold_until !== null && Date.parse(hold_until) > Date.now() ? [hold_until] : []))
     .sort((a, b) => Date.parse(a) - Date.parse(b));
   const latest = held.at(-1);
   return [
     `Acts on ${count(affected.targets.length, noun)}.`,
     `Affects ${count(affected.alias_count, 'link')}.`,
-    affected.more &&
-      `The network has more links than one action takes: only the first ${affected.targets.length} are included.`,
+    // The server takes the first 100 links, which may be fewer files.
+    affected.more && 'The network has more links than one action takes: only the first 100 links are included.',
     said(SCOPES, impact.scope),
     impact.reversible ? 'Can be undone.' : 'Cannot be undone.',
     impact.permanent && 'Does not end by itself.',
@@ -252,9 +253,9 @@ export function impactLines(target: Target, impact: Impact): string[] {
   ].filter((line): line is string => typeof line === 'string');
 }
 
-/** What to say once the server has said that it was done. */
-export function doneLine(action: Action, { results, purge_status }: ApplyResult): string {
-  let line = `${LABELS[action]}: done.`;
+/** What to say once the server has said that it was done. `files`: how many, where no one file is meant. */
+export function doneLine(action: Action, { results, purge_status }: ApplyResult, files?: number): string {
+  let line = files === undefined ? `${LABELS[action]}: done.` : `${LABELS[action]}: ${count(files, 'file')}. Done.`;
   if (purge_status === 'pending') line += ' The stored file is not fully deleted yet: the purge is pending.';
   if ((action === 'allow' || action === 'restore') && results.some((r) => r.digest_blocked)) {
     line += ' Another block still applies.';

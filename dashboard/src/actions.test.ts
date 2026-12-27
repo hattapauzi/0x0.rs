@@ -229,9 +229,10 @@ test('a network is one target: bulk phrase, first links only, and named without 
   };
   expect(phrase(many)).toBe('apply bulk 2');
   expect(impactLines(target, many)).toContain('Acts on 2 links.');
-  expect(impactLines(target, many)).toContain(
-    'The network has more links than one action takes: only the first 2 are included.',
-  );
+  const more = 'The network has more links than one action takes: only the first 100 links are included.';
+  expect(impactLines(target, many)).toContain(more);
+  // A block acts on files: 100 links of the network can be 37 of them.
+  expect(impactLines(target, { ...many, scope: 'digest' })).toEqual(expect.arrayContaining([more, 'Acts on 2 files.']));
   expect(describe('quarantine', target)).toBe('Quarantine: the links of a network');
 });
 
@@ -241,7 +242,13 @@ test('the impact in sentences', () => {
     reversible: false,
     rename_bypass: true,
     irreversible: ['bytes_and_derivatives_destroyed', 'something_new'],
-    deadlines: { hold_until: null, content: [{ subject: 't', hold_until: '2027-01-01T00:00:00+00:00' }] },
+    deadlines: {
+      hold_until: null,
+      content: [
+        { subject: 't', hold_until: '2999-01-01T00:00:00+00:00' },
+        { subject: 'u', hold_until: '2000-01-01T00:00:00+00:00' },
+      ],
+    },
   });
   expect(lines).toContain('Acts on 1 file.');
   expect(lines).toContain('Affects 3 links.');
@@ -251,7 +258,10 @@ test('the impact in sentences', () => {
   expect(lines).toContain('The stored file and everything made from it are destroyed.');
   expect(lines).toContain('Something new');
   expect(lines).toContain('Uploads of the same file are refused.');
-  expect(lines.filter((line) => line.startsWith('Held now until'))).toHaveLength(1);
+  // The expired one is not counted.
+  expect(lines.filter((line) => line.includes('held now'))).toEqual([expect.stringContaining('1 of these files')]);
+  const expired = { hold_until: null, content: [{ subject: 't', hold_until: '2000-01-01T00:00:00+00:00' }] };
+  expect(impactLines({ files: ['t'] }, { ...impact, deadlines: expired }).join()).not.toContain('Held');
   expect(impactLines(restrictions([restriction('manual', 'ban')]), { ...impact, scope: 'restriction' })[0]).toBe(
     'Acts on 1 block.',
   );
@@ -272,6 +282,7 @@ test('what to say after an action', () => {
     ],
   });
   expect(doneLine('ban', blocked(true))).toBe('Ban: done.');
+  expect(doneLine('ban', blocked(true), 3)).toBe('Ban: 3 files. Done.');
   expect(doneLine('allow', blocked(true))).toBe('Allow: done. Another block still applies.');
   expect(doneLine('restore', blocked(false))).toBe('Restore: done.');
   expect(doneLine('purge', { ...blocked(true), purge_status: 'pending' })).toContain('the purge is pending');

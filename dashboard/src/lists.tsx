@@ -1,13 +1,14 @@
 // Review and Files: the list beside the open file. Narrow windows show one of the two.
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { ActionPanel } from './action-panel';
+import { doneLine, leaves, nextRow, type Action, type ListKind, type Target } from './actions';
 import { api } from './api';
 import { FilePage } from './file';
 import { size } from './format';
 import { Load, useLoad } from './load';
-import type { ListKind } from './actions';
 import { listReason, nameParts, visible } from './names';
 import { follow, go, path, plain, type List, type Route } from './route';
-import type { FileList, FileSummary, Status } from './types';
+import type { ApplyResult, FileList, FileSummary, Status } from './types';
 import './lists.css';
 
 const SELECTABLE = 100;
@@ -108,6 +109,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
     if (!plain(event)) return;
     event.preventDefault();
     if (file === subject) return;
+    setDone(undefined);
     place.current = { y: scrollY, subject: file };
     go(to(file), { fromList: subject === undefined });
   }
@@ -116,6 +118,40 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
   const back = () => (history.state?.fromList ? history.back() : go(home));
 
   const full = list.selected.size >= SELECTABLE;
+  const [acting, setActing] = useState<string[]>();
+  // What the last action did, to which open file if to that one, and which row comes after those that left.
+  const [done, setDone] = useState<{ said: string; file?: string; next?: string; left: boolean }>();
+  // Raised to read the open file anew after an action on the selection.
+  const [version, setVersion] = useState(0);
+  const fresh = !list.load.busy && (list.load.problem === undefined || list.load.again !== undefined);
+
+  function acted(action: Action, target: Target, result?: ApplyResult) {
+    list.clear();
+    void status.reload();
+    if (!result) {
+      setDone(undefined);
+      void list.reload();
+      return;
+    }
+    const files = 'files' in target ? target.files : 'network' in target ? [] : [target.file];
+    const gone = files.filter((one) => leaves(action, kind, result, one));
+    const next = nextRow(list.rows.map((row) => row.subject), gone);
+    const mine = subject !== undefined && files.includes(subject) ? subject : undefined;
+    const said = doneLine(action, result, files.length > 1 || (files.length === 1 && !mine) ? files.length : undefined);
+    setDone({ said, file: mine, next, left: mine !== undefined && gone.includes(mine) });
+    // Rows that stay may say otherwise now, and an old list stays old without a reload.
+    if (gone.length > 0 && gone.length === files.length && list.load.data && fresh) void list.remove(gone);
+    else void list.reload();
+  }
+
+  function openNext(file: string) {
+    setDone(undefined);
+    place.current = { y: place.current?.y ?? 0, subject: file };
+    go(to(file), { next: true });
+  }
+
+  const told = subject !== undefined && done?.file === subject ? done : undefined;
+  const next = told?.left ? told.next : undefined;
 
   return (
     <div className={subject ? 'browse open' : 'browse'}>
@@ -125,6 +161,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
         <button className="btn" disabled={list.load.busy} onClick={reload}>
           Reload
         </button>
+        {done && done.file === undefined && <p role="status">{done.said}</p>}
         <Load of={list.load}>
           {list.rows.length === 0 && (
             <p>{list.hasMore ? 'Nothing on this page. There are more pages.' : 'Nothing on this list.'}</p>
@@ -138,6 +175,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
                 href={path(to(row.subject))}
                 open={open}
                 current={row.subject === subject}
+                marked={row.subject === done?.next && row.subject !== subject}
                 ticked={list.selected.has(row.subject)}
                 blocked={full && !list.selected.has(row.subject)}
                 toggle={list.toggle}
@@ -145,7 +183,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
             ))}
           </ul>
           {list.hasMore && (
-            <button className="btn" disabled={list.load.busy} onClick={() => void list.more()}>
+            <button className="btn" disabled={!fresh} onClick={() => void list.more()}>
               Show more
             </button>
           )}
@@ -156,7 +194,13 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
               {list.selected.size} selected
               {full && ', the most one action can take'}
             </span>
-            {/* Task 6: the action on the selection goes here. */}
+            <button
+              className="btn main"
+              aria-disabled={!fresh}
+              onClick={() => fresh && setActing([...list.selected])}
+            >
+              Act on {list.selected.size}
+            </button>
             <button className="btn" onClick={list.clear}>
               Clear
             </button>
@@ -165,11 +209,28 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
       </section>
       {subject ? (
         // Keyed, so that nothing of one file can show under another.
-        <article className="file-pane" key={subject} aria-label="File">
-          <FilePage subject={subject} back={back} />
+        <article className="file-pane" key={`${subject} ${version}`} aria-label="File">
+          <FilePage
+            subject={subject}
+            back={back}
+            said={told?.said}
+            next={next === undefined ? undefined : () => openNext(next)}
+            acted={acted}
+          />
         </article>
       ) : (
         <p className="file-pane none">Choose a file.</p>
+      )}
+      {/* Outside the selection's bar, which goes while the panel may still have something to say. */}
+      {acting && (
+        <ActionPanel
+          target={{ files: acting }}
+          onClose={() => setActing(undefined)}
+          onDone={(action, target, result) => {
+            acted(action, target, result);
+            if (subject && 'files' in target && target.files.includes(subject)) setVersion((now) => now + 1);
+          }}
+        />
       )}
     </div>
   );
@@ -204,6 +265,7 @@ function Row(props: {
   href: string;
   open(event: MouseEvent, subject: string): void;
   current: boolean;
+  marked: boolean;
   ticked: boolean;
   blocked: boolean;
   toggle(subject: string): void;
@@ -215,7 +277,7 @@ function Row(props: {
     row.link_count === 1 ? '1 link' : `${row.link_count} links`,
   ];
   return (
-    <li>
+    <li className={props.marked ? 'marked' : undefined}>
       <label>
         <input
           type="checkbox"
@@ -231,6 +293,7 @@ function Row(props: {
         onClick={(event) => props.open(event, row.subject)}
       >
         <Name name={row.name} />
+        {props.marked && <b>Next</b>}
         <span>{listReason(kind, row)}</span>
         <span className="soft">{facts.filter(Boolean).join(', ')}</span>
       </a>
