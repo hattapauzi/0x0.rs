@@ -1,0 +1,143 @@
+.list-pane,
+.file-pane {
+  min-width: 0;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.tabs a {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  text-align: center;
+  text-decoration: none;
+  color: var(--soft);
+}
+
+.tabs a[aria-current] {
+  border-color: var(--blue);
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.rows {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+  background: var(--panel);
+}
+
+/* Nothing in a row may paint outside it, whatever a name holds. */
+.rows li {
+  display: flex;
+  overflow: hidden;
+  contain: paint;
+  border-bottom: 1px solid var(--line);
+}
+
+.rows label {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 46px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.rows input {
+  width: 20px;
+  min-height: 20px;
+}
+
+.rows a {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px 12px 10px 0;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.rows a:focus-visible {
+  outline-offset: -3px;
+}
+
+.rows li:has([aria-current]) {
+  background: var(--pick);
+}
+
+.rows .name {
+  display: flex;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rows .name bdi:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.rows .name bdi:last-child {
+  flex: none;
+}
+
+.soft {
+  color: var(--soft);
+}
+
+.bulk {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--pick);
+}
+
+.bulk span {
+  flex: 1;
+}
+
+@media (min-width: 761px) {
+  .browse {
+    display: grid;
+    grid-template-columns: minmax(300px, 2fr) 3fr;
+    align-items: start;
+    gap: 20px;
+  }
+
+  /* The page scrolls the list; the file stays in view and scrolls by itself. */
+  .file-pane {
+    position: sticky;
+    top: 0;
+    max-height: 100vh;
+    overflow: auto;
+    padding: 4px;
+  }
+}
+
+@media (max-width: 760px) {
+  .browse.open .list-pane,
+  .file-pane.none {
+    display: none;
+  }
+
+  /* Above the bar of pages. */
+  .bulk {
+    bottom: 52px;
+  }
+}

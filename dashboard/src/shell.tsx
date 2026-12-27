@@ -1,8 +1,10 @@
-import { useEffect, useState, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { ApiError, api } from './api';
+import { parseLink } from './link';
+import { Browse, plain } from './lists';
 import { go, path, useRoute, type Route } from './route';
 import { useSession } from './session';
-import type { Status } from './types';
+import type { Alias } from './types';
 
 const titles = {
   review: 'Review',
@@ -24,7 +26,7 @@ export function Shell() {
   const link = (name: keyof typeof titles) => {
     const to: Route = name === 'review' ? { page: name, list: 'flagged' } : { page: name };
     const follow = (event: MouseEvent) => {
-      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (!plain(event)) return;
       event.preventDefault();
       setMore(false);
       go(to);
@@ -60,44 +62,63 @@ export function Shell() {
             </button>
           </div>
         </nav>
-        {/* The field finds a file once there is a file page to open. */}
-        <form className="find" role="search" onSubmit={(event) => event.preventDefault()}>
-          <input aria-label="Link to a file" placeholder="Paste a file link" autoComplete="off" />
-        </form>
+        <Find />
       </header>
-      <main className="page">{page === 'review' ? <Review /> : <h1>{titles[page]}</h1>}</main>
+      <main className="page">
+        {route.page === 'files' || page === 'review' ? (
+          <Review route={route} />
+        ) : (
+          <h1>{titles[page]}</h1>
+        )}
+      </main>
     </>
   );
 }
 
-// The counts of the three lists; the lists themselves are not built yet.
-function Review() {
-  const [counts, setCounts] = useState<Status['lists']>();
-  const [problem, setProblem] = useState<string>();
+// An account page asked for by a moderator falls back to Review's first list.
+function Review({ route }: { route: Route }) {
+  const kind = route.page === 'files' ? 'newest' : route.page === 'review' ? route.list : 'flagged';
+  const subject = route.page === 'files' || route.page === 'review' ? route.subject : undefined;
+  return <Browse key={kind} kind={kind} subject={subject} />;
+}
 
-  useEffect(() => {
-    const leaving = new AbortController();
-    api.get<Status>('/status', leaving.signal).then(
-      (status) => setCounts(status.lists),
-      (error: ApiError) => leaving.signal.aborted || setProblem(error.message),
-    );
-    return () => leaving.abort();
-  }, []);
+// A pasted public link or `<id><ext>` leads to its file.
+function Find() {
+  const [text, setText] = useState('');
+  const [problem, setProblem] = useState<string>();
+  const running = useRef<AbortController>(null);
+  const address = location.pathname;
+
+  // Going elsewhere drops the search, so that a late answer cannot lead away again.
+  useEffect(() => () => running.current?.abort(), [address]);
+
+  async function find(event: FormEvent) {
+    event.preventDefault();
+    running.current?.abort();
+    setProblem(undefined);
+    const name = parseLink(text);
+    if (name === null) return setProblem('This is not a link to a file.');
+    const mine = (running.current = new AbortController());
+    try {
+      const found = await api.get<Alias>(`/files?link=${name}`, mine.signal);
+      if (mine.signal.aborted) return;
+      setText('');
+      go({ page: 'files', subject: found.content_subject });
+    } catch (error) {
+      if (!mine.signal.aborted) setProblem((error as ApiError).message);
+    }
+  }
 
   return (
-    <>
-      <h1>Review</h1>
+    <form className="find" role="search" onSubmit={find}>
+      <input
+        aria-label="Link to a file"
+        placeholder="Paste a file link"
+        autoComplete="off"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
       {problem && <p role="alert">{problem}</p>}
-      {counts && (
-        <dl>
-          <dt>Flagged</dt>
-          <dd>{counts.flagged ?? 'unknown'}</dd>
-          <dt>Not checked</dt>
-          <dd>{counts.unchecked ?? 'unknown'}</dd>
-          <dt>Blocked</dt>
-          <dd>{counts.blocked ?? 'unknown'}</dd>
-        </dl>
-      )}
-    </>
+    </form>
   );
 }

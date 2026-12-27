@@ -58,7 +58,7 @@ export function useRoute(): Route {
   return parse(useSyncExternalStore(subscribe, () => location.pathname));
 }
 
-export function go(route: Route) {
-  history.pushState(null, '', path(route));
+export function go(route: Route, state: unknown = null) {
+  history.pushState(state, '', path(route));
   dispatchEvent(new PopStateEvent('popstate'));
 }

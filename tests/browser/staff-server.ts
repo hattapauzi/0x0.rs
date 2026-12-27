@@ -18,6 +18,8 @@ export interface Account {
 export interface StaffServer {
   /** The staff host, https. Its certificate is made for this run: ignore HTTPS errors. */
   origin: string;
+  /** The public host, plain http, for uploading. */
+  publicOrigin: string;
   admin: Account;
   moderator: Account;
   sql(query: string): string;
@@ -146,7 +148,7 @@ export async function spawnStaff(): Promise<StaffServer> {
       { ...moderator, role: 'moderator' },
     );
 
-    return { origin, admin, moderator, sql: (query) => psql(database, query), stop };
+    return { origin, publicOrigin: server.origin, admin, moderator, sql: (query) => psql(database, query), stop };
   } catch (error) {
     await stop();
     throw error;

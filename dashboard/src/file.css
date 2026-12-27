@@ -1,0 +1,50 @@
+.file-pane h1 {
+  margin-top: 12px;
+}
+
+.file-pane h1 .name {
+  display: block;
+}
+
+.file-pane h2 {
+  margin: 18px 0 6px;
+  font-size: 16px;
+}
+
+.file-pane p {
+  margin: 4px 0;
+}
+
+.file-pane meter {
+  width: 100%;
+  height: 16px;
+}
+
+.entries {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+/* Clipped, so that nothing of one entry paints over the next. */
+.entries li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  overflow: hidden;
+  contain: paint;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+@media (min-width: 761px) {
+  .back {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .back {
+    margin-right: 8px;
+  }
+}

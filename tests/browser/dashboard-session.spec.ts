@@ -32,7 +32,7 @@ async function signIn(page: Page, account: Account = server.admin) {
 /** Nothing of the page below the session is left, not even hidden. */
 async function cleared(page: Page) {
   await expect(signInHeading(page)).toBeVisible();
-  await expect(page.locator('nav, header, dl')).toHaveCount(0);
+  await expect(page.locator('nav, header, dl, ul, article')).toHaveCount(0);
   expect(new URL(page.url()).pathname).toBe('/');
 }
 
@@ -143,6 +143,7 @@ test('a failed sign-out says so, and can be tried again', async ({ page }) => {
 test('a 401 on any request clears the page', async ({ page }) => {
   await signIn(page);
   await page.getByRole('link', { name: 'Files' }).click();
+  await expect(page.getByText('Nothing on this list.')).toBeVisible();
   server.sql('UPDATE fhost.staff_sessions SET revoked_at = now()');
   await page.getByRole('link', { name: 'Review' }).click();
   await cleared(page);
@@ -200,7 +201,11 @@ test('a tab that becomes visible is hidden until /me has answered, and aborts no
   await expect(page.getByText('Checking your session')).toBeVisible();
   await expect(review(page)).toBeHidden();
   counts();
-  await expect(page.locator('dt')).toHaveCount(3);
+  await expect(page.getByRole('navigation', { name: 'Lists' }).getByRole('link')).toHaveText([
+    'Flagged 0',
+    'Not checked 0',
+    'Blocked 0',
+  ]);
   await expect(review(page)).toBeHidden();
   me();
   await expect(review(page)).toBeVisible();
@@ -303,7 +308,6 @@ test('another sign-in in a second tab: the first clears when it becomes visible'
 test('another sign-in in a second tab: a read of the first shows nothing of the other', async ({ page }) => {
   await twoPeople(page);
   await page.getByRole('link', { name: 'Files' }).click();
-  await page.getByRole('link', { name: 'Review' }).click();
   await cleared(page);
 });
 
