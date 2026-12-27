@@ -232,6 +232,39 @@ test('a file shows what the server knows of it', async ({ page }) => {
   await expect(file(page)).toContainText('whole file');
 });
 
+test('"Reload" asks for the counts again too', async ({ page }) => {
+  await signIn(page);
+  await expect(tabs(page).getByRole('link').first()).toHaveText('Flagged 1');
+  await page.route('**/api/v1/status', async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, lists: { ...body.lists, flagged: 7 } } });
+  });
+  await list(page).getByRole('button', { name: 'Reload' }).click();
+  await expect(tabs(page).getByRole('link').first()).toHaveText('Flagged 7');
+});
+
+test('"Show more links" adds the further ones to those shown', async ({ page }) => {
+  const further: string[] = [];
+  await page.route(`**/api/v1/files/${files.first!.subject}*`, async (route) => {
+    const after = new URL(route.request().url()).searchParams.get('after');
+    if (after) further.push(after);
+    const response = await route.fetch({ url: route.request().url().split('?')[0] });
+    const body = await response.json();
+    const extra = { ...body.links[0], subject: files.second!.subject, id: 'f'.repeat(64) };
+    await route.fulfill({
+      response,
+      json: after ? { ...body, links: [extra], next_after: null } : { ...body, next_after: body.links[0].subject },
+    });
+  });
+  await open(page, `/files/${files.first!.subject}`);
+  await file(page).getByRole('button', { name: 'Show more links' }).click();
+  await expect(file(page)).toContainText(`/${'f'.repeat(64)}.txt`);
+  await expect(file(page)).toContainText(`/${files.first!.id}.txt`);
+  await expect(file(page).getByRole('button', { name: 'Show more links' })).toHaveCount(0);
+  expect(further).toHaveLength(1);
+});
+
 test('opening a file sends no preview request', async ({ page }) => {
   const previews = requests(page, 'preview');
   await signIn(page);

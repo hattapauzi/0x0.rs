@@ -70,6 +70,15 @@ export function Name({ name }: { name: string | null }) {
 /** Keyed by `kind`: another list starts afresh, another file of this list does not. */
 export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) {
   const list = useList(kind);
+  // Counts come from /status by themselves: the list never waits for them.
+  const status = useLoad<Status | null>(
+    async (signal) => (kind === 'newest' ? null : api.get<Status>('/status', signal)),
+    kind,
+  );
+  const reload = () => {
+    void list.reload();
+    void status.reload();
+  };
   const home: Route = kind === 'newest' ? { page: 'files' } : { page: 'review', list: kind };
   const to = (file: string): Route => ({ ...home, subject: file }) as Route;
   const place = useRef<{ y: number; subject: string }>(null);
@@ -112,8 +121,8 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
     <div className={subject ? 'browse open' : 'browse'}>
       <section className="list-pane" aria-label="List">
         <h1>{kind === 'newest' ? 'Files' : 'Review'}</h1>
-        {kind !== 'newest' && <Tabs kind={kind} />}
-        <button className="btn" disabled={list.load.busy} onClick={() => void list.reload()}>
+        {kind !== 'newest' && <Tabs kind={kind} counts={status.data?.lists} problem={status.problem} />}
+        <button className="btn" disabled={list.load.busy} onClick={reload}>
           Reload
         </button>
         <Load of={list.load}>
@@ -166,10 +175,7 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
   );
 }
 
-// Counts come from /status by themselves: the list never waits for them.
-function Tabs({ kind }: { kind: List }) {
-  const status = useLoad<Status>((signal) => api.get<Status>('/status', signal));
-  const counts = status.data?.lists;
+function Tabs({ kind, counts, problem }: { kind: List; counts?: Status['lists']; problem?: string }) {
   return (
     <>
       <nav className="tabs" aria-label="Lists">
@@ -187,7 +193,7 @@ function Tabs({ kind }: { kind: List }) {
           );
         })}
       </nav>
-      {status.problem && <p role="alert">No counts. {status.problem}</p>}
+      {problem && <p role="alert">No counts. {problem}</p>}
     </>
   );
 }

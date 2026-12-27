@@ -75,6 +75,8 @@
 
 .files li:has([aria-current]) {
   background: var(--pick);
+  /* A bar as well: not by colour alone, and nothing shifts. */
+  box-shadow: inset 4px 0 var(--blue);
 }
 
 .files .name {
