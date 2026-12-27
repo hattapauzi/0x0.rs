@@ -3,6 +3,7 @@ pub mod actions;
 pub mod auth;
 pub mod files;
 pub mod networks;
+pub mod pages;
 pub mod previews;
 pub mod status;
 
