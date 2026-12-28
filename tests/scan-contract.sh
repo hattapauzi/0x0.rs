@@ -72,9 +72,12 @@ assert clamav["networks"] and not set(clamav["networks"]) & others
 assert clamav["cap_drop"] == ["ALL"] and clamav["user"] == "clamav"
 assert policy["command"] == ["policy", "apply"]
 assert policy["environment"]["SCAN_VIRUS"] == "required"
-# No upload is accepted before the rule is stored, and downloads do not wait for the scanner.
+# No upload is accepted before the rule is stored, and downloads do not wait for the scanner's health
+# (`app` depends on `clamav` service_started with required: false so shutdown drains uploads first).
 assert app["depends_on"]["policy"]["condition"] == "service_completed_successfully"
-assert "clamav" not in app["depends_on"] and "clamav" not in worker["depends_on"]
+assert app["depends_on"]["clamav"]["condition"] == "service_started"
+assert app["depends_on"]["clamav"]["required"] is False
+assert "clamav" not in worker["depends_on"]
 for service in (app, worker):
     assert service["environment"]["SCAN_CLAMD_SOCKET"] == "/run/clamav/clamd.sock"
 PY
