@@ -16,7 +16,6 @@ pub enum ImportError {
     Database,
     Files,
     Running,
-    Stopped(&'static str),
 }
 
 impl fmt::Display for ImportError {
@@ -32,7 +31,6 @@ impl fmt::Display for ImportError {
             Self::Database => f.write_str("the database is unavailable"),
             Self::Files => f.write_str("the files could not be read"),
             Self::Running => f.write_str("another import is running"),
-            Self::Stopped(reason) => f.write_str(reason),
         }
     }
 }
