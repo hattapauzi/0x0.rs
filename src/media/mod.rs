@@ -27,7 +27,7 @@ use zune_jpeg::{
 
 use crate::{
     catalog::{
-        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved,
+        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved, Staged,
         purge::DERIVATIVE_TTL,
     },
     limits::{Class, LimitError, Limiter, RateKey},
@@ -194,6 +194,43 @@ pub fn validated_raw_mime(file: &Resolved) -> Option<&'static str> {
 /// Returns `true` only when `file` passes the triple check as a validated video.
 pub fn is_validated_video(file: &Resolved) -> bool {
     matches!(validated_raw_mime(file), Some("video/mp4" | "video/webm"))
+}
+
+/// Whether content of these facts, published under `extension`, is worth validating: only
+/// then can it be served inline.
+pub fn needs_validation(facts: &FileFacts, extension: &str) -> bool {
+    matches!(&facts.class, ByteClass::Format(token)
+        if is_media_format_token(token) && extension_matches_format(extension, token))
+}
+
+/// Validates staged media once and saves what it finds. Content that fails validation, or
+/// cannot be copied to scratch, is left without media facts and so stays an attachment.
+pub async fn validate_staged(
+    catalog: &Catalog,
+    staged: &Staged,
+    facts: &mut FileFacts,
+    scratch: &Path,
+    limit: u64,
+    config: &SandboxConfig,
+) -> Result<(), CatalogError> {
+    if let Ok(stream) = catalog.staged_stream(staged).await
+        && let Ok(mut scratch) = Scratch::materialize(scratch, stream, limit).await
+    {
+        match validate_with(&mut scratch, facts, config).await {
+            Ok(media_facts) => {
+                facts.media = Some(media_facts);
+                catalog.save_staged_facts(staged, facts).await?;
+            }
+            Err(err) => {
+                let format = match &facts.class {
+                    ByteClass::Format(token) => token.as_str(),
+                    _ => "",
+                };
+                tracing::warn!(%format, reason = %err, "media validation failed; storing as attachment only");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate a staged media file using default sandbox configuration.

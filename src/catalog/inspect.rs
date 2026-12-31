@@ -1,7 +1,11 @@
 use std::{fmt, io::Cursor};
 
-use futures_util::TryStreamExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom};
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt, stream};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, SeekFrom},
+};
 
 use super::{ByteClass, ByteKind, Catalog, Error, FileFacts, Staged};
 use crate::storage::{Scratch, StoreError};
@@ -761,6 +765,122 @@ fn capture_pe_bytes(
     }
 }
 
+/// Reads content of `size` bytes and judges it. `None` is a ZIP longer than the head kept
+/// in memory, whose directory [`inspect_long_zip`] reads from a seekable copy.
+async fn inspect_stream<E>(
+    mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    size: u64,
+) -> Result<Option<(ByteKind, ByteClass)>, InspectError>
+where
+    InspectError: From<E>,
+{
+    let mut head = Vec::new();
+    let mut tracker = Utf8TextTracker::new();
+    let mut total_read: u64 = 0;
+    let mut checked_prefix = false;
+    let mut pe_offset: Option<u64> = None;
+    let mut pe_sig = [0u8; 4];
+    let mut pe_mask: u8 = 0;
+
+    while let Some(chunk) = stream.try_next().await? {
+        let chunk_start = total_read;
+        total_read = total_read
+            .checked_add(chunk.len() as u64)
+            .ok_or(InspectError::Integrity)?;
+        if head.len() < HEAD_LIMIT {
+            let take = chunk.len().min(HEAD_LIMIT - head.len());
+            head.extend_from_slice(&chunk[..take]);
+        }
+        if !checked_prefix && (head.len() >= 0x40 || total_read == size) {
+            checked_prefix = true;
+            if is_java_class(&head) {
+                return Err(InspectError::Prohibited);
+            }
+            if !is_zip_signature(&head)
+                && let Some(offset) = pe_header_offset(&head, size)
+            {
+                pe_offset = Some(offset);
+                capture_pe_bytes(0, &head, offset, &mut pe_sig, &mut pe_mask);
+            }
+        }
+        if let Some(offset) = pe_offset {
+            capture_pe_bytes(chunk_start, &chunk, offset, &mut pe_sig, &mut pe_mask);
+            if pe_mask == 0b1111 {
+                if &pe_sig == b"PE\0\0" {
+                    return Err(InspectError::Prohibited);
+                }
+                pe_offset = None;
+            }
+        }
+        if (head.len() == HEAD_LIMIT || total_read == size)
+            && is_zip_signature(&head)
+            && size > head.len() as u64
+        {
+            return Ok(None);
+        }
+        tracker.feed(&chunk);
+    }
+
+    if total_read != size || pe_offset.is_some() {
+        return Err(InspectError::Integrity);
+    }
+    Ok(Some(if is_zip_signature(&head) {
+        let mut cursor = Cursor::new(head.as_slice());
+        inspect_zip_reader(&mut cursor, head.len() as u64).await?;
+        (ByteKind::Binary, ByteClass::Format("zip".into()))
+    } else {
+        let is_text = tracker.finish();
+        classify_head(&head, size, is_text)
+    }))
+}
+
+async fn inspect_long_zip(
+    file: &mut File,
+    size: u64,
+) -> Result<(ByteKind, ByteClass), InspectError> {
+    let actual_len = file
+        .metadata()
+        .await
+        .map_err(|_| InspectError::Unavailable)?
+        .len();
+    if actual_len != size {
+        return Err(InspectError::Integrity);
+    }
+    inspect_zip_reader(file, actual_len).await?;
+    Ok((ByteKind::Binary, ByteClass::Format("zip".into())))
+}
+
+fn inspected((kind, class): (ByteKind, ByteClass)) -> FileFacts {
+    FileFacts {
+        kind,
+        class,
+        revision: Some(INSPECT_REVISION),
+        media: None,
+    }
+}
+
+/// [`Catalog::inspect`] for a local file of `size` bytes, read from its beginning. Nothing
+/// is written.
+pub async fn inspect_file(file: &mut File, size: u64) -> Result<FileFacts, InspectError> {
+    file.seek(SeekFrom::Start(0))
+        .await
+        .map_err(|_| InspectError::Unavailable)?;
+    let chunks = stream::try_unfold(&mut *file, |file| async move {
+        let mut chunk = vec![0; HEAD_LIMIT];
+        let read = file
+            .read(&mut chunk)
+            .await
+            .map_err(|_| InspectError::Unavailable)?;
+        chunk.truncate(read);
+        Ok::<_, InspectError>((read > 0).then(|| (Bytes::from(chunk), file)))
+    });
+    let content = match inspect_stream(Box::pin(chunks), size).await? {
+        Some(content) => content,
+        None => inspect_long_zip(file, size).await?,
+    };
+    Ok(inspected(content))
+}
+
 impl Catalog {
     /// Inspect verified bytes of an owned staged upload without buffering the full
     /// object in memory or extracting archive entries, then persist derived
@@ -771,94 +891,19 @@ impl Catalog {
     /// Returns [`InspectError::Unavailable`] (fail closed) on backend/lease/scratch
     /// failures or indeterminate/oversized archive metadata.
     pub async fn inspect(&self, staged: &Staged) -> Result<FileFacts, InspectError> {
-        let mut stream = self.staged_stream(staged).await?;
-        let mut head = Vec::new();
-        let mut tracker = Utf8TextTracker::new();
-        let mut total_read: u64 = 0;
-        let mut checked_prefix = false;
-        let mut need_zip_scratch = false;
-        let mut pe_offset: Option<u64> = None;
-        let mut pe_sig = [0u8; 4];
-        let mut pe_mask: u8 = 0;
-
-        while let Some(chunk) = stream.try_next().await? {
-            let chunk_start = total_read;
-            total_read = total_read
-                .checked_add(chunk.len() as u64)
-                .ok_or(InspectError::Integrity)?;
-            if head.len() < HEAD_LIMIT {
-                let take = chunk.len().min(HEAD_LIMIT - head.len());
-                head.extend_from_slice(&chunk[..take]);
-            }
-            if !checked_prefix && (head.len() >= 0x40 || total_read == staged.size) {
-                checked_prefix = true;
-                if is_java_class(&head) {
-                    return Err(InspectError::Prohibited);
-                }
-                if !is_zip_signature(&head)
-                    && let Some(offset) = pe_header_offset(&head, staged.size)
-                {
-                    pe_offset = Some(offset);
-                    capture_pe_bytes(0, &head, offset, &mut pe_sig, &mut pe_mask);
-                }
-            }
-            if let Some(offset) = pe_offset {
-                capture_pe_bytes(chunk_start, &chunk, offset, &mut pe_sig, &mut pe_mask);
-                if pe_mask == 0b1111 {
-                    if &pe_sig == b"PE\0\0" {
-                        return Err(InspectError::Prohibited);
-                    }
-                    pe_offset = None;
-                }
-            }
-            if (head.len() == HEAD_LIMIT || total_read == staged.size)
-                && is_zip_signature(&head)
-                && staged.size > head.len() as u64
-            {
-                need_zip_scratch = true;
-                break;
-            }
-            tracker.feed(&chunk);
-        }
-
-        let (kind, class) = if need_zip_scratch {
-            drop(stream);
-            let scratch_stream = self.staged_stream(staged).await?;
-            let fallback = std::env::temp_dir();
-            let scratch_root = self.scratch_dir.as_deref().unwrap_or(&fallback);
-            let mut scratch =
-                Scratch::materialize(scratch_root, scratch_stream, self.limits.bytes).await?;
-            let actual_len = scratch
-                .file_mut()
-                .metadata()
-                .await
-                .map_err(|_| InspectError::Unavailable)?
-                .len();
-            if actual_len != staged.size {
-                return Err(InspectError::Integrity);
-            }
-            inspect_zip_reader(scratch.file_mut(), actual_len).await?;
-            (ByteKind::Binary, ByteClass::Format("zip".into()))
-        } else {
-            if total_read != staged.size || pe_offset.is_some() {
-                return Err(InspectError::Integrity);
-            }
-            if is_zip_signature(&head) {
-                let mut cursor = Cursor::new(head.as_slice());
-                inspect_zip_reader(&mut cursor, head.len() as u64).await?;
-                (ByteKind::Binary, ByteClass::Format("zip".into()))
-            } else {
-                let is_text = tracker.finish();
-                classify_head(&head, staged.size, is_text)
+        let content = match inspect_stream(self.staged_stream(staged).await?, staged.size).await? {
+            Some(content) => content,
+            None => {
+                let scratch_stream = self.staged_stream(staged).await?;
+                let fallback = std::env::temp_dir();
+                let scratch_root = self.scratch_dir.as_deref().unwrap_or(&fallback);
+                let mut scratch =
+                    Scratch::materialize(scratch_root, scratch_stream, self.limits.bytes).await?;
+                inspect_long_zip(scratch.file_mut(), staged.size).await?
             }
         };
 
-        let facts = FileFacts {
-            kind,
-            class,
-            revision: Some(INSPECT_REVISION),
-            media: None,
-        };
+        let facts = inspected(content);
         self.save_staged_facts(staged, &facts).await?;
         Ok(facts)
     }

@@ -4213,3 +4213,49 @@ async fn pictures_from_a_running_sidecar() {
     assert_eq!(got.frames[0].background, None);
     assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
 }
+
+#[sqlx::test]
+async fn staged_media_gets_facts_only_when_it_validates(pool: PgPool) {
+    let _raster = RASTER_SLOTS.lock().await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let config = SandboxConfig {
+        scratch_dir: root.path().to_path_buf(),
+        decode_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_0x0"))),
+        ..SandboxConfig::default()
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(2, 3)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let broken = b"\x89PNG\r\n\x1a\nnot a picture".to_vec();
+
+    for (bytes, expected) in [
+        (
+            png.into_inner(),
+            Some(MediaFacts::Image {
+                width: 2,
+                height: 3,
+            }),
+        ),
+        (broken, None),
+    ] {
+        let staged = catalog
+            .stage(stream::iter([Ok(Bytes::from(bytes))]).boxed())
+            .await
+            .unwrap();
+        let mut facts = catalog.inspect(&staged).await.unwrap();
+        assert!(media::needs_validation(&facts, ".png"));
+        assert!(!media::needs_validation(&facts, ".txt"));
+        media::validate_staged(&catalog, &staged, &mut facts, root.path(), 4096, &config)
+            .await
+            .unwrap();
+        assert_eq!(facts.media, expected);
+    }
+    let saved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fhost.generation_facts WHERE media_kind IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, 1);
+}
