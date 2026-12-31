@@ -222,7 +222,7 @@ run_backend() {
     echo "== $backend storage"
     dir="$tmp/$backend"
     mkdir -m 0755 "$dir"
-    mkdir -m 0700 "$dir/data" "$dir/scratch-a" "$dir/scratch-b" "$dir/scratch-w"
+    mkdir -m 0700 "$dir/data" "$dir/scratch-a" "$dir/scratch-b" "$dir/scratch-w" "$dir/scratch-i"
     marker="private-name-$(openssl rand -hex 6)"
     db="zero_scan_$(openssl rand -hex 8)"
     psql -q -d "$admin_db" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db\""
@@ -325,6 +325,41 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     counted() { (($(scans) > scanned)); }
     wait_for "the scan in the daemon's log" counted
     [[ $(scans) == "$((scanned + 1))" ]] || fail "three identical uploads made $(($(scans) - scanned)) scans"
+
+    echo "== $backend: an import is scanned"
+    mkdir -p "$dir/export/up"
+    # The test signature once more, in bytes that the server has not seen.
+    printf '%s' "$eicar" | python3 -I -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("import.com", sys.stdin.read())
+' "$dir/export/infected"
+    printf 'imported under scanning %s\n' "$marker" >"$dir/export/clean"
+    cp "$dir/export/clean" "$dir/imported"
+    echo 'id,sha256,token,link,ext,removed,original_name,revision' >"$dir/export/files.csv"
+    local file digest link_id row=0
+    local -A links=()
+    for file in infected clean; do
+        digest=$(sha256sum "$dir/export/$file" | cut -d' ' -f1)
+        link_id=$(printf 'import %s' "$file" | sha256sum | cut -d' ' -f1)
+        row=$((row + 1))
+        printf '%s,%s,\\N,%s,.zip,f,%s-%s.zip,b2c3d4e5f6a7\n' "$row" "$digest" "$link_id" "$marker" "$file" \
+            >>"$dir/export/files.csv"
+        links[$file]=$link_id.zip
+        echo "$digest" >>"$dir/digests"
+        mv "$dir/export/$file" "$dir/export/up/$digest"
+    done
+    cli "${storage[@]}" "${scan[@]}" "STORAGE_SCRATCH=$dir/scratch-i" "PUBLIC_ORIGIN=$a" \
+        "$bin" import --rows "$dir/export/files.csv" --files "$dir/export/up" --source-max-mib 512 --apply \
+        >"$dir/import-report.log" 2>"$dir/import.log" || fail "import with an infected file"
+    grep -qx 'imported: 1' "$dir/import-report.log" || fail "the clean file was not imported"
+    grep -qx 'refused by checks: 1' "$dir/import-report.log" || fail "the infected file was not refused"
+    [[ $(sed -n '/^refused links:$/{n;p}' "$dir/import-report.log") == "${links[infected]}" ]] ||
+        fail "the report does not name the refused link"
+    [[ $(sql "SELECT count(*) FROM fhost.links WHERE id = '${links[infected]%.zip}'") == 0 ]] ||
+        fail "the infected file got a link"
+    both 404 "/${links[infected]}"
+    downloads "/${links[clean]}" "$dir/imported"
 
     echo "== $backend: the scanner is killed"
     docker kill "$clamd" >/dev/null

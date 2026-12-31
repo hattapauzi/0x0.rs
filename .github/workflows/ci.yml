@@ -77,6 +77,11 @@ jobs:
           DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
         run: bash tests/maintenance-contract.sh
 
+      - name: Run import contract (export of the old tables, apply, interrupted apply, local and S3)
+        env:
+          DATABASE_URL: postgresql://fhost@127.0.0.1:5432/fhost
+        run: bash tests/import-contract.sh
+
       - name: Name today's signature cache
         id: signatures
         run: |

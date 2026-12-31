@@ -8,6 +8,7 @@ project="zero-test-$$"
 SECRETS_DIR=""
 TMP_CHECK=""
 TMP_ENV=""
+TMP_EXPORT=""
 
 # The staff host's Nginx example is run exactly as the README has it.
 nginx_example=$(awk '
@@ -32,6 +33,9 @@ cleanup() {
     fi
     if [[ -n "${SECRETS_DIR:-}" && -d "$SECRETS_DIR" ]]; then
         rm -rf "$SECRETS_DIR"
+    fi
+    if [[ -n "${TMP_EXPORT:-}" && -d "$TMP_EXPORT" ]]; then
+        rm -rf "$TMP_EXPORT"
     fi
 }
 trap cleanup EXIT
@@ -295,6 +299,36 @@ upload unscanned
 [[ $code == 200 ]]
 link=$(<"$TMP_CHECK")
 downloads
+# An import beside the serving app, which the media sidecar checks the video of.
+TMP_EXPORT=$(mktemp -d)
+mkdir "$TMP_EXPORT/up"
+dc exec -T media sh -ec 'ffmpeg -v error -y -f lavfi -i testsrc=duration=1:size=64x48:rate=10 -threads 1 \
+    -c:v libx264 -pix_fmt yuv420p -movflags +faststart /tmp/import.mp4 && cat /tmp/import.mp4 && rm /tmp/import.mp4' \
+    >"$TMP_EXPORT/video"
+printf 'imported text\n' >"$TMP_EXPORT/text"
+echo 'id,sha256,token,link,ext,removed,original_name,revision' >"$TMP_EXPORT/files.csv"
+imported=()
+row=0
+for name in video.mp4 text.txt; do
+    digest=$(sha256sum "$TMP_EXPORT/${name%.*}" | cut -d' ' -f1)
+    link_id=$(printf 'import %s' "$name" | sha256sum | cut -d' ' -f1)
+    row=$((row + 1))
+    printf '%s,%s,\\N,%s,.%s,f,%s,b2c3d4e5f6a7\n' "$row" "$digest" "$link_id" "${name#*.}" "$name" \
+        >>"$TMP_EXPORT/files.csv"
+    imported+=("$link_id.${name#*.}")
+    mv "$TMP_EXPORT/${name%.*}" "$TMP_EXPORT/up/$digest"
+done
+# The container's user has to read both.
+chmod 0755 "$TMP_EXPORT" "$TMP_EXPORT/up"
+chmod 0644 "$TMP_EXPORT/files.csv" "$TMP_EXPORT"/up/*
+app_id=$(dc ps -q app)
+SCAN_VIRUS=off dc run --rm --no-deps -T -v "$TMP_EXPORT:/import:ro" app \
+    import --rows /import/files.csv --files /import/up --source-max-mib 512 --apply >"$TMP_CHECK"
+grep -qx 'imported: 2' "$TMP_CHECK"
+[[ $(dc ps -q app) == "$app_id" ]]
+[[ $(curl -q -fsS --noproxy '*' "http://127.0.0.1:$PUBLIC_PORT/download/${imported[1]}") == 'imported text' ]]
+[[ $(curl -q -fsS --noproxy '*' -o /dev/null -w '%{content_type}' "http://127.0.0.1:$PUBLIC_PORT/raw/${imported[0]}") == video/mp4 ]]
+[[ $(curl -q -fsS --noproxy '*' -o /dev/null -w '%{content_type}' "http://127.0.0.1:$PUBLIC_PORT/thumb/${imported[0]}/poster.jpg") == image/jpeg ]]
 dc up -d --wait --wait-timeout 90 --scale clamav=0 app
 [[ $(policies) == "3 true" ]]
 upload 'no scanner'
