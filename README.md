@@ -1005,6 +1005,18 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
 - The dashboard is tested with Playwright's Chromium, and signing in and out, previews and two actions (allow and quarantine) also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
+To export a Dockerized 0x0 for `0x0 import`, run this on the old host in the directory of its Compose file; it writes every link to `files.csv` and copies the files to `up/`.
+
+<!-- export:begin -->
+```sh
+docker exec postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
+  COPY (SELECT id, sha256, token, link, ext, removed, original_name,
+               (SELECT version_num FROM alembic_version) AS revision
+        FROM file ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER, NULL '\''\N'\'')"' > files.csv
+cp -a --reflink=auto data/up up
+```
+<!-- export:end -->
+
 ## ARM64
 
 Linux on ARM64 is **tested, not supported** until v1.0. CI runs on `ubuntu-26.04-arm`: formatting, lint, the Rust test suite with PostgreSQL, the media sandbox test, the Compose smoke test and the NSFW test with the real model. The Compose smoke test builds the dashboard's pages there and fetches them through the Nginx example.
