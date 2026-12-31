@@ -2,7 +2,47 @@
 
 use std::fmt;
 
+pub mod plan;
+pub mod report;
 pub mod source;
+
+/// Why an import did not run to its end.
+#[derive(Debug)]
+pub enum ImportError {
+    Source(source::SourceError),
+    /// The `--exclude` that names nothing that can be left out.
+    Exclude(String),
+    Database,
+    Files,
+    Running,
+    Stopped(&'static str),
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(error) => error.fmt(f),
+            Self::Exclude(named) => {
+                write!(
+                    f,
+                    "--exclude {named:?}: not a link or a row that can be left out"
+                )
+            }
+            Self::Database => f.write_str("the database is unavailable"),
+            Self::Files => f.write_str("the files could not be read"),
+            Self::Running => f.write_str("another import is running"),
+            Self::Stopped(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+impl From<source::SourceError> for ImportError {
+    fn from(error: source::SourceError) -> Self {
+        Self::Source(error)
+    }
+}
 
 /// Why a row or a link cannot be imported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
