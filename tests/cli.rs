@@ -3,8 +3,14 @@ mod support;
 use std::{
     fs,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
+
+use sha2::{Digest, Sha256};
+use support::clamd::{Answer, Clamd};
+use tokio::time::{sleep, timeout};
+use zero_host::catalog::{import_lock, scan};
 
 fn check(dir: &Path, vars: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_0x0"))
@@ -865,4 +871,297 @@ async fn prune_queues_every_kind_when_stdout_is_closed(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(queued, 7);
+}
+
+// `0x0 import`. Synthetic files only.
+
+/// A server's storage and scratch space, and an export beside them.
+struct Import {
+    dir: tempfile::TempDir,
+    url: String,
+    rows: String,
+    ids: i64,
+}
+
+impl Import {
+    async fn new(pool: &sqlx::PgPool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for part in ["up", "data", "scratch"] {
+            fs::create_dir(dir.path().join(part)).unwrap();
+        }
+        Self {
+            dir,
+            url: support::replica::database_url(pool).await,
+            rows: "id,sha256,token,link,ext,removed,original_name,revision\n".into(),
+            ids: 0,
+        }
+    }
+
+    fn row(&mut self, tag: char, digest: &str, removed: char) {
+        self.ids += 1;
+        let (id, link) = (self.ids, tag.to_string().repeat(64));
+        self.rows += &format!("{id},{digest},\\N,{link},.txt,{removed},{tag}.txt,b2c3d4e5f6a7\n");
+        fs::write(self.dir.path().join("rows.csv"), &self.rows).unwrap();
+    }
+
+    fn file(&mut self, tag: char, bytes: &[u8]) {
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(self.dir.path().join("up").join(&digest), bytes).unwrap();
+        self.row(tag, &digest, 'f');
+    }
+
+    fn command(&self, extra: &[&str], vars: &[(&str, &str)]) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_0x0"));
+        command
+            .args(["import", "--rows", "rows.csv", "--files", "up"])
+            .args(["--source-max-mib", "8192"])
+            .args(extra)
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("DATABASE_URL", &self.url)
+            .env("STORAGE_ROOT", "data")
+            .env("STORAGE_SCRATCH", "scratch")
+            .envs(vars.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// The exit code, the report and the messages.
+    async fn run(&self, extra: &[&str], vars: &[(&str, &str)]) -> (i32, String, String) {
+        finished(self.command(extra, vars).spawn().unwrap(), 60).await
+    }
+}
+
+async fn finished(child: tokio::process::Child, seconds: u64) -> (i32, String, String) {
+    let output = timeout(Duration::from_secs(seconds), child.wait_with_output())
+        .await
+        .expect("it did not end")
+        .unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code().expect("ended by a signal"),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+fn terminate(child: &tokio::process::Child) {
+    // SAFETY: our own child, not yet reaped.
+    let sent = unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+}
+
+async fn links(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM fhost.links")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn require_scans(pool: &sqlx::PgPool) {
+    scan::apply(pool, true, 7, None).await.unwrap();
+}
+
+#[test]
+fn import_needs_the_old_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_0x0(
+        dir.path(),
+        &["import", "--rows", "rows.csv", "--files", "up"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--source-max-mib"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn import_needs_a_ready_schema(pool: sqlx::PgPool) {
+    let mut export = Import::new(&pool).await;
+    export.file('a', b"one");
+    let (code, stdout, stderr) = export.run(&[], &[]).await;
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert_eq!(stderr, "database: schema is not ready\n");
+}
+
+#[sqlx::test]
+async fn import_exit_codes(pool: sqlx::PgPool) {
+    let mut export = Import::new(&pool).await;
+    export.file('a', b"one");
+
+    let (code, report, _) = export.run(&[], &[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("to import: 1\n"), "{report}");
+    assert!(report.contains("Nothing was written."), "{report}");
+    assert_eq!(links(&pool).await, 0);
+
+    let lock = import_lock(&pool).await.unwrap().expect("free");
+    let (code, report, stderr) = export.run(&["--apply"], &[]).await;
+    assert_eq!((code, report.as_str()), (1, ""), "{stderr}");
+    assert!(stderr.contains("another import is running"), "{stderr}");
+    assert_eq!(links(&pool).await, 0);
+    // a dry run needs no lock
+    assert_eq!(export.run(&[], &[]).await.0, 0);
+    drop(lock);
+
+    let (code, report, _) = export.run(&["--apply"], &[]).await;
+    assert_eq!(code, 0, "{report}");
+    assert!(report.contains("\nimported: 1\n"), "{report}");
+    assert!(!report.contains("Nothing was written."), "{report}");
+    assert_eq!(links(&pool).await, 1);
+
+    let (code, _, stderr) = export.run(&["--exclude", "nothing.txt"], &[]).await;
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("nothing.txt"), "{stderr}");
+
+    export.row('b', &"b".repeat(64), 'f');
+    export.row('c', &"c".repeat(64), 't');
+    for args in [&[][..], &["--apply"]] {
+        let (code, report, stderr) = export.run(args, &[]).await;
+        assert_eq!(code, 1, "{report}{stderr}");
+        assert!(report.contains(".txt: file missing\n"), "{report}");
+        assert_eq!(links(&pool).await, 1, "a block was written");
+    }
+
+    fs::write(export.dir.path().join("rows.csv"), "id,sha256\n").unwrap();
+    let (code, _, stderr) = export.run(&[], &[]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("header"), "{stderr}");
+}
+
+/// A ZIP archive of one stored entry `a` of `size` bytes.
+fn zip(size: u32) -> Vec<u8> {
+    // version, then flags, method, time, date and CRC
+    let mut start = 20u16.to_le_bytes().to_vec();
+    start.extend_from_slice(&[0; 12]);
+    for field in [size, size] {
+        start.extend_from_slice(&field.to_le_bytes());
+    }
+    // the name's length, the extra's
+    start.extend_from_slice(&[1, 0, 0, 0]);
+    let mut zip = [b"PK\x03\x04".as_slice(), &start, b"a"].concat();
+    zip.resize(zip.len() + size as usize, b'z');
+    let directory = zip.len() as u32;
+    // as above, then no comment, disk or attributes, and the entry's offset
+    zip.extend_from_slice(b"PK\x01\x02\x14\x00");
+    zip.extend_from_slice(&start);
+    zip.extend_from_slice(&[0; 14]);
+    zip.push(b'a');
+    let length = zip.len() as u32 - directory;
+    zip.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+    zip.extend_from_slice(&length.to_le_bytes());
+    zip.extend_from_slice(&directory.to_le_bytes());
+    zip.extend_from_slice(&[0; 2]);
+    zip
+}
+
+#[sqlx::test]
+async fn import_takes_the_scan_limit_when_scans_are_required(pool: sqlx::PgPool) {
+    let mut export = Import::new(&pool).await;
+    // too long to inspect from its head, so inspection makes a copy under the catalog's limit
+    export.file('a', &zip(100_000));
+    let daemon = Clamd::clean();
+    let vars = [
+        ("PUBLIC_MAX_BYTES", "100"),
+        ("SCAN_MAX_BYTES", "1048576"),
+        ("SCAN_CLAMD_SOCKET", daemon.socket.to_str().unwrap()),
+    ];
+
+    // nothing requires a scan: what an upload may be
+    let (code, report, _) = export.run(&["--apply"], &vars).await;
+    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("file over the size limit"), "{report}");
+
+    require_scans(&pool).await;
+    let (code, _, stderr) = export.run(&["--apply"], &vars[..2]).await;
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("SCAN_CLAMD_SOCKET"), "{stderr}");
+    assert_eq!(links(&pool).await, 0);
+
+    let (code, report, stderr) = export.run(&["--apply"], &vars).await;
+    assert_eq!(code, 0, "{report}{stderr}");
+    assert!(report.contains("\nimported: 1\n"), "{report}");
+    assert_eq!(daemon.scans(), 1);
+}
+
+#[sqlx::test]
+async fn an_unchecked_file_fails_the_command(pool: sqlx::PgPool) {
+    require_scans(&pool).await;
+    let mut export = Import::new(&pool).await;
+    export.file('a', b"one");
+    let daemon = Clamd::new(|_| Answer::Close);
+    let socket = daemon.socket.to_str().unwrap();
+    let (code, report, _) = export
+        .run(&["--apply"], &[("SCAN_CLAMD_SOCKET", socket)])
+        .await;
+    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("could not be checked: 1\n"), "{report}");
+}
+
+#[sqlx::test]
+async fn a_signal_during_a_scan_ends_the_import_and_its_lease(pool: sqlx::PgPool) {
+    require_scans(&pool).await;
+    let mut export = Import::new(&pool).await;
+    export.file('a', b"one");
+    let daemon = Clamd::new(|_| Answer::Hold);
+    let socket = daemon.socket.to_str().unwrap();
+    let child = export
+        .command(&["--apply"], &[("SCAN_CLAMD_SOCKET", socket)])
+        .spawn()
+        .unwrap();
+    let _held = daemon.next().await;
+    terminate(&child);
+    let (code, report, stderr) = finished(child, 5).await;
+
+    assert_eq!(code, 1, "{report}{stderr}");
+    let stopped = format!("stopped: interrupted at {}.txt\n", "a".repeat(64));
+    assert!(report.contains(&stopped), "{report}");
+    let leases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM fhost.scans WHERE lease_until IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(leases, 0);
+}
+
+#[sqlx::test]
+async fn a_signal_while_a_large_file_is_hashed_ends_the_import(pool: sqlx::PgPool) {
+    let mut export = Import::new(&pool).await;
+    // sparse: it takes a debug build minutes to hash, and no space
+    let digest = "d".repeat(64);
+    let path = export.dir.path().join("up").join(&digest);
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(4 << 30).unwrap();
+    export.row('a', &digest, 'f');
+    let large = "8589934592";
+    let vars = [
+        ("PUBLIC_MAX_BYTES", large),
+        ("ACCESS_UPLOAD_BYTES_PER_HOUR", large),
+    ];
+    let child = export.command(&["--apply"], &vars).spawn().unwrap();
+    let open = format!("/proc/{}/fd", child.id().unwrap());
+    let path = path.canonicalize().unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let reading = fs::read_dir(&open)
+                .unwrap()
+                .any(|fd| fd.is_ok_and(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == path)));
+            if reading {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the file was not opened");
+    terminate(&child);
+    let (code, report, stderr) = finished(child, 5).await;
+
+    assert_eq!((code, report.as_str()), (1, ""), "{stderr}");
+    assert!(stderr.contains("import: interrupted"), "{stderr}");
+    assert_eq!(links(&pool).await, 0);
 }

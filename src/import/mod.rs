@@ -4,6 +4,7 @@ use std::fmt;
 
 pub mod plan;
 pub mod report;
+pub mod run;
 pub mod source;
 
 /// Why an import did not run to its end.

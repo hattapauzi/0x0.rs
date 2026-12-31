@@ -8,6 +8,8 @@ use zero_host::{
 };
 
 #[allow(dead_code)]
+pub mod clamd;
+#[allow(dead_code)]
 pub mod replica;
 
 pub const WAIT: Duration = Duration::from_secs(10);

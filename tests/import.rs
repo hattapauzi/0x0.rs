@@ -5,26 +5,44 @@ mod support;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
+    io::Cursor,
     os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use image::{ImageFormat, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
-use support::catalog;
+use sqlx::{Connection, PgPool};
+use support::{
+    WAIT, catalog,
+    clamd::{Answer, Clamd, FOUND, LIMIT as TOO_LARGE, OK},
+    session,
+};
 use tempfile::TempDir;
+use tokio::{net::UnixListener, sync::watch, time::timeout};
+use uuid::Uuid;
 use zero_host::{
     catalog::{
-        BlockedLink, ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, ImportLink, Imported,
-        Limits, Staged,
+        Action, BlockedLink, ByteClass, ByteKind, CanonicalName, Catalog, Error, FileFacts,
+        ImportLink, Imported, Limits, Staged, UploadContext, nsfw, scan,
     },
     import::{
         ImportError, Problem,
         plan::{self, AliasImport, Options, Plan, expiry_ms},
+        run::{self, Outcome, Tools},
         source::{BadRow, Row},
+    },
+    limits::{LimitConfig, Limiter},
+    media::{Sampling, sandbox::SandboxConfig},
+    nsfw::{Scorer, scorer::serve},
+    retention::Retention,
+    scan::Scanner,
+    staff::{
+        AuditReason, Principal, Secret, Staff,
+        impact::{self, ActionKind, Request, Selection},
     },
 };
 
@@ -1092,4 +1110,747 @@ async fn dry_run_writes_nothing(pool: PgPool) {
     assert_eq!(writes, (1, 1, 1));
     assert_eq!(plan.problems.len(), 1);
     assert_eq!(contents(&pool, store.path()).await, before);
+}
+
+// Carrying it out.
+
+/// A catalog, its store, the scratch space and the tools of an import.
+struct Server {
+    store: TempDir,
+    scratch: TempDir,
+    catalog: Catalog,
+    tools: Tools,
+}
+
+fn frames(dir: &Path) -> SandboxConfig {
+    SandboxConfig {
+        socket: Some(dir.join("no-frames.sock")),
+        scratch_dir: dir.to_path_buf(),
+        decode_bin: Some(env!("CARGO_BIN_EXE_0x0").into()),
+        // One process-wide limit, taken from whoever comes first.
+        frame_decoders: 64,
+        ..SandboxConfig::default()
+    }
+}
+
+fn server(pool: &PgPool, scanner: Option<PathBuf>) -> Server {
+    let (store, catalog) = catalog(pool, Limits::default());
+    let scratch = tempfile::tempdir().unwrap();
+    let tools = Tools {
+        scanner: scanner.map(|socket| Scanner::new(socket, LIMIT)),
+        media: frames(scratch.path()),
+        scratch: scratch.path().to_path_buf(),
+    };
+    let catalog = catalog.with_scratch(scratch.path().to_path_buf());
+    Server {
+        store,
+        scratch,
+        catalog,
+        tools,
+    }
+}
+
+/// A server whose policy requires scanning, with `daemon` to do it.
+async fn scanned(pool: &PgPool, daemon: &Clamd) -> Server {
+    scan::apply(pool, true, 7, None).await.unwrap();
+    server(pool, Some(daemon.socket.clone()))
+}
+
+async fn carry_out(server: &Server, up: &Up, plan: &Plan) -> Outcome {
+    let options = options(up, &[]);
+    run::apply(&server.catalog, plan, &options, &server.tools).await
+}
+
+async fn import(server: &Server, up: &Up, rows: Rows) -> Outcome {
+    let plan = make(&server.catalog, up, rows).await;
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    carry_out(server, up, &plan).await
+}
+
+/// One link for each of `files`, tagged by its letter, in the order of the letters.
+fn links(up: &Up, files: &[(char, &[u8])]) -> Rows {
+    ok(files
+        .iter()
+        .enumerate()
+        .map(|(n, (tag, bytes))| row(n as i64 + 1, *tag, up.file(bytes))))
+}
+
+fn stopped(outcome: &Outcome, tag: char) -> &'static str {
+    let stop = outcome.stopped.as_ref().expect("it did not stop");
+    assert_eq!(stop.at, Some(path(tag)), "{}", stop.reason);
+    stop.reason
+}
+
+/// The bytes that `path` opens with, if it opens.
+async fn opened(catalog: &Catalog, path: &str) -> Option<Vec<u8>> {
+    let opened = catalog.open(path, None).await.ok()?;
+    let chunks: Vec<Bytes> = opened.stream.try_collect().await.unwrap();
+    Some(chunks.concat())
+}
+
+async fn count(pool: &PgPool, rows: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {rows}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test]
+async fn whole_import(pool: PgPool) {
+    let daemon = Clamd::clean();
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let one = up.file(b"one");
+    let two = up.file(b"two");
+    let rows = || {
+        ok([
+            token(1, 'a', one, "t1"),
+            row(2, 'a', one),
+            row(3, 'b', two),
+            // the same file under the same name: an alias
+            named(row(4, 'c', two), b"b.txt"),
+            removed(token(5, 'd', [4; 32], "t4")),
+        ])
+    };
+    let plan = make(&server.catalog, &up, rows()).await;
+    let outcome = carry_out(&server, &up, &plan).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!((outcome.published, outcome.blocks), (2, 1));
+    assert_eq!(
+        (outcome.aliased, outcome.present, outcome.expired),
+        (0, 0, 0)
+    );
+    assert!(outcome.refused.is_empty() && outcome.unchecked.is_empty());
+    assert_eq!(daemon.scans(), 2);
+    for (file, bytes) in plan.files.iter().zip([b"one", b"two"]) {
+        let path = format!("{}.txt", file.link.id);
+        assert_eq!(opened(&server.catalog, &path).await.unwrap(), bytes);
+        let found = server.catalog.resolve(&path).await.unwrap();
+        assert_eq!(found.canonical_name, file.name.basename());
+        assert_eq!(found.link.expires_ms, Some(file.link.expires_ms));
+    }
+    assert_eq!(
+        server.catalog.alias_target("t1.txt").await.unwrap(),
+        path('a')
+    );
+    assert_eq!(
+        server.catalog.alias_target(&path('c')).await.unwrap(),
+        path('b')
+    );
+    assert_eq!(
+        server.catalog.resolve(&path('d')).await.err(),
+        Some(Error::Restricted)
+    );
+    assert_eq!(
+        server.catalog.alias_target("t4.txt").await.err(),
+        Some(Error::Restricted)
+    );
+
+    assert!(writes_nothing(&make(&server.catalog, &up, rows()).await));
+}
+
+#[sqlx::test]
+async fn a_second_run_adds_the_tokens_that_a_link_lacks(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    let digest = up.file(b"one");
+    import(&server, &up, ok([row(1, 'a', digest)])).await;
+    let outcome = import(&server, &up, ok([token(2, 'a', digest, "t1")])).await;
+
+    assert_eq!((outcome.published, outcome.aliases_added), (0, 1));
+    assert_eq!(
+        server.catalog.alias_target("t1.txt").await.unwrap(),
+        path('a')
+    );
+}
+
+#[sqlx::test]
+async fn blocks_come_first(pool: PgPool) {
+    scan::apply(&pool, true, 7, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(&pool, Some(dir.path().join("nobody.sock")));
+    let up = Up::new();
+    let mut rows = links(&up, &[('a', b"one"), ('b', b"two")]);
+    rows.push(Ok(removed(row(9, 'c', [3; 32]))));
+    let outcome = import(&server, &up, rows).await;
+
+    assert_eq!((outcome.blocks, outcome.published), (1, 0));
+    assert!(outcome.unchecked.is_empty());
+    assert!(stopped(&outcome, 'a').contains("scanner"));
+    assert_eq!(
+        server.catalog.resolve(&path('c')).await.err(),
+        Some(Error::Restricted)
+    );
+}
+
+#[sqlx::test]
+async fn infected_goes_on(pool: PgPool) {
+    let daemon = Clamd::new(|body| Answer::Reply(if body == b"bad" { FOUND } else { OK }));
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let rows = links(&up, &[('a', b"bad"), ('b', b"good")]);
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!((outcome.refused, outcome.published), (vec![path('a')], 1));
+    assert_eq!(opened(&server.catalog, &path('a')).await, None);
+    assert_eq!(opened(&server.catalog, &path('b')).await.unwrap(), b"good");
+}
+
+#[sqlx::test]
+async fn too_large_for_scanner_goes_on(pool: PgPool) {
+    let daemon = Clamd::new(|body| Answer::Reply(if body == b"big" { TOO_LARGE } else { OK }));
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let rows = links(&up, &[('a', b"big"), ('b', b"good")]);
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!((outcome.refused, outcome.published), (vec![path('a')], 1));
+    assert!(outcome.unchecked.is_empty());
+}
+
+/// Hangs up on a file that starts with `slow`, as for a scan over its time.
+fn slow() -> Clamd {
+    Clamd::new(|body| {
+        if body.starts_with(b"slow") {
+            Answer::Close
+        } else {
+            Answer::Reply(OK)
+        }
+    })
+}
+
+#[sqlx::test]
+async fn slow_scan_goes_on(pool: PgPool) {
+    let daemon = slow();
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    // two, then an answer, then two: never three in a row
+    let rows = links(
+        &up,
+        &[
+            ('a', b"slow a"),
+            ('b', b"slow b"),
+            ('c', b"good"),
+            ('d', b"slow d"),
+            ('e', b"slow e"),
+        ],
+    );
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    let unchecked = vec![path('a'), path('b'), path('d'), path('e')];
+    assert_eq!((outcome.unchecked, outcome.published), (unchecked, 1));
+    assert!(outcome.refused.is_empty());
+    assert_eq!(opened(&server.catalog, &path('a')).await, None);
+}
+
+#[sqlx::test]
+async fn three_unchecked_files_in_a_row_stop_the_import(pool: PgPool) {
+    let daemon = slow();
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let rows = links(
+        &up,
+        &[
+            ('a', b"slow a"),
+            ('b', b"slow b"),
+            ('c', b"slow c"),
+            ('d', b"good"),
+        ],
+    );
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(stopped(&outcome, 'c').contains("three"));
+    assert_eq!(outcome.unchecked, [path('a'), path('b'), path('c')]);
+    assert_eq!((outcome.published, daemon.scans()), (0, 3));
+}
+
+#[sqlx::test]
+async fn scanner_dies(pool: PgPool) {
+    let daemon = Clamd::new(|_| Answer::Die);
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let rows = links(&up, &[('a', b"one"), ('b', b"two")]);
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(stopped(&outcome, 'a').contains("scanner"));
+    assert!(outcome.unchecked.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.published, 0);
+}
+
+/// A scorer for which red is the score.
+struct Scores {
+    dir: TempDir,
+    socket: PathBuf,
+}
+
+impl Scores {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("scorer.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let infer = |rgb: &[u8]| Some(f32::from(rgb[0]) / 255.0);
+        tokio::spawn(serve(listener, [1; 32], infer, std::future::pending()));
+        Self { dir, socket }
+    }
+
+    fn give_to(&self, server: &mut Server) {
+        let scorer = Scorer::new(self.socket.clone(), Duration::from_secs(1));
+        server.catalog = server
+            .catalog
+            .clone()
+            .with_scorer(scorer, frames(self.dir.path()));
+    }
+}
+
+async fn nsfw_policy(pool: &PgPool, mode: nsfw::Mode) {
+    let rule = nsfw::Policy {
+        revision: 0,
+        mode,
+        threshold: 0.8,
+        sampling: Sampling {
+            seconds: 5,
+            max_frames: 120,
+        },
+        max_bytes: LIMIT,
+    };
+    scan::apply(pool, false, 7, Some(&rule)).await.unwrap();
+}
+
+/// A picture of one colour.
+fn picture(red: u8) -> Vec<u8> {
+    let mut png = Cursor::new(Vec::new());
+    RgbImage::from_pixel(8, 8, Rgb([red, 0, 0]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+/// The link `tag` of a picture.
+fn picture_row(up: &Up, row_id: i64, tag: char, red: u8) -> Row {
+    Row {
+        extension: ".png".into(),
+        name: Some(format!("{tag}.png").into_bytes()),
+        ..row(row_id, tag, up.file(&picture(red)))
+    }
+}
+
+#[sqlx::test]
+async fn reject_mode(pool: PgPool) {
+    nsfw_policy(&pool, nsfw::Mode::Reject).await;
+    let mut server = server(&pool, None);
+    let scores = Scores::new();
+    scores.give_to(&mut server);
+    let up = Up::new();
+    let rows = ok([picture_row(&up, 1, 'a', 255), picture_row(&up, 2, 'b', 0)]);
+    let outcome = import(&server, &up, rows).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    let a = format!("{}.png", id('a'));
+    assert_eq!((outcome.refused, outcome.published), (vec![a], 1));
+    let found = server
+        .catalog
+        .resolve(&format!("{}.png", id('b')))
+        .await
+        .unwrap();
+    assert!(found.facts.media.is_some(), "the picture was not validated");
+
+    // a scorer that is down stops it at the file
+    fs::remove_file(&scores.socket).unwrap();
+    let rows = ok([picture_row(&up, 3, 'c', 1), picture_row(&up, 4, 'd', 2)]);
+    let outcome = import(&server, &up, rows).await;
+    let stop = outcome.stopped.expect("it did not stop");
+    assert_eq!(stop.at, Some(format!("{}.png", id('c'))));
+    assert!(stop.reason.contains("NSFW"), "{}", stop.reason);
+    assert_eq!((outcome.published, outcome.refused.len()), (0, 0));
+}
+
+#[sqlx::test]
+async fn detect_mode(pool: PgPool) {
+    nsfw_policy(&pool, nsfw::Mode::Detect).await;
+    let server = server(&pool, None);
+    let up = Up::new();
+    let jobs = "fhost.jobs WHERE kind = 'nsfw'";
+    import(&server, &up, links(&up, &[('a', b"no media")])).await;
+    assert_eq!(count(&pool, jobs).await, 0);
+
+    let rows = ok([picture_row(&up, 1, 'b', 1), picture_row(&up, 2, 'c', 2)]);
+    let outcome = import(&server, &up, rows).await;
+    assert_eq!(outcome.published, 2);
+    assert_eq!(count(&pool, jobs).await, 1);
+}
+
+/// Changes the scan policy while the daemon holds a file, then answers that it is clean.
+async fn change_policy_during(pool: &PgPool, daemon: &Clamd, rescan_days: i32) {
+    let held = daemon.next().await;
+    scan::apply(pool, true, rescan_days, None).await.unwrap();
+    held.reply.send(OK).unwrap();
+}
+
+#[sqlx::test]
+async fn a_policy_that_changes_during_a_file_is_checked_again(pool: PgPool) {
+    let daemon = Clamd::new(|_| Answer::Hold);
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"one")])).await;
+    let (outcome, ()) = tokio::join!(carry_out(&server, &up, &plan), async {
+        change_policy_during(&pool, &daemon, 8).await;
+        daemon.next().await.reply.send(OK).unwrap();
+    });
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!((outcome.published, daemon.scans()), (1, 2));
+}
+
+#[sqlx::test]
+async fn a_policy_that_keeps_changing_stops_the_import(pool: PgPool) {
+    let daemon = Clamd::new(|_| Answer::Hold);
+    let server = scanned(&pool, &daemon).await;
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"one")])).await;
+    let (outcome, ()) = tokio::join!(carry_out(&server, &up, &plan), async {
+        for rescan_days in [8, 9, 10] {
+            change_policy_during(&pool, &daemon, rescan_days).await;
+        }
+    });
+
+    stopped(&outcome, 'a');
+    assert_eq!((outcome.published, daemon.scans()), (0, 3));
+}
+
+#[sqlx::test]
+async fn a_policy_that_starts_to_require_scans_without_a_scanner_stops(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"one")])).await;
+    scan::apply(&pool, true, 7, None).await.unwrap();
+    let outcome = carry_out(&server, &up, &plan).await;
+
+    stopped(&outcome, 'a');
+    assert_eq!(outcome.published, 0);
+}
+
+#[sqlx::test]
+async fn source_changed(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    for (tag, after) in [('a', &b"eno"[..]), ('b', b"longer"), ('c', b"")] {
+        let digest = up.file(b"one");
+        let plan = make(&server.catalog, &up, ok([row(1, tag, digest)])).await;
+        fs::write(up.dir().join(hex(&digest)), after).unwrap();
+        let outcome = carry_out(&server, &up, &plan).await;
+        assert!(stopped(&outcome, tag).contains("changed"), "{tag}");
+        assert_eq!(outcome.published, 0);
+    }
+    let digest = up.file(b"gone");
+    let plan = make(&server.catalog, &up, ok([row(1, 'd', digest)])).await;
+    fs::remove_file(up.dir().join(hex(&digest))).unwrap();
+    let outcome = carry_out(&server, &up, &plan).await;
+    assert!(stopped(&outcome, 'd').contains("changed"));
+
+    assert_eq!(count(&pool, "fhost.links").await, 0);
+}
+
+#[sqlx::test]
+async fn store_fails(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"one")])).await;
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(server.store.path(), mode(0o555)).unwrap();
+    let outcome = carry_out(&server, &up, &plan).await;
+    fs::set_permissions(server.store.path(), mode(0o755)).unwrap();
+    stopped(&outcome, 'a');
+    assert_eq!(outcome.published, 0);
+
+    let outcome = carry_out(&server, &up, &plan).await;
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!(opened(&server.catalog, &path('a')).await.unwrap(), b"one");
+}
+
+#[sqlx::test]
+async fn a_full_scratch_space_stops_the_import(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, ok([picture_row(&up, 1, 'a', 1)])).await;
+    fs::remove_dir(server.scratch.path()).unwrap();
+    let outcome = carry_out(&server, &up, &plan).await;
+
+    let stop = outcome.stopped.expect("it did not stop");
+    assert!(stop.reason.contains("scratch"), "{}", stop.reason);
+    assert_eq!(count(&pool, "fhost.links").await, 0);
+
+    fs::create_dir(server.scratch.path()).unwrap();
+    let outcome = carry_out(&server, &up, &plan).await;
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    let found = server.catalog.resolve(&format!("{}.png", id('a'))).await;
+    assert!(found.unwrap().facts.media.is_some());
+}
+
+// Never back.
+
+async fn admin(pool: &PgPool) -> Principal {
+    let staff = Staff::new(pool.clone());
+    let password = || Secret::new("admin-secret-123".into());
+    staff.bootstrap("admin", password()).await.unwrap();
+    let limiter = Limiter::new(pool.clone(), LimitConfig::default());
+    staff
+        .login(&limiter, "127.0.0.1".parse().unwrap(), "admin", password())
+        .await
+        .unwrap()
+        .principal
+}
+
+/// The subject of the link `tag`, or with `content` of its bytes.
+async fn subject(pool: &PgPool, tag: char, content: bool) -> Uuid {
+    let column = if content { "p" } else { "l" };
+    sqlx::query_scalar(&format!(
+        "SELECT {column}.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest)
+         WHERE l.id = $1"
+    ))
+    .bind(id(tag))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn never_back(pool: PgPool) {
+    let server = server(&pool, None);
+    let admin = admin(&pool).await;
+    let up = Up::new();
+    let files: [(char, &[u8]); 5] = [
+        ('a', b"removed"),
+        ('b', b"quarantined"),
+        ('c', b"banned"),
+        ('d', b"purged"),
+        ('e', b"expired"),
+    ];
+    let rows = || links(&up, &files);
+    assert_eq!(import(&server, &up, rows()).await.published, 5);
+
+    let reason = AuditReason::Abuse;
+    for action in [
+        Action::RemoveLink {
+            subject_id: subject(&pool, 'a', false).await,
+            reason,
+        },
+        Action::Quarantine {
+            subject_id: subject(&pool, 'b', true).await,
+            reason,
+            hold: None,
+        },
+        Action::Ban {
+            subject_id: subject(&pool, 'c', true).await,
+            reason,
+        },
+    ] {
+        server.catalog.apply_action(&admin, action).await.unwrap();
+    }
+    let selection = Selection::Ids(vec![subject(&pool, 'd', true).await]);
+    let request = Request::new(ActionKind::Purge, selection, None).unwrap();
+    let seen = impact::preview(&server.catalog, &admin, &request, reason, 7)
+        .await
+        .unwrap();
+    let confirmation = seen.confirmation;
+    let applied = impact::apply(
+        &server.catalog,
+        &admin,
+        &request,
+        reason,
+        confirmation,
+        false,
+        7,
+    )
+    .await
+    .unwrap();
+    let confirmed = applied.purge.unwrap();
+    server.catalog.purge(&admin, confirmed).await.unwrap();
+    sqlx::query(
+        "UPDATE fhost.links SET state = 'expired', expires_at = now() - interval '1 day'
+         WHERE id = $1",
+    )
+    .bind(id('e'))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // under the old links, and under new ones for the same files
+    let mut again = rows();
+    again.extend(links(
+        &up,
+        &[('1', b"quarantined"), ('2', b"banned"), ('3', b"purged")],
+    ));
+    for (n, row) in again.iter_mut().enumerate() {
+        row.as_mut().unwrap().id = n as i64;
+    }
+    let outcome = import(&server, &up, again).await;
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!(outcome.published, 0);
+    for tag in ['a', 'b', 'c', 'd', 'e', '1', '2', '3'] {
+        assert_eq!(opened(&server.catalog, &path(tag)).await, None, "{tag}");
+        assert!(
+            server.catalog.alias_target(&path(tag)).await.is_err(),
+            "{tag}"
+        );
+    }
+}
+
+// At the same time.
+
+/// Waits until `waiters` sessions of this database wait for another.
+async fn blocked(pool: &PgPool, waiters: i64) {
+    let waiting = "pg_stat_activity
+         WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0";
+    timeout(WAIT, async {
+        while count(pool, waiting).await < waiters {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nobody waits");
+}
+
+#[sqlx::test]
+async fn a_public_upload_of_the_same_file_during_an_import(pool: PgPool) {
+    let server = server(&pool, None);
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"same file")])).await;
+    let staged = stage(&server.catalog, b"same file").await;
+    // both have to take the content's row, which this session holds
+    let mut held = session(&pool).await;
+    let mut tx = held.begin().await.unwrap();
+    sqlx::query("INSERT INTO fhost.payloads (digest, subject_id) VALUES ($1, gen_random_uuid())")
+        .bind(Sha256::digest(b"same file").as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = held.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM fhost.payloads FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let upload = server.catalog.publish_upload(
+        &staged,
+        plan.files[0].name.clone(),
+        facts(),
+        Retention::Fixed { days: 7 },
+        UploadContext::new("127.0.0.1".parse().unwrap(), 7),
+    );
+    let (uploaded, outcome, ()) = tokio::join!(
+        upload,
+        async {
+            blocked(&pool, 1).await;
+            carry_out(&server, &up, &plan).await
+        },
+        async {
+            blocked(&pool, 2).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    let uploaded = uploaded.unwrap();
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!(outcome.published + outcome.aliased, 1, "{outcome:?}");
+    assert_eq!(count(&pool, "fhost.links WHERE state = 'active'").await, 1);
+    let link = format!("{}.txt", uploaded.id);
+    if outcome.aliased == 1 {
+        assert_eq!(server.catalog.alias_target(&path('a')).await.unwrap(), link);
+        let found = server.catalog.resolve(&link).await.unwrap();
+        assert_eq!(found.link.expires_ms, uploaded.expires_ms);
+    } else {
+        assert_eq!(link, path('a'));
+    }
+    assert_eq!(opened(&server.catalog, &link).await.unwrap(), b"same file");
+}
+
+#[sqlx::test]
+async fn a_staff_block_during_an_import(pool: PgPool) {
+    let daemon = Clamd::new(|_| Answer::Hold);
+    let server = scanned(&pool, &daemon).await;
+    let admin = admin(&pool).await;
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, links(&up, &[('a', b"one")])).await;
+    let (outcome, ()) = tokio::join!(carry_out(&server, &up, &plan), async {
+        let held = daemon.next().await;
+        let subject_id = sqlx::query_scalar("SELECT subject_id FROM fhost.payloads")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ban = Action::Ban {
+            subject_id,
+            reason: AuditReason::Abuse,
+        };
+        server.catalog.apply_action(&admin, ban).await.unwrap();
+        held.reply.send(OK).unwrap();
+    });
+
+    assert!(outcome.stopped.is_none(), "{outcome:?}");
+    assert_eq!((outcome.refused, outcome.published), (vec![path('a')], 0));
+    assert_eq!(opened(&server.catalog, &path('a')).await, None);
+}
+
+#[sqlx::test]
+async fn an_interrupted_apply_says_where_and_leaves_no_scan_lease(pool: PgPool) {
+    let daemon = Clamd::new(|_| Answer::Hold);
+    let mut server = scanned(&pool, &daemon).await;
+    let (stop, stopping) = watch::channel(false);
+    server.catalog = server.catalog.clone().with_scan_stop(stopping);
+    let up = Up::new();
+    let rows = links(&up, &[('a', b"one"), ('b', b"two")]);
+    let plan = make(&server.catalog, &up, rows).await;
+    let (outcome, _held) = tokio::join!(carry_out(&server, &up, &plan), async {
+        let held = daemon.next().await;
+        stop.send_replace(true);
+        held
+    });
+
+    assert_eq!(stopped(&outcome, 'a'), "interrupted");
+    assert!(outcome.unchecked.is_empty() && outcome.published == 0);
+    let leases = "fhost.scans WHERE lease_until IS NOT NULL";
+    assert_eq!(count(&pool, leases).await, 0);
+}
+
+/// A scorer call ignores the scan's stop, so only `apply` can end this one.
+#[sqlx::test]
+async fn a_stop_ends_a_step_that_does_not_watch_for_it(pool: PgPool) {
+    nsfw_policy(&pool, nsfw::Mode::Reject).await;
+    let mut server = server(&pool, None);
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("scorer.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (shown, mut first) = tokio::sync::mpsc::unbounded_channel();
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let infer = move |_: &[u8]| {
+        shown.send(()).unwrap();
+        // Until the test ends, and drops `go`.
+        let _ = gate.recv();
+        Some(0.0)
+    };
+    tokio::spawn(serve(listener, [1; 32], infer, std::future::pending()));
+    let (stop, stopping) = watch::channel(false);
+    let scorer = Scorer::new(socket, Duration::from_secs(60));
+    server.catalog = server
+        .catalog
+        .clone()
+        .with_scorer(scorer, frames(dir.path()))
+        .with_scan_stop(stopping);
+    let up = Up::new();
+    let plan = make(&server.catalog, &up, ok([picture_row(&up, 1, 'a', 1)])).await;
+    let (outcome, ()) = tokio::join!(timeout(WAIT, carry_out(&server, &up, &plan)), async {
+        first.recv().await.unwrap();
+        stop.send_replace(true);
+    });
+    let outcome = outcome.expect("the scoring was waited for");
+    drop(go);
+
+    let stop = outcome.stopped.expect("it did not stop");
+    assert_eq!(stop.reason, "interrupted");
+    assert_eq!(stop.at, Some(format!("{}.png", id('a'))));
 }

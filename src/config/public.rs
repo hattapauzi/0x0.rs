@@ -186,6 +186,15 @@ impl PublicSettings {
     }
 
     pub fn catalog(&self, pool: PgPool) -> Result<Catalog, ConfigError> {
+        let limits = Limits {
+            bytes: self.max_bytes,
+            ..Limits::default()
+        };
+        self.catalog_with(pool, limits)
+    }
+
+    /// [`PublicSettings::catalog`] for files that may differ from what an upload may be.
+    pub fn catalog_with(&self, pool: PgPool, limits: Limits) -> Result<Catalog, ConfigError> {
         self.validate()?;
         let store = match &self.storage {
             StorageSettings::Local { root, .. } => Store::local(root)
@@ -217,10 +226,6 @@ impl PublicSettings {
                 Store::s3(builder)
                     .map_err(|_| ConfigError("storage: failed to configure S3 store"))?
             }
-        };
-        let limits = Limits {
-            bytes: self.max_bytes,
-            ..Limits::default()
         };
         Catalog::new(pool, store, limits)
             .map(|catalog| catalog.with_scratch(self.scratch_dir().to_path_buf()))

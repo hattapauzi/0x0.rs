@@ -146,6 +146,19 @@ impl Catalog {
         self
     }
 
+    /// Whether the stop of [`Catalog::with_scan_stop`] has been asked for.
+    pub(crate) fn stopping(&self) -> bool {
+        *self.scan_stop.borrow()
+    }
+
+    /// Returns at that stop; never, if the catalog was given none.
+    pub(crate) async fn stop_requested(&self) {
+        let mut stop = self.scan_stop.clone();
+        if stop.wait_for(|&stopping| stopping).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     pub fn active_scans(&self) -> usize {
         self.active_scans.load(Ordering::Acquire)
     }
