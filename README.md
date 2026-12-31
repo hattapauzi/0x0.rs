@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.8.0).** Do **not** deploy v0.8.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.8 limits](#v08-limits).
+> **Warning — NOT production-ready (v0.9.0).** Do **not** deploy v0.9.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -576,6 +576,14 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.8
+
+**Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05).
+
+v0.9 adds [importing](#importing-from-0x0-dockerized). Its database migration adds one table; there is no new setting. With Compose, `git pull` and `docker compose up -d --build`. Natively, replace the binary, run `0x0 migrate`, and restart the server and the workers.
+
+v0.8's `migrate` refuses the upgraded database, so going back to v0.8 means restoring a backup.
+
 ### Upgrading from v0.7.1
 
 v0.8 requires no database migration; an upgrade from v0.7.1 starts with an unchanged `.env`.
@@ -775,7 +783,7 @@ A file's page shows its preview, score against the threshold, reasons, restricti
 
 **Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, apart from the session cookie, which its code cannot read. It clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
 
-Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.8 limits](#v08-limits).
+Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.9 limits](#v09-limits).
 
 ### Terminal interface
 
@@ -989,7 +997,7 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.8 limits
+### v0.9 limits
 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
@@ -1005,7 +1013,37 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
 - The dashboard is tested with Playwright's Chromium, and signing in and out, previews and two actions (allow and quarantine) also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
-To export a Dockerized 0x0 for `0x0 import`, run this on the old host in the directory of its Compose file; it writes every link to `files.csv` and copies the files to `up/`.
+## Importing from 0x0-dockerized
+
+`0x0 import` copies the links and files of a 0x0-dockerized server into this one. It reads an export and never connects to the old server. **The two servers stay separate:** the copy is one-way, and a later upload, block, deletion or expiry on one does not reach the other. The old server keeps its address.
+
+| Copied | Not copied |
+| --- | --- |
+| Full links, under the same file name | Uploader addresses |
+| Old 12-character links, which redirect to the full link | The old event history |
+| The expiry date of each file | Expired files, and files that no link names |
+| Blocks: a removed link answers `451` | Files that 0x0.rs refuses, such as `.exe` and `.jar`; you [exclude](#3-do-a-dry-run) them |
+
+It reads only database revision `b2c3d4e5f6a7` of 0x0-dockerized, not upstream 0x0.
+
+### 1. Prepare the new server
+
+- Start it with `docker compose up -d --build`, and upload a test file. An upload that works shows that the scanner is ready. In [`reject`](#nsfw-check), test with a picture, so that the NSFW check is ready too.
+- Keep the services running during the import, `media` above all. While `media` is down, videos are imported **without a preview**, and a second run does not repair that.
+- Keep scratch space free. With none left, the import stops. With room for one copy of a file but not two, a picture (natively also a video) can be imported without a preview.
+- A video over `MEDIA_MAX_INPUT_BYTES` (96 MiB) gets no preview either. To give larger videos one, raise it, `MEDIA_TMP` and `MEDIA_MEMORY` ([limits](#compose-service-limits)) **before** `--apply`.
+- The import runs in a second `app` container, with its own scratch space of `SCRATCH_SIZE`, in memory.
+- Allow disk space for the export and, again, for the stored files.
+
+Natively, run `0x0 import` as the server's user, with the server's settings including `SCAN_CLAMD_SOCKET` and the NSFW sockets, and give that user's group read access to the export instead of `10001`.
+
+### 2. Export the old server
+
+Run this on the old host, in the directory of its Compose file. Neither `files.csv` nor `up` may exist there yet: an existing `up` would make `cp` put the new copy inside it. `files.csv` holds every link, so keep it private.
+
+```sh
+umask 077
+```
 
 <!-- export:begin -->
 ```sh
@@ -1017,11 +1055,128 @@ cp -a --reflink=auto data/up up
 ```
 <!-- export:end -->
 
+If `cp` reports `Permission denied`, copy as root: `rm -rf up && sudo cp -a --reflink=auto data/up up && sudo chown -R "$(id -u)" up`.
+
+Move the export into a private directory:
+
+```sh
+mkdir -m 0700 ~/0x0-export
+mv files.csv up ~/0x0-export/
+```
+
+If the new server is another machine, copy the directory there with `rsync -a`. It keeps the modification times of the files, from which the expiry dates follow.
+
+```sh
+rsync -a ~/0x0-export/ newhost.example:0x0-export/
+```
+
+On the new server, let the container's user (`10001`) read it, and nobody else but you:
+
+```sh
+sudo chgrp -R 10001 ~/0x0-export
+sudo chmod -R u=rwX,g=rX,o= ~/0x0-export
+```
+
+### 3. Do a dry run
+
+Replace `MAX_MIB` with the old server's largest upload in MiB: `MAX_SIZE_MB` in its `.env`, 512 if unset. On the old host, `docker exec 0x0st printenv MAX_SIZE` shows the value in use. Every expiry date depends on it.
+
+```bash
+docker compose run --rm -T -v "$HOME/0x0-export:/import:ro" app \
+    import --rows /import/files.csv --files /import/up --source-max-mib MAX_MIB
+```
+
+A dry run writes nothing. It reads every file, so it takes a while. **Check `earliest expiry`, `latest expiry` and `expired` first.** They must fit what you know about the old server. The two dates are those of the files to import. A wrong `--source-max-mib` gives wrong dates, and running the import again does not correct them.
+
+| Line in the report | Meaning |
+| --- | --- |
+| `to import` | Links that `--apply` will try to import. |
+| `already there` | Links that this server has already. They are left as they are. |
+| `blocked` | Removed links of the old server. Their files are not copied. |
+| `blocked with unknown name` | Removed links without a usable name. Only their address is blocked, not a new upload of the file. |
+| `blocked here` | Links not imported because this server blocks their content. |
+| `aliases of existing links` | Old links that will redirect to another link, here or in the export, with the same file and name. They then expire when that link does. |
+| `short links` | Old 12-character links in the export. |
+| `blocked on the old server, open here` | See [running it again](#running-it-again). |
+
+The list `problems` names a link (`<link><ext>`) or a row (`row:<id>`) and the reason. `--apply` writes nothing while there is a problem. Fix it in the export, or leave the link out with `--exclude <link><ext>` or `--exclude row:<id>`, once for each. If the report lists an excluded row under `whose block is not carried over`, that block is lost.
+
+`--exclude` refuses a removed link, because its block would be lost. If a removed link has a problem, for example one link with two extensions or two digests, correct its rows in `files.csv` instead, and keep them removed. Then run the `chgrp` and `chmod` commands of step 2 again: an editor can replace the file and lose its group.
+
+### Large files
+
+The import takes files up to `SCAN_MAX_BYTES` (512 MiB) while scanning is required, else up to `PUBLIC_MAX_BYTES`. A larger file is a problem in the report. To import it, raise these together:
+
+- `SCAN_MAX_BYTES` in `.env`, in bytes. The upload limit stays `PUBLIC_MAX_BYTES`.
+- `StreamMaxLength` and `MaxFileSize` in `packaging/clamav/clamd.conf` to the same size, and `MaxScanSize` to at least that.
+- `SCRATCH_SIZE`, so that it holds the largest archive or video, with room to spare.
+
+Then run `docker compose up -d` and `docker compose restart clamav`, and wait until uploads work again. Keep the raised sizes afterwards: the `worker` rescans stored files with them.
+
+Some files stay out of reach:
+
+- ClamAV scans at most 2 GB (`SCAN_MAX_BYTES` can be at most 2147483645). Exclude larger files.
+- A scan may take at most 240 s in `clamd` and 280 s in 0x0.rs, and no setting changes these times. An archive may unpack to at most `MaxScanSize` (1 GiB as shipped). A large file can fail on these limits although its size is allowed.
+
+With scanning off, raise `SCAN_MAX_BYTES` and `PUBLIC_MAX_BYTES` to the same size, which also raises the upload limit. With Compose, the limit of 2147483645 still applies.
+
+In [`reject`](#nsfw-check), files over `SCAN_NSFW_MAX_BYTES` are published without the NSFW check, as uploads are.
+
+### 4. Import
+
+Run the dry run's command with `--apply`, with the same `--source-max-mib` and `--exclude` options:
+
+```bash
+docker compose run --rm -T -v "$HOME/0x0-export:/import:ro" app \
+    import --rows /import/files.csv --files /import/up --source-max-mib MAX_MIB --apply
+```
+
+Each file passes the checks of an upload before its link works. In `detect`, the `worker` scores the imported pictures and videos afterwards. The server may keep running. Only one import runs at a time.
+
+The report then adds what happened:
+
+- **`refused links`** got no link: a check refused them. They do not change the exit status, so read this list.
+- **`unchecked links`** got no link because a scan gave no result while the scanner was well. The next run tries them again.
+- **`stopped:`** says why the import ended early, and at which link. It stops when the scanner, the NSFW check, the storage or the database is unavailable, when the disk or scratch space is full, or when three files in a row cannot be checked. Fix the cause and run the same command again. If one link stops it every time, you can `--exclude` it.
+
+If you interrupt it, or it is killed, nothing half-done is visible. The private copy of the unfinished file keeps its space for up to about 6 hours, then the ordinary [cleanup](#scheduled-maintenance) removes it. A file whose publication was cut off may be missing from the report's numbers; the next run finds it.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The dry run found no problem, or `--apply` ran to its end. Refused files still give `0`. |
+| `1` | There are problems, files are unchecked, the import stopped, another import is running, or the export cannot be read. |
+| `2` | A wrong argument or setting, such as an `--exclude` that is not allowed. |
+
+### Running it again
+
+To add what is new on the old server, delete `~/0x0-export` on every host and start again at [step 2](#2-export-the-old-server). A second run adds new links and missing short links. It never unblocks, revives or extends anything: what staff blocked or deleted here stays so.
+
+It also never closes a link. The list `blocked on the old server and still open here` names links that the old server removed, or whose file and name it removed, and that still open here, for example because they were imported before the removal. **Block them by hand** if you want them gone. If a listed link redirects, block the link that it leads to.
+
+The list is not complete: if someone uploaded the same file under the same name to this server, the import blocks the old link, but that upload stays open under its own link and is **not** listed.
+
+### Undoing an import
+
+> **Warning:** this also deletes the staff accounts, every block made here and **everything uploaded to this server**. There is no way back without a backup.
+
+```bash
+docker compose down
+docker volume ls    # this project's volumes end in _pgdata and _appdata
+docker volume rm PROJECT_pgdata PROJECT_appdata
+docker compose up -d
+```
+
+Put your project's name in place of `PROJECT`. With S3, empty the bucket **before** `docker compose up -d`, which writes a new [storage marker](#storage-permissions-and-media-isolation) into it. Then [create an administrator](#bootstrap-the-first-administrator) again and import again.
+
+### Deleting the export
+
+When you are done, delete the export on every host: `rm -rf ~/0x0-export`. Check that no `files.csv` or `up` is left in the old server's Compose directory. **Keep `data/up`:** it is the old server's own storage.
+
 ## ARM64
 
 Linux on ARM64 is **tested, not supported** until v1.0. CI runs on `ubuntu-26.04-arm`: formatting, lint, the Rust test suite with PostgreSQL, the media sandbox test, the Compose smoke test and the NSFW test with the real model. The Compose smoke test builds the dashboard's pages there and fetches them through the Nginx example.
 
-Not run on ARM64, only because these scripts are wired into the x86-64 jobs alone: the S3 storage contract (`storage-s3.sh`), the staff, terminal interface and maintenance contracts, the ClamAV tests (`clamd.sh`, `scan-contract.sh`), the public contract (`public-contract.sh`), the NSFW contract (`nsfw-contract.sh`), the dashboard's own checks (`npm run check`) and the Playwright browser tests, the dashboard's included.
+Not run on ARM64, only because these scripts are wired into the x86-64 jobs alone: the S3 storage contract (`storage-s3.sh`), the staff, terminal interface and maintenance contracts, the ClamAV tests (`clamd.sh`, `scan-contract.sh`), the public contract (`public-contract.sh`), the NSFW contract (`nsfw-contract.sh`), the import contract (`import-contract.sh`), the dashboard's own checks (`npm run check`) and the Playwright browser tests, the dashboard's included.
 
 ## Storage, Permissions, and Media Isolation
 
