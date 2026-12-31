@@ -155,6 +155,10 @@ impl Site {
     }
 
     pub async fn publish(&self, bytes: &'static [u8], name: &str) -> Link {
+        self.publish_ext(bytes, name, ".txt").await
+    }
+
+    pub async fn publish_ext(&self, bytes: &'static [u8], name: &str, extension: &str) -> Link {
         let staged = self
             .catalog
             .stage(stream::iter([Ok(Bytes::from_static(bytes))]).boxed())
@@ -163,7 +167,7 @@ impl Site {
         self.catalog
             .publish(
                 staged,
-                CanonicalName::new(name, ".txt"),
+                CanonicalName::new(name, extension),
                 ByteKind::Text,
                 Retention::Fixed { days: 7 },
             )

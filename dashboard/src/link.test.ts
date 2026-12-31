@@ -35,3 +35,12 @@ test('anything else is refused', () => {
     expect(parseLink(bad), bad).toBeNull();
   }
 });
+
+test('an imported extension may have _ and -', () => {
+  const id = 'f'.repeat(64);
+  expect(parseLink(`${id}._abcdefg`)).toBe(`${id}._abcdefg`);
+  expect(parseLink(`${id}.ab_cd-e`)).toBe(`${id}.ab_cd-e`);
+  for (const bad of ['.abcdefghi', '.a b', '.a%20', '_abc', '-']) {
+    expect(parseLink(id + bad), bad).toBeNull();
+  }
+});

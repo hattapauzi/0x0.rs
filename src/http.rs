@@ -28,7 +28,7 @@ use std::{
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -43,11 +43,12 @@ use tokio::{
     time::Instant,
 };
 use zero_host::{
-    catalog::Catalog,
+    catalog::{Catalog, Error as CatalogError},
     csv::CsvCache,
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
     metrics::{HttpListener, Metrics},
+    names::is_link_name,
     scan::Scanner,
     staff::{
         Secret, Staff,
@@ -339,10 +340,76 @@ async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Resp
         );
     };
     let rest = rest.to_owned();
-    if surface == errors::Surface::Csv {
-        return files::csv::serve(&state, &state.csv_cache, &rest, head).await;
+    let method = head.method.clone();
+    let query = head.uri.query().map(str::to_owned);
+    let accept = head.headers.get(header::ACCEPT).cloned();
+    let response = if surface == errors::Surface::Csv {
+        files::csv::serve(&state, &state.csv_cache, &rest, head).await
+    } else {
+        files::serve_file(&state, &rest, surface, head).await
+    };
+    if response.status() != StatusCode::NOT_FOUND || !matches!(method, Method::GET | Method::HEAD) {
+        return response;
     }
-    files::serve_file(&state, &rest, surface, head).await
+    redirect_alias(&state.catalog, surface, &rest, query.as_deref())
+        .await
+        .unwrap_or_else(|error| {
+            let is_head = method == Method::HEAD;
+            match error {
+                CatalogError::NotFound | CatalogError::Absent => response,
+                error => files::map_catalog_error(error, accept.as_ref(), surface, is_head),
+            }
+        })
+}
+
+/// The `301` for an imported address, which is asked for only after a `404`.
+async fn redirect_alias(
+    catalog: &Catalog,
+    surface: errors::Surface,
+    rest: &str,
+    query: Option<&str>,
+) -> Result<Response, CatalogError> {
+    let (prefix, name, suffix) = match surface {
+        errors::Surface::Canonical => ("/", rest, ""),
+        errors::Surface::Download => ("/download/", rest, ""),
+        errors::Surface::Raw => ("/raw/", rest, ""),
+        errors::Surface::Csv => ("/csv/", rest, ""),
+        errors::Surface::Poster => match rest.strip_suffix("/poster.jpg") {
+            Some(name) => ("/thumb/", name, "/poster.jpg"),
+            None => ("/thumb/", rest, ""),
+        },
+    };
+    if !files::is_exact_raw_path(name) {
+        return Err(CatalogError::NotFound);
+    }
+    let target = catalog.alias_target(name).await?;
+    if !is_link_name(&target) {
+        return Err(CatalogError::Integrity);
+    }
+    let query = query.map(|query| format!("?{query}")).unwrap_or_default();
+    // A query that no header can carry leaves the `404`.
+    let location = HeaderValue::from_str(&format!("{prefix}{target}{suffix}{query}"))
+        .map_err(|_| CatalogError::NotFound)?;
+    Ok((
+        StatusCode::MOVED_PERMANENTLY,
+        [
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+            (
+                header::HeaderName::from_static("x-robots-tag"),
+                HeaderValue::from_static("noindex"),
+            ),
+        ],
+    )
+        .into_response())
 }
 
 #[derive(Clone)]

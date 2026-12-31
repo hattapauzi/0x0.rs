@@ -497,3 +497,18 @@ impl Interrupts {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_name_accepts_an_imported_extension() {
+        for extension in ["._abcdefg", ".ab_cd-e"] {
+            let name = format!("{}{extension}", "f".repeat(64));
+            for given in [name.clone(), format!("https://public.invalid/{name}")] {
+                assert_eq!(link_name(&given).ok(), Some(name.clone()), "{given}");
+            }
+        }
+    }
+}

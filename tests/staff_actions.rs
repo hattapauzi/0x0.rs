@@ -687,6 +687,50 @@ async fn find_by_link(pool: PgPool) {
     );
 }
 
+/// An imported link keeps an extension that no new upload gets.
+#[sqlx::test]
+async fn imported_extensions_are_found_removed_and_restored(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+
+    let link = site
+        .publish_ext(b"odd-extension", "odd._abcdefg", "._abcdefg")
+        .await;
+    let (status, found) = get(
+        addr,
+        &admin,
+        &format!("/api/v1/files?link={}._abcdefg", link.id),
+    )
+    .await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["extension"], "._abcdefg");
+
+    let remove = json!({ "type": "remove_link", "subjects": [found["subject"]] });
+    let impact = previewed(addr, &admin, &remove).await;
+    let (status, body) = apply(addr, &admin, &remove, "abuse", &impact, false).await;
+    assert_eq!(status, 200, "{body}");
+    let restrictions: Vec<String> =
+        sqlx::query_scalar("SELECT id::text FROM fhost.restrictions WHERE lifted_at IS NULL")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(restrictions.len(), 1);
+
+    let restore = json!({ "type": "restore", "restriction_ids": restrictions });
+    let impact = previewed(addr, &admin, &restore).await;
+    let (status, body) = apply(addr, &admin, &restore, "abuse", &impact, true).await;
+    assert_eq!(status, 200, "{body}");
+    let lifted: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM fhost.restrictions WHERE lifted_at IS NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(lifted);
+}
+
 async fn end_session(addr: SocketAddr, session: &Session) -> u16 {
     send_empty(addr, session, "DELETE", "/api/v1/sessions/current").await
 }

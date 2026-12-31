@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use zero_host::{
-    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits},
+    catalog::{BlockedLink, ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits},
     retention::Retention,
     storage::Store,
 };
@@ -2145,4 +2145,190 @@ async fn send(app: &Router, method: Method, uri: &str, headers: &[(&str, &str)])
         .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+#[sqlx::test]
+async fn imported_addresses_redirect(pool: PgPool) {
+    const ALIAS: &str = "AbC_-1234567";
+    const PREFIXES: [(&str, &str); 6] = [
+        ("/", ""),
+        ("/raw/", ""),
+        ("/download/", ""),
+        ("/csv/", ""),
+        ("/thumb/", ""),
+        ("/thumb/", "/poster.jpg"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::local(&root).unwrap();
+    let catalog = Catalog::new(pool.clone(), store, Limits::default()).unwrap();
+    let settings = PublicSettings {
+        origin: "http://127.0.0.1:8080".into(),
+        ui: true,
+        max_bytes: 1024,
+        retention: Retention::default(),
+        storage: StorageSettings::Local {
+            root,
+            scratch: dir.path().join("scratch"),
+        },
+    };
+    let app = public_for_test(PublicState::for_test(catalog.clone(), Arc::new(settings)));
+    let aliases = |names: &[&str]| {
+        names
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let full_length = "c".repeat(64);
+
+    let mut links = Vec::new();
+    for (bytes, name, class) in [
+        (&b"text"[..], "note.txt", "binary"),
+        (b"\0video", "clip.mp4", "mp4"),
+        (b"a,b\n1,2\n", "table.csv", "binary"),
+    ] {
+        let link = publish_class(&catalog, bytes, name, class).await;
+        let (id, extension) = link.split_at(64);
+        catalog
+            .add_aliases(id, extension, &aliases(&[ALIAS, &full_length]))
+            .await
+            .unwrap();
+        links.push((id.to_owned(), extension.to_owned()));
+    }
+
+    let redirected = async |method: Method, uri: String, location: String| {
+        let response = send(&app, method, &uri, &[("host", "evil.example")]).await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{uri}");
+        let headers = response.headers();
+        assert_eq!(headers[header::LOCATION], location.as_str(), "{uri}");
+        assert!(location.starts_with('/') && !location.starts_with("//"));
+        for (name, value) in [
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("x-robots-tag", "noindex"),
+        ] {
+            assert_eq!(headers[name], value, "{uri}");
+        }
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    };
+    for (id, extension) in &links {
+        for (prefix, rest) in PREFIXES {
+            for method in [Method::GET, Method::HEAD] {
+                redirected(
+                    method,
+                    format!("{prefix}{ALIAS}{extension}{rest}?row=0&x=//evil.example"),
+                    format!("{prefix}{id}{extension}{rest}?row=0&x=//evil.example"),
+                )
+                .await;
+            }
+        }
+        redirected(
+            Method::GET,
+            format!("/{full_length}{extension}"),
+            format!("/{id}{extension}"),
+        )
+        .await;
+    }
+
+    let answer = async |method: Method, uri: &str| {
+        let response = send(&app, method, uri, &[]).await;
+        let status = response.status();
+        let headers = format!("{:?}", response.headers());
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, headers, body)
+    };
+    for uri in [
+        "/AbC_-1234568.txt",
+        "/AbC_-1234567.mp3",
+        "/abc_-1234567.txt",
+        "/AbC%5F-1234567.txt",
+        "/AbC_-1234567",
+        "/AbC_-1234567.txt/poster.jpg",
+        "//AbC_-1234567.txt",
+        "/raw//AbC_-1234567.txt",
+        "/thumb/AbC_-1234567.txt/poster.jpg/poster.jpg",
+    ] {
+        assert_eq!(
+            answer(Method::GET, uri).await.0,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    assert_eq!(
+        answer(Method::POST, "/AbC_-1234567.txt").await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // A query that no header can carry.
+    assert_eq!(
+        answer(Method::GET, "/AbC_-1234567.txt?x=é").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A blocked link, an expired one, and an expired one whose own name is also an alias row.
+    let blocked = "d".repeat(64);
+    let imported = catalog
+        .import_block(&BlockedLink {
+            id: blocked.clone(),
+            digest: Sha256::digest(b"blocked").into(),
+            name: CanonicalName::new("blocked.txt", ".txt"),
+            aliases: aliases(&["Blk"]),
+        })
+        .await
+        .unwrap();
+    assert!(imported);
+    let gone = publish_class(&catalog, b"gone", "gone.txt", "binary").await;
+    let (gone, _) = gone.split_at(64);
+    catalog
+        .add_aliases(gone, ".txt", &aliases(&["Old"]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 day' WHERE id = $1",
+    )
+    .bind(gone)
+    .execute(&pool)
+    .await
+    .unwrap();
+    catalog
+        .add_aliases(&links[0].0, ".txt", &aliases(&[gone]))
+        .await
+        .unwrap();
+    for (prefix, rest) in PREFIXES {
+        for (name, id, status) in [
+            (
+                "Blk",
+                blocked.as_str(),
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            ),
+            ("Old", gone, StatusCode::NOT_FOUND),
+            (gone, links[0].0.as_str(), StatusCode::NOT_FOUND),
+        ] {
+            let uri = format!("{prefix}{name}.txt{rest}");
+            let (got, headers, body) = answer(Method::GET, &uri).await;
+            assert_eq!(got, status, "{uri}");
+            assert!(
+                !headers.contains(id) && !headers.contains("location"),
+                "{uri}"
+            );
+            assert!(!String::from_utf8_lossy(&body).contains(id), "{uri}");
+        }
+    }
+
+    pool.close().await;
+    for (prefix, rest) in PREFIXES {
+        let uri = format!("{prefix}{ALIAS}.txt{rest}");
+        assert_eq!(
+            answer(Method::GET, &uri).await.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri}"
+        );
+    }
 }
