@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod csv;
 pub mod fetch;
+pub mod import;
 pub mod jobs;
 pub mod limits;
 pub mod media;
