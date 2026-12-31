@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "zero-host"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "argon2",
  "askama",

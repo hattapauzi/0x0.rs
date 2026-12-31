@@ -15,8 +15,8 @@ This page says where 0x0.rs is going, what is still open, and what we do not pla
 | v0.7 | Full-screen terminal interface for staff (`0x0 staff tui`), with safe previews, lists of flagged, unchecked and blocked files, a reviewed mark and server status; ARM64 tests in CI | Sign-in, instant revocation, CSRF protection, safe previews, audit and redaction are tested on a separate staff host; the test suite passes on ARM64 |
 | v0.7.1 | Web dashboard for staff on the same API, on phone and computer, with every screen and action of the terminal interface and the same previews, shown larger | Everything staff review can be done in a browser on the staff host, with previews blurred until asked for |
 | v0.8 | Uploading from a URL with a scoped API token (`FETCH_*`); safe drain/restarts and tests with several replicas; protected Prometheus `/metrics`; `PUBLIC_UI=false` by default | Every redirect is checked against the address rules, limits are shared, and shutdown loses no returned link; metrics are reachable only on internal or staff listeners with a bearer token |
-| v0.9 | Importing an existing Dockerized 0x0 installation, on local storage and S3 | A rehearsed import handles duplicates, missing files and conflicting types, and a rollback never makes a blocked file public again |
-| v1.0-rc | Release rehearsal | Migration, security, licences and recovery documents are verified; memory and speed are measured on x86-64 and ARM64 hardware |
+| v0.9 | Importing a copy of an existing Dockerized 0x0 installation, to local storage or S3 | A rehearsed import handles duplicates, missing files and conflicting types, and repeating it never makes a blocked file public again |
+| v1.0-rc | Release rehearsal | The import rehearsal, security, licences and recovery documents are verified; memory and speed are measured on x86-64 and ARM64 hardware |
 | v1.0 | Stable release | Signed artifacts, SBOMs, and native and Docker tests pass on x86-64 and ARM64 |
 
 ## After v1.0
@@ -75,6 +75,7 @@ Identical uploads share one link today. The first three items therefore need lin
 - **A second factor for staff**, such as one-time codes or passkeys.
 - **Fair use of the checks:** no single client can occupy every malware scan or NSFW check slot of a server.
 - **Keep expired link records for good**, as an option next to `MAINTENANCE_EXPIRED_LINK_DAYS`.
+- **Moving an old server over**, with a switch of its address and a way back. The [importer](README.md#importing-from-0x0-dockerized) only copies, and the two servers stay separate.
 
 **Reach**
 
@@ -89,7 +90,7 @@ Identical uploads share one link today. The first three items therefore need lin
 - The staff dashboard is not tested in Safari, on real phones or with screen readers.
 - The upload page does not yet link its hints to its fields for screen readers.
 
-See also the limits in the [README](README.md#v08-limits).
+See also the limits in the [README](README.md#v09-limits).
 
 ## Out of scope for v1.0
 
