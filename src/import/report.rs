@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use sqlx::types::chrono::DateTime;
 
-use super::plan::Plan;
+use super::{plan::Plan, run::Outcome};
 
 fn date(ms: Option<i64>) -> String {
     ms.and_then(DateTime::from_timestamp_millis)
@@ -20,8 +20,35 @@ fn list<T>(text: &mut String, title: &str, items: &[T], line: impl Fn(&T) -> Str
     }
 }
 
-/// The counts of a plan, its problems, and what staff may want to act on.
-pub fn render(plan: &Plan) -> String {
+/// What `--apply` did, after the counts of its plan.
+fn done(text: &mut String, outcome: &Outcome) {
+    text.push('\n');
+    for (label, count) in [
+        ("imported", outcome.published),
+        ("led to a link that had the file", outcome.aliased),
+        ("found here while importing", outcome.present),
+        ("expired while importing", outcome.expired),
+        ("blocks written", outcome.blocks),
+        ("addresses added to links here", outcome.aliases_added),
+        ("refused by checks", outcome.refused.len() as u64),
+        ("could not be checked", outcome.unchecked.len() as u64),
+    ] {
+        let _ = writeln!(text, "{label}: {count}");
+    }
+    list(text, "refused links", &outcome.refused, String::clone);
+    list(text, "unchecked links", &outcome.unchecked, String::clone);
+    if let Some(stop) = &outcome.stopped {
+        let _ = write!(text, "\nstopped: {}", stop.reason);
+        if let Some(at) = &stop.at {
+            let _ = write!(text, " at {at}");
+        }
+        text.push('\n');
+    }
+}
+
+/// The counts of a plan, its problems, what staff may want to act on, and with `outcome`
+/// what became of the plan.
+pub fn render(plan: &Plan, outcome: Option<&Outcome>) -> String {
     let c = &plan.counts;
     let mut text = String::new();
     for (label, count) in [
@@ -63,10 +90,13 @@ pub fn render(plan: &Plan) -> String {
         &plan.lost_blocks,
         String::clone,
     );
-    text.push_str(
-        "\nNothing was written. Malware and NSFW results are known only after --apply. \
-         Files whose name is blocked here are also refused only then.\n",
-    );
+    match outcome {
+        Some(outcome) => done(&mut text, outcome),
+        None => text.push_str(
+            "\nNothing was written. Malware and NSFW results are known only after --apply. \
+             Files whose name is blocked here are also refused only then.\n",
+        ),
+    }
     text
 }
 
@@ -78,6 +108,7 @@ mod tests {
         import::{
             Problem,
             plan::{Counts, FileImport, Plan},
+            run::{Outcome, Stop},
         },
     };
 
@@ -132,7 +163,7 @@ mod tests {
 
     #[test]
     fn every_count_is_shown_once_with_its_label() {
-        let text = render(&plan());
+        let text = render(&plan(), None);
         for line in [
             "rows in the export: 101",
             "links: 102",
@@ -158,7 +189,7 @@ mod tests {
 
     #[test]
     fn problems_and_lists_name_links_and_rows_only() {
-        let text = render(&plan());
+        let text = render(&plan(), None);
         let a = "a".repeat(64);
         let b = "b".repeat(64);
         assert!(text.contains(&format!("\n{a}.txt: file missing\n")));
@@ -170,7 +201,7 @@ mod tests {
 
     #[test]
     fn without_apply_it_says_that_nothing_was_written() {
-        let text = render(&plan());
+        let text = render(&plan(), None);
         assert!(text.contains("Nothing was written."));
         assert!(text.contains("Malware and NSFW results are known only after --apply."));
         assert!(text.contains("Files whose name is blocked here are also refused only then."));
@@ -178,18 +209,84 @@ mod tests {
 
     #[test]
     fn a_plan_without_anything_has_no_dates_and_no_lists() {
-        let text = render(&Plan {
-            blocks: vec![],
-            files: vec![],
-            aliases: vec![],
-            counts: Counts::default(),
-            problems: vec![],
-            open_here: vec![],
-            lost_blocks: vec![],
-        });
+        let text = render(
+            &Plan {
+                blocks: vec![],
+                files: vec![],
+                aliases: vec![],
+                counts: Counts::default(),
+                problems: vec![],
+                open_here: vec![],
+                lost_blocks: vec![],
+            },
+            None,
+        );
         assert!(text.contains("\nearliest expiry: none\nlatest expiry: none\n"));
         assert!(!text.contains("problems:"));
         assert!(!text.contains("\nrow:"));
         assert!(text.contains("blocked on the old server, open here: 0\n"));
+    }
+
+    fn outcome() -> Outcome {
+        Outcome {
+            published: 201,
+            aliased: 202,
+            present: 203,
+            expired: 204,
+            blocks: 205,
+            aliases_added: 206,
+            refused: vec![format!("{}.txt", "c".repeat(64))],
+            unchecked: vec![
+                format!("{}.txt", "d".repeat(64)),
+                format!("{}.md", "e".repeat(64)),
+            ],
+            stopped: Some(Stop {
+                reason: "the scanner is away",
+                at: Some(format!("{}.txt", "f".repeat(64))),
+            }),
+        }
+    }
+
+    #[test]
+    fn after_apply_every_number_is_shown_once_with_its_label() {
+        let text = render(&plan(), Some(&outcome()));
+        for line in [
+            "expired: 107",
+            "already there: 106",
+            "aliases of existing links: 112",
+            "imported: 201",
+            "led to a link that had the file: 202",
+            "found here while importing: 203",
+            "expired while importing: 204",
+            "blocks written: 205",
+            "addresses added to links here: 206",
+            "refused by checks: 1",
+            "could not be checked: 2",
+        ] {
+            assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        assert!(!text.contains("Nothing was written."));
+    }
+
+    #[test]
+    fn after_apply_it_names_what_has_no_link_and_where_it_stopped() {
+        let text = render(&plan(), Some(&outcome()));
+        let [c, d, e, f] = ['c', 'd', 'e', 'f'].map(|c| c.to_string().repeat(64));
+        assert!(text.contains(&format!("\nrefused links:\n{c}.txt\n")));
+        assert!(text.contains(&format!("\nunchecked links:\n{d}.txt\n{e}.md\n")));
+        assert!(text.ends_with(&format!("\nstopped: the scanner is away at {f}.txt\n")));
+        assert!(!text.contains("s3cret"));
+
+        let done = Outcome::default();
+        let text = render(&plan(), Some(&done));
+        assert!(!text.contains("stopped:") && !text.contains("refused links:"));
+        let nowhere = Outcome {
+            stopped: Some(Stop {
+                reason: "interrupted",
+                at: None,
+            }),
+            ..Outcome::default()
+        };
+        assert!(render(&plan(), Some(&nowhere)).ends_with("\nstopped: interrupted\n"));
     }
 }

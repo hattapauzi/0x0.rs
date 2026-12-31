@@ -6,10 +6,14 @@ mod staff_client;
 mod staff_tui;
 
 use std::{
+    collections::BTreeSet,
     env,
+    fs::File,
     io::{self, Read},
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use clap::Parser;
@@ -19,13 +23,21 @@ use config::{
 };
 use http::PublicState;
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::timeout};
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 use zeroize::Zeroize;
 
 use zero_host::{
-    catalog::{Catalog, Policy, attribution, nsfw as scoring, scan},
+    catalog::{
+        Catalog, ImportLock, Limits, Policy, attribution, import_lock, nsfw as scoring, scan,
+    },
     csv::CsvCache,
+    import::{
+        ImportError,
+        plan::{self, Options, Plan},
+        report, run,
+        source::{SourceError, read_rows},
+    },
     jobs::{self, JobKind, Maintenance},
     limits::Limiter,
     media::{self, sandbox::SandboxConfig},
@@ -95,7 +107,13 @@ fn main() -> ExitCode {
         }
     };
 
-    runtime.block_on(async_main(cli))
+    let import = matches!(cli.command, Command::Import { .. });
+    let code = runtime.block_on(async_main(cli));
+    if import {
+        // Hashing a file cannot be cancelled, and dropping the runtime would wait for it.
+        runtime.shutdown_timeout(Duration::from_millis(500));
+    }
+    code
 }
 
 async fn async_main(cli: Cli) -> ExitCode {
@@ -207,7 +225,7 @@ async fn async_main(cli: Cli) -> ExitCode {
             command: PolicyCommand::Retry,
         } => return run_policy_retry(&cli, lookup).await,
         Command::Scheduler { once } => return run_scheduler(&cli, *once, lookup).await,
-        Command::Check | Command::Serve | Command::Worker { .. } => {}
+        Command::Check | Command::Serve | Command::Worker { .. } | Command::Import { .. } => {}
         Command::MediaSandbox { .. }
         | Command::NsfwScorer { .. }
         | Command::Model { .. }
@@ -241,6 +259,22 @@ async fn async_main(cli: Cli) -> ExitCode {
             }
         }
         Command::Worker { drain } => run_worker(settings, drain).await,
+        Command::Import {
+            rows,
+            files,
+            source_max_mib,
+            exclude,
+            apply,
+        } => {
+            let request = ImportRequest {
+                rows,
+                files,
+                source_max_bytes: source_max_mib << 20,
+                exclude: exclude.into_iter().collect(),
+                apply,
+            };
+            run_import(settings, request).await
+        }
         Command::Migrate
         | Command::Staff { .. }
         | Command::Maintenance { .. }
@@ -634,6 +668,164 @@ async fn run_worker(settings: Settings, drain: bool) -> ExitCode {
     let clean = maintenance.work(drain).await;
     pool.close().await;
     ExitCode::from(u8::from(!clean))
+}
+
+struct ImportRequest {
+    rows: PathBuf,
+    files: PathBuf,
+    source_max_bytes: u64,
+    exclude: BTreeSet<String>,
+    apply: bool,
+}
+
+/// An import as far as it goes without writing.
+struct PlannedImport {
+    catalog: Catalog,
+    options: Options,
+    tools: run::Tools,
+    plan: Plan,
+    /// Held until the program ends.
+    _lock: Option<ImportLock>,
+}
+
+/// Not println!: a closed stdout must not turn into a panic.
+fn print_report(plan: &Plan, outcome: Option<&run::Outcome>) {
+    let text = report::render(plan, outcome);
+    let _ = io::Write::write_all(&mut io::stdout(), text.as_bytes());
+}
+
+async fn plan_import(
+    settings: Settings,
+    request: &ImportRequest,
+    stop: watch::Receiver<bool>,
+) -> Result<PlannedImport, ExitCode> {
+    let scoring = settings.scoring();
+    let database = DatabaseSettings {
+        database: settings.database,
+        database_max_connections: settings.database_max_connections,
+    };
+    let pool = ready_pool(database).await?;
+    let unavailable = |_| {
+        eprintln!("import: the database is unavailable");
+        ExitCode::from(1)
+    };
+    let policy = scan::newest(&pool).await.map_err(unavailable)?;
+    let required = policy.is_some_and(|policy| policy.virus);
+    if required && settings.scan_clamd_socket.is_none() {
+        eprintln!("import: scanning is required: set SCAN_CLAMD_SOCKET");
+        return Err(ExitCode::from(2));
+    }
+    // What is scanned may be larger than what is taken as an upload.
+    let limit = if required {
+        settings.scan_max_bytes
+    } else {
+        settings.public.max_bytes
+    };
+    let limits = Limits {
+        bytes: limit,
+        idle: Duration::from_secs(30),
+        total: Duration::from_secs(6 * 3600),
+    };
+    let Ok(catalog) = settings.public.catalog_with(pool.clone(), limits) else {
+        eprintln!("storage: failed to initialize catalog");
+        return Err(ExitCode::from(1));
+    };
+    let catalog = with_scorer(catalog, scoring).with_scan_stop(stop);
+    let scanner = settings
+        .scan_clamd_socket
+        .map(|socket| Scanner::new(socket, settings.scan_max_bytes));
+    let catalog = match &scanner {
+        Some(scanner) => catalog.with_scanner(scanner.clone()),
+        None => catalog,
+    };
+    let scratch = settings.public.scratch_dir().to_path_buf();
+    let tools = run::Tools {
+        scanner,
+        media: SandboxConfig::with_socket_and_scratch(
+            settings.media_sandbox_socket,
+            limit,
+            scratch.clone(),
+        ),
+        scratch,
+    };
+    let lock = if request.apply {
+        let Some(lock) = import_lock(&pool).await.map_err(unavailable)? else {
+            eprintln!("import: {}", ImportError::Running);
+            return Err(ExitCode::from(1));
+        };
+        Some(lock)
+    } else {
+        None
+    };
+    let options = Options {
+        files: request.files.clone(),
+        source_max_bytes: request.source_max_bytes,
+        limit,
+        exclude: request.exclude.clone(),
+    };
+    let rows = request.rows.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        read_rows(File::open(rows).map_err(|_| SourceError::Io)?)
+    })
+    .await
+    .unwrap_or(Err(SourceError::Io));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64);
+    let planned = async { plan::make(&catalog, rows?, &options, now_ms).await };
+    let plan = planned.await.map_err(|error| {
+        eprintln!("import: {error}");
+        ExitCode::from(if matches!(error, ImportError::Exclude(_)) {
+            2
+        } else {
+            1
+        })
+    })?;
+    Ok(PlannedImport {
+        catalog,
+        options,
+        tools,
+        plan,
+        _lock: lock,
+    })
+}
+
+async fn run_import(settings: Settings, request: ImportRequest) -> ExitCode {
+    let stop = match stop_signal() {
+        Ok(stop) => stop,
+        Err(code) => return code,
+    };
+    init_job_logs();
+    let mut stopped = stop.clone();
+    let planned = tokio::select! {
+        biased;
+        _ = stopped.wait_for(|&stopping| stopping) => {
+            eprintln!("import: interrupted; nothing was written");
+            return ExitCode::from(1);
+        }
+        planned = plan_import(settings, &request, stop) => planned,
+    };
+    let planned = match planned {
+        Ok(planned) => planned,
+        Err(code) => return code,
+    };
+    let plan = &planned.plan;
+    let code = if !request.apply {
+        print_report(plan, None);
+        u8::from(!plan.problems.is_empty())
+    } else if !plan.problems.is_empty() {
+        print_report(plan, None);
+        eprintln!("import: fix or exclude the problems; nothing was written");
+        1
+    } else {
+        let catalog = &planned.catalog;
+        let outcome = run::apply(catalog, plan, &planned.options, &planned.tools).await;
+        print_report(plan, Some(&outcome));
+        u8::from(outcome.stopped.is_some() || !outcome.unchecked.is_empty())
+    };
+    // A check that was cut off may still hold a connection.
+    let _ = timeout(Duration::from_millis(500), planned.catalog.pool().close()).await;
+    ExitCode::from(code)
 }
 
 async fn run_staff(cli: Cli, lookup: impl Fn(&str) -> Option<String>) -> ExitCode {

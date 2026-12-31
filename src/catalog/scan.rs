@@ -235,7 +235,8 @@ pub struct Coverage {
     pub late: bool,
 }
 
-pub(crate) async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
+/// The policy in force, if scanning was ever configured.
+pub async fn newest(executor: impl PgExecutor<'_>) -> Result<Option<Policy>, Error> {
     Ok(sqlx::query_as(
         "SELECT revision, virus, rescan_days FROM fhost.scan_policies
          ORDER BY revision DESC LIMIT 1",

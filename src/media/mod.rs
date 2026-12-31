@@ -216,18 +216,30 @@ pub async fn validate_staged(
     if let Ok(stream) = catalog.staged_stream(staged).await
         && let Ok(mut scratch) = Scratch::materialize(scratch, stream, limit).await
     {
-        match validate_with(&mut scratch, facts, config).await {
-            Ok(media_facts) => {
-                facts.media = Some(media_facts);
-                catalog.save_staged_facts(staged, facts).await?;
-            }
-            Err(err) => {
-                let format = match &facts.class {
-                    ByteClass::Format(token) => token.as_str(),
-                    _ => "",
-                };
-                tracing::warn!(%format, reason = %err, "media validation failed; storing as attachment only");
-            }
+        validate_copy(catalog, staged, facts, &mut scratch, config).await?;
+    }
+    Ok(())
+}
+
+/// [`validate_staged`] for a caller that made the scratch copy of `staged` itself.
+pub async fn validate_copy(
+    catalog: &Catalog,
+    staged: &Staged,
+    facts: &mut FileFacts,
+    copy: &mut Scratch,
+    config: &SandboxConfig,
+) -> Result<(), CatalogError> {
+    match validate_with(copy, facts, config).await {
+        Ok(media_facts) => {
+            facts.media = Some(media_facts);
+            catalog.save_staged_facts(staged, facts).await?;
+        }
+        Err(err) => {
+            let format = match &facts.class {
+                ByteClass::Format(token) => token.as_str(),
+                _ => "",
+            };
+            tracing::warn!(%format, reason = %err, "media validation failed; storing as attachment only");
         }
     }
     Ok(())

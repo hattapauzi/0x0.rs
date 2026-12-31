@@ -210,6 +210,25 @@ pub enum Command {
         #[arg(long, value_parser = job_kind)]
         job: Option<JobKind>,
     },
+    /// Copy the links and files of an exported 0x0-dockerized. Without --apply nothing is
+    /// written.
+    Import {
+        /// The CSV file with the exported rows.
+        #[arg(long)]
+        rows: PathBuf,
+        /// The exported `up` directory.
+        #[arg(long)]
+        files: PathBuf,
+        /// The old server's MAX_SIZE in MiB, on which every expiry depends.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=8_388_608))]
+        source_max_mib: u64,
+        /// `<link><ext>`, or `row:<id>` for an unreadable row, to leave out.
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Write what the report says.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Run the isolated read-only, networkless, secretless media sidecar.
     MediaSandbox {
         #[arg(long)]
@@ -1807,6 +1826,33 @@ mod tests {
         }
         fs::write(&path, "[scan]\nnsfw_uploads = 2\n").unwrap();
         assert_eq!(uploads(None), Ok(2));
+    }
+
+    #[test]
+    fn import_arguments() {
+        let parse = |extra: &[&str]| {
+            let args = ["0x0", "import", "--rows", "files.csv", "--files", "up"];
+            Cli::try_parse_from(args.iter().chain(extra)).map(|cli| cli.command)
+        };
+        assert!(parse(&[]).is_err());
+        for bad in ["0", "8388609", "", "-1", "8G"] {
+            assert!(parse(&["--source-max-mib", bad]).is_err(), "{bad}");
+        }
+        for good in ["1", "8388608"] {
+            assert!(parse(&["--source-max-mib", good]).is_ok(), "{good}");
+        }
+        let extra = [
+            "--source-max-mib",
+            "8192",
+            "--exclude",
+            "a",
+            "--exclude",
+            "row:1",
+        ];
+        let Ok(Command::Import { exclude, apply, .. }) = parse(&extra) else {
+            panic!("not an import");
+        };
+        assert_eq!((exclude, apply), (vec!["a".into(), "row:1".into()], false));
     }
 
     #[test]
