@@ -47,7 +47,8 @@ fn is_valid_suffix_label(s: &str) -> bool {
 }
 
 /// Whether `name` is the exact `<id><ext>` of a public link: 64 lowercase hex digits and, at
-/// most, a short alphanumeric extension. Nothing is decoded or normalized.
+/// most, a short extension of letters, digits, dots, `_` and `-`. Nothing is decoded or
+/// normalized.
 pub fn is_link_name(name: &str) -> bool {
     let Some((id, extension)) = name.split_at_checked(64) else {
         return false;
@@ -57,7 +58,21 @@ pub fn is_link_name(name: &str) -> bool {
         && extension.len() <= MAX_EXTENSION_BYTES
         && extension
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether an imported link may keep `extension`, which is part of its address: one or more
+/// parts, each a dot and at least one ASCII letter, digit, `_` or `-`.
+pub fn is_imported_extension(extension: &str) -> bool {
+    extension.len() <= MAX_EXTENSION_BYTES
+        && extension.strip_prefix('.').is_some_and(|parts| {
+            parts.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        })
 }
 
 /// Returns `true` if the final dot-separated suffix is prohibited
@@ -110,6 +125,42 @@ pub fn inferred_extension(facts: &FileFacts) -> &'static str {
     }
 }
 
+/// NFC, refusing what no basename may be.
+fn normalize(component: &str) -> Result<String, NameError> {
+    let normalized: String = component.nfc().collect();
+    if normalized.is_empty()
+        || normalized == "."
+        || normalized == ".."
+        || has_disallowed_char(&normalized)
+    {
+        return Err(NameError::Invalid);
+    }
+    Ok(normalized)
+}
+
+/// The name of an imported link, whose `extension` is already part of its address and is kept.
+/// Without a name it is `<link><extension>`.
+pub fn imported(
+    raw: Option<&[u8]>,
+    link: &str,
+    extension: &str,
+) -> Result<CanonicalName, NameError> {
+    if is_prohibited_extension(extension) {
+        return Err(NameError::Prohibited);
+    }
+    let basename = match raw {
+        None => format!("{link}{extension}"),
+        Some(bytes) => {
+            let name = normalize(std::str::from_utf8(bytes).map_err(|_| NameError::Invalid)?)?;
+            if name.contains(['/', '\\']) || name.len() > MAX_BASENAME_BYTES {
+                return Err(NameError::Invalid);
+            }
+            name
+        }
+    };
+    Ok(CanonicalName::new(basename, extension))
+}
+
 /// Validate and canonicalize an untrusted caller filename against verified byte facts.
 ///
 /// - Missing, empty (`""`), and stdin (`"-"`) names fall back to `"file"`.
@@ -147,14 +198,7 @@ pub fn canonicalize(raw: Option<&[u8]>, facts: &FileFacts) -> Result<CanonicalNa
         }
     };
 
-    let normalized: String = component.nfc().collect();
-    if normalized.is_empty()
-        || normalized == "."
-        || normalized == ".."
-        || has_disallowed_char(&normalized)
-    {
-        return Err(NameError::Invalid);
-    }
+    let normalized = normalize(component)?;
 
     // Leading dot belongs to the stem (e.g. `.profile` is extensionless; `.Tar.GZ` has `.GZ`).
     let search_start = usize::from(normalized.starts_with('.'));
@@ -203,4 +247,70 @@ pub fn canonicalize(raw: Option<&[u8]>, facts: &FileFacts) -> Result<CanonicalNa
     };
 
     Ok(CanonicalName::new(basename, extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link() -> String {
+        "a".repeat(64)
+    }
+
+    #[test]
+    fn an_imported_link_without_a_name_is_named_after_itself() {
+        let name = imported(None, &link(), ".txt").unwrap();
+        assert_eq!(name.basename(), format!("{}.txt", link()));
+        assert_eq!(name.extension(), ".txt");
+    }
+
+    #[test]
+    fn an_imported_name_is_nfc_and_keeps_the_given_extension() {
+        let name = imported(Some("Cafe\u{301}.TXT".as_bytes()), &link(), ".txt").unwrap();
+        assert_eq!(name.basename(), "Caf\u{e9}.TXT");
+        assert_eq!(name.extension(), ".txt");
+        // an upload refuses this suffix
+        let name = imported(Some(b"x._abcdefg"), &link(), "._abcdefg").unwrap();
+        assert_eq!(name.extension(), "._abcdefg");
+        let long = format!("{}.txt", "a".repeat(251));
+        assert!(imported(Some(long.as_bytes()), &link(), ".txt").is_ok());
+    }
+
+    #[test]
+    fn an_imported_name_is_refused() {
+        for (raw, extension) in [(Some(&b"a.jar"[..]), ".jar"), (None, ".EXE")] {
+            assert_eq!(
+                imported(raw, &link(), extension).err(),
+                Some(NameError::Prohibited)
+            );
+        }
+        let long = "a".repeat(256);
+        for raw in [
+            &b"\xff.txt"[..],
+            b"a\nb",
+            "a\u{202e}b".as_bytes(),
+            b"a/b",
+            b"a\\b",
+            b".",
+            b"..",
+            b"",
+            long.as_bytes(),
+        ] {
+            assert_eq!(
+                imported(Some(raw), &link(), ".txt").err(),
+                Some(NameError::Invalid),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn link_names_may_have_underscores_and_hyphens_in_the_extension() {
+        for ok in ["", ".", "..", ".tar.gz", "._abcdefg", ".ab_cd-e"] {
+            assert!(is_link_name(&format!("{}{ok}", link())), "{ok:?}");
+        }
+        for no in [".abcdefghi", ".a%b", ".a/b", ".a b"] {
+            assert!(!is_link_name(&format!("{}{no}", link())), "{no:?}");
+        }
+    }
 }
