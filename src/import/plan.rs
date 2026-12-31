@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -228,7 +227,9 @@ enum Checked {
 /// Everything about a file but its content type: that it is there, not expired, not too large,
 /// under an allowed name, and what its digest says.
 fn check(
-    options: &Options,
+    dir: &Path,
+    source_max_bytes: u64,
+    limit: u64,
     digest: [u8; 32],
     name: Result<CanonicalName, NameError>,
     now_ms: i64,
@@ -237,26 +238,18 @@ fn check(
         mut file,
         size,
         modified_ms,
-    } = match open_file(&options.files, &digest)? {
+    } = match open_file(dir, &digest)? {
         Ok(source) => source,
-        // an expired file is no problem, and an empty one has a time too
-        Err(Problem::Empty) => {
-            let metadata = fs::symlink_metadata(options.files.join(encode_lower_hex(&digest)))?;
-            let modified_ms = metadata.mtime().saturating_mul(1000);
-            let expires_ms = expiry_ms(modified_ms, 0, options.source_max_bytes);
-            return Ok(if is_expired(expires_ms, now_ms) {
-                Checked::Expired
-            } else {
-                Checked::Problem(Problem::Empty)
-            });
-        }
         Err(problem) => return Ok(Checked::Problem(problem)),
     };
-    let expires_ms = expiry_ms(modified_ms, size, options.source_max_bytes);
+    let expires_ms = expiry_ms(modified_ms, size, source_max_bytes);
     if is_expired(expires_ms, now_ms) {
         return Ok(Checked::Expired);
     }
-    if size > options.limit {
+    if size == 0 {
+        return Ok(Checked::Problem(Problem::Empty));
+    }
+    if size > limit {
         return Ok(Checked::Problem(Problem::TooLarge));
     }
     let name = match name {
@@ -453,6 +446,11 @@ pub async fn make(
     // blocked links first: others with their file and name lead to them
     let mut blockers = HashMap::new();
     for group in groups.iter().filter(|g| g.blocked) {
+        let found = here(&known, group);
+        if found.is_some_and(|(_, found)| is_other(group, found)) {
+            plan.problems.push((group.path(), Problem::OtherContent));
+            continue;
+        }
         plan.counts.blocked += 1;
         let name = group
             .name()
@@ -460,11 +458,7 @@ pub async fn make(
         if name.is_none() {
             plan.counts.unknown_name += 1;
         }
-        let blocker = match here(&known, group) {
-            Some((_, found)) if is_other(group, found) => {
-                plan.problems.push((group.path(), Problem::OtherContent));
-                continue;
-            }
+        let blocker = match found {
             Some((target, found)) => {
                 leave(&mut plan, &known, group, (target, found), true);
                 Blocker::Here(target, found.open)
@@ -536,8 +530,11 @@ pub async fn make(
                     plan.counts.aliases += 1;
                     continue;
                 }
-                let (digest, options) = (group.digest(), options.clone());
-                match blocking(move || check(&options, digest, name, now_ms)).await? {
+                let (digest, dir) = (group.digest(), options.files.clone());
+                let (source_max, limit) = (options.source_max_bytes, options.limit);
+                let checked =
+                    blocking(move || check(&dir, source_max, limit, digest, name, now_ms));
+                match checked.await? {
                     Checked::Expired => plan.counts.expired += 1,
                     Checked::Problem(problem) => plan.problems.push((group.path(), problem)),
                     Checked::Fits {
@@ -603,6 +600,14 @@ mod tests {
                 "{size} MiB"
             );
         }
+    }
+
+    // as a unit test: only a file time past the year 262,000 leads there, which ext4 cannot store
+    #[test]
+    fn an_expiry_in_the_future_that_no_date_holds_is_expired() {
+        let expires = expiry_ms(i64::MAX, 1, 8192 * MIB);
+        assert!(expires > 1_700_000_000_000);
+        assert!(is_expired(expires, 1_700_000_000_000));
     }
 
     #[test]

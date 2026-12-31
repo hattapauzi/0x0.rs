@@ -203,8 +203,9 @@ pub struct SourceFile {
     pub modified_ms: i64,
 }
 
-/// Open the file of a digest without following a link or waiting on a pipe. The outer error is
-/// for anything that is not about this one file.
+/// Open the file of a digest without following a link or waiting on a pipe. An empty file is
+/// returned as such, for the time it has. The outer error is for anything that is not about this
+/// one file.
 pub fn open_file(dir: &Path, digest: &[u8; 32]) -> io::Result<Result<SourceFile, Problem>> {
     let opened = OpenOptions::new()
         .read(true)
@@ -222,8 +223,6 @@ pub fn open_file(dir: &Path, digest: &[u8; 32]) -> io::Result<Result<SourceFile,
     let metadata = file.metadata()?;
     Ok(if !metadata.is_file() {
         Err(Problem::NotAFile)
-    } else if metadata.len() == 0 {
-        Err(Problem::Empty)
     } else {
         Ok(SourceFile {
             file,
@@ -482,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_only_a_regular_file_with_content() {
+    fn opens_only_a_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let path = |n: u8| dir.join(name_of([n; 32]));
@@ -508,7 +507,7 @@ mod tests {
         for n in [2, 3, 4, 6] {
             assert_eq!(problem(dir, [n; 32]), Problem::NotAFile, "{n}");
         }
-        assert_eq!(problem(dir, [5; 32]), Problem::Empty);
+        assert_eq!(open_file(dir, &[5; 32]).unwrap().unwrap().size, 0);
     }
 
     #[test]

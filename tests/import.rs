@@ -405,6 +405,29 @@ async fn a_file_is_expired_at_the_moment_of_its_expiry(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn an_empty_file_expires_at_the_same_moment_as_any_other(pool: PgPool) {
+    let (_store, catalog) = catalog(&pool, Limits::default());
+    let up = Up::new();
+    let digest = up.file(b"");
+    let modified = (now() / 1000 - 10 * 86_400) * 1000 + 500;
+    up.set_modified(digest, modified);
+    let expires = expiry_ms(modified, 0, SOURCE_MAX);
+    let rows = || ok([row(1, 'a', digest)]);
+
+    let plan = plan::make(&catalog, rows(), &options(&up, &[]), expires)
+        .await
+        .unwrap();
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.counts.expired, 1);
+
+    let plan = plan::make(&catalog, rows(), &options(&up, &[]), expires - 1)
+        .await
+        .unwrap();
+    assert_eq!(problems(&plan), [(path('a'), Problem::Empty)]);
+    assert_eq!(plan.counts.expired, 0);
+}
+
+#[sqlx::test]
 async fn an_expiry_that_no_date_holds_is_expired(pool: PgPool) {
     let (_store, catalog) = catalog(&pool, Limits::default());
     let up = Up::new();
@@ -606,7 +629,10 @@ async fn a_link_here_with_other_content_or_another_extension_is_a_problem(pool: 
             extension: ".md".into(),
             ..row(2, 'b', here)
         },
-        removed(row(3, 'c', other)),
+        removed(Row {
+            name: None,
+            ..row(3, 'c', other)
+        }),
         row(4, 'd', other),
     ]);
     let plan = make(&catalog, &up, rows).await;
@@ -620,6 +646,7 @@ async fn a_link_here_with_other_content_or_another_extension_is_a_problem(pool: 
         ]
     );
     assert!(writes_nothing(&plan) && plan.open_here.is_empty());
+    assert_eq!((plan.counts.blocked, plan.counts.unknown_name), (0, 0));
 }
 
 // What is on the new server.
