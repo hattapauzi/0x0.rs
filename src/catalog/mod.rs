@@ -1,6 +1,7 @@
 pub mod attribution;
 mod cleanup;
 mod facts;
+mod import;
 mod ingest;
 mod inspect;
 mod links;
@@ -17,6 +18,7 @@ pub use attribution::{
 };
 pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
+pub use import::{BlockedLink, ImportLink, ImportLock, Imported, Known, KnownLink, import_lock};
 pub use inspect::{InspectError, inspect_file};
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
 pub use nsfw::ScoreGate;
