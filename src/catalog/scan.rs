@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use sqlx::{
     PgExecutor, PgPool, Postgres, Transaction,
     types::chrono::{DateTime, Utc},
@@ -270,6 +270,11 @@ impl Catalog {
 
     async fn check_engine(&self, scanner: &Scanner) -> Result<Engine, Unfit> {
         let engine = scanner.recent_engine().await.map_err(|_| Unfit::Down)?;
+        self.check_age(engine).await
+    }
+
+    /// `engine`, if its signatures are current by database time.
+    async fn check_age(&self, engine: Engine) -> Result<Engine, Unfit> {
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&self.pool)
             .await
@@ -278,6 +283,23 @@ impl Catalog {
             return Err(Unfit::Stale);
         }
         Ok(engine)
+    }
+
+    /// Whether a scan of `staged` that gave no verdict may be the file's doing: the daemon
+    /// answers anew, not from memory, with current signatures, and the copy can be read.
+    pub async fn still_checkable(&self, scanner: &Scanner, staged: &Staged) -> bool {
+        let Ok(engine) = scanner.engine().await else {
+            return false;
+        };
+        if self.check_age(engine).await.is_err() {
+            return false;
+        }
+        let first = async { self.staged_stream(staged).await.ok()?.next().await?.ok() };
+        timeout(self.limits.idle, first)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| !bytes.is_empty())
     }
 
     /// Returns once the staged bytes have a usable clean result, scanning them if nobody

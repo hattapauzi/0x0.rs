@@ -11,6 +11,7 @@ use super::{
     attribution::{self, UploadContext},
     cleanup::{DELETE_LEASE_SECONDS, DeleteClaim},
     facts::{FileFacts, encode_facts, verify_generation_facts},
+    import::{ImportLink, Imported, insert_aliases_tx},
     nsfw, scan,
 };
 use crate::{
@@ -68,6 +69,15 @@ pub struct Link {
 
 const ATTEMPTS: usize = 8;
 
+/// Which link a publication may give.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    /// A random ID, or the one that has this file already, which may then live longer.
+    New(Retention),
+    /// The ID and expiry of a link that exists elsewhere. Nothing here is extended.
+    Import(&'a ImportLink),
+}
+
 pub(super) async fn lock_digest(
     tx: &mut Transaction<'_, Postgres>,
     digest: [u8; 32],
@@ -96,8 +106,26 @@ impl Catalog {
         kind: ByteKind,
         policy: Retention,
     ) -> Result<Link, Error> {
-        self.publish_with_facts(&staged, name, kind, policy, None, None)
+        self.publish_with_facts(&staged, name, kind, Target::New(policy), None, None)
             .await
+            .map(|(link, _)| link)
+    }
+
+    /// Publish an inspected upload as the imported `link`, with its ID, expiry and aliases.
+    ///
+    /// A link or alias that has the ID already is left alone. A file that another link has
+    /// under this name keeps that link, and the ID becomes an alias of it. Refusals are
+    /// those of an upload; after [`Error::Unscanned`] the same `staged` may be tried again.
+    pub async fn publish_import(
+        &self,
+        staged: &Staged,
+        name: CanonicalName,
+        facts: FileFacts,
+        link: &ImportLink,
+    ) -> Result<Imported, Error> {
+        self.publish_inspected_inner(staged, name, facts, Target::Import(link), None)
+            .await
+            .map(|(_, imported)| imported)
     }
 
     /// Publish a staged upload using inspected [`FileFacts`] verified for that exact generation.
@@ -114,8 +142,9 @@ impl Catalog {
         facts: FileFacts,
         policy: Retention,
     ) -> Result<Link, Error> {
-        self.publish_inspected_inner(&staged, name, facts, policy, None)
+        self.publish_inspected_inner(&staged, name, facts, Target::New(policy), None)
             .await
+            .map(|(link, _)| link)
     }
 
     /// Publish a public HTTP upload with server-derived client attribution and network ban checks.
@@ -132,8 +161,10 @@ impl Catalog {
         if context.attribution_days > attribution::MAX_CATALOG_ATTRIBUTION_DAYS {
             return Err(Error::InvalidPolicy);
         }
-        self.publish_inspected_inner(staged.borrow(), name, facts, policy, Some(context))
+        let target = Target::New(policy);
+        self.publish_inspected_inner(staged.borrow(), name, facts, target, Some(context))
             .await
+            .map(|(link, _)| link)
     }
 
     async fn publish_inspected_inner(
@@ -141,9 +172,9 @@ impl Catalog {
         staged: &Staged,
         name: CanonicalName,
         facts: FileFacts,
-        policy: Retention,
+        target: Target<'_>,
         context: Option<UploadContext>,
-    ) -> Result<Link, Error> {
+    ) -> Result<(Link, Imported), Error> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
             return Err(Error::Stale);
         }
@@ -151,7 +182,7 @@ impl Catalog {
             return Err(Error::Input);
         }
         encode_facts(&facts)?;
-        self.publish_with_facts(staged, name, facts.kind, policy, Some(&facts), context)
+        self.publish_with_facts(staged, name, facts.kind, target, Some(&facts), context)
             .await
     }
 
@@ -160,16 +191,16 @@ impl Catalog {
         staged: &Staged,
         name: CanonicalName,
         kind: ByteKind,
-        policy: Retention,
+        target: Target<'_>,
         expected_facts: Option<&FileFacts>,
         context: Option<UploadContext>,
-    ) -> Result<Link, Error> {
+    ) -> Result<(Link, Imported), Error> {
         if !Arc::ptr_eq(&self.origin, &staged.origin) {
             return Err(Error::Stale);
         }
         for _ in 0..ATTEMPTS {
             match self
-                .publish_attempt(staged, &name, kind, policy, expected_facts, context)
+                .publish_attempt(staged, &name, kind, target, expected_facts, context)
                 .await
             {
                 Err(Error::Conflict) => continue,
@@ -184,10 +215,10 @@ impl Catalog {
         staged: &Staged,
         name: &CanonicalName,
         kind: ByteKind,
-        policy: Retention,
+        target: Target<'_>,
         expected_facts: Option<&FileFacts>,
         context: Option<UploadContext>,
-    ) -> Result<Link, Error> {
+    ) -> Result<(Link, Imported), Error> {
         let digest = staged.digest.as_slice();
         let size = staged.size as i64;
         let observed = sqlx::query_scalar::<_, Uuid>(
@@ -281,6 +312,28 @@ impl Catalog {
             .fetch_one(&mut *tx)
             .await?;
         let stale = lease.is_none_or(|lease| lease <= now);
+        // A link that is here already is left alone, whatever became of it and its content.
+        if let Target::Import(link) = target
+            && !stale
+        {
+            let row: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT digest FROM fhost.links WHERE id = $1")
+                    .bind(&link.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let present = match row {
+                Some(other) if other != digest => return Err(Error::Integrity),
+                Some(_) => true,
+                None => is_alias_tx(&mut tx, &link.id, &name.extension).await?,
+            };
+            if present {
+                if blocked {
+                    self.discard_refused(tx, staged, now).await;
+                    return Ok((unwritten(link, name), Imported::Present));
+                }
+                return leave_unpublished(tx, staged, now, link, name, Imported::Present).await;
+            }
+        }
         if blocked {
             // Blocked bytes must not stay behind, whichever way the upload is refused.
             self.discard_refused(tx, staged, now).await;
@@ -323,9 +376,18 @@ impl Catalog {
         if !nsfw::passes_tx(&mut tx, staged.digest, &name.extension).await? {
             return Err(Error::Unscanned);
         }
-        let deadline = policy
-            .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
-            .map_err(|_| Error::InvalidPolicy)?;
+        let deadline = match target {
+            Target::New(policy) => policy
+                .deadline(now.timestamp_millis(), staged.size, self.limits.bytes)
+                .map_err(|_| Error::InvalidPolicy)?,
+            // Also one that no date can hold.
+            Target::Import(link) => {
+                if DateTime::from_timestamp_millis(link.expires_ms).is_none_or(|at| at <= now) {
+                    return leave_unpublished(tx, staged, now, link, name, Imported::Expired).await;
+                }
+                Some(link.expires_ms)
+            }
+        };
 
         sqlx::query(
             "UPDATE fhost.links SET state = 'expired' WHERE digest = $1 AND extension = $2
@@ -381,7 +443,11 @@ impl Catalog {
         .await?;
         let (id, expires_ms) = if let Some((id, expires)) = alias {
             let previous = expires.map(|expires| expires.timestamp_millis());
-            let expires_ms = later(previous, deadline);
+            // An import never moves the expiry of a link that is here.
+            let expires_ms = match target {
+                Target::New(_) => later(previous, deadline),
+                Target::Import(_) => previous,
+            };
             if expires_ms != previous {
                 sqlx::query("UPDATE fhost.links SET expires_at = $2 WHERE id = $1")
                     .bind(&id)
@@ -391,7 +457,10 @@ impl Catalog {
             }
             (id, expires_ms)
         } else {
-            let id = random_id()?;
+            let id = match target {
+                Target::New(_) => random_id()?,
+                Target::Import(link) => link.id.clone(),
+            };
             let subject_id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO fhost.links (id, subject_id, digest, extension, canonical_name, state, expires_at)
@@ -411,16 +480,30 @@ impl Catalog {
             }
             (id, deadline)
         };
+        let imported = match target {
+            Target::Import(link) => {
+                insert_aliases_tx(&mut tx, &id, &name.extension, &link.aliases).await?;
+                if id == link.id {
+                    Imported::Published
+                } else {
+                    let old = std::slice::from_ref(&link.id);
+                    insert_aliases_tx(&mut tx, &id, &name.extension, old).await?;
+                    Imported::Aliased
+                }
+            }
+            Target::New(_) => Imported::Published,
+        };
         // A copy that was there already may never have been scored.
         if !use_candidate {
             nsfw::note_unscored_tx(&mut tx, staged.digest).await?;
         }
         tx.commit().await?;
-        Ok(Link {
+        let link = Link {
             id,
             extension: name.extension.clone(),
             expires_ms,
-        })
+        };
+        Ok((link, imported))
     }
 
     /// Deletes this upload's own staged copy at once. Best effort, as below.
@@ -495,6 +578,43 @@ impl Catalog {
         )
         .await
         .unwrap_or(Err(StoreError::Unavailable))
+    }
+}
+
+async fn is_alias_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    alias: &str,
+    extension: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM fhost.link_aliases WHERE alias = $1 AND extension = $2)",
+    )
+    .bind(alias)
+    .bind(extension)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Ends an import that gives no link: the staged copy goes to the ordinary cleanup.
+async fn leave_unpublished(
+    mut tx: Transaction<'_, Postgres>,
+    staged: &Staged,
+    now: DateTime<Utc>,
+    link: &ImportLink,
+    name: &CanonicalName,
+    imported: Imported,
+) -> Result<(Link, Imported), Error> {
+    mark_deleting(&mut tx, staged.generation, now).await?;
+    tx.commit().await?;
+    Ok((unwritten(link, name), imported))
+}
+
+/// Stands where the link of a publication would, for an import that wrote none.
+fn unwritten(link: &ImportLink, name: &CanonicalName) -> Link {
+    Link {
+        id: link.id.clone(),
+        extension: name.extension.clone(),
+        expires_ms: None,
     }
 }
 
