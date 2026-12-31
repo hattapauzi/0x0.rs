@@ -452,7 +452,9 @@ mod tests {
             assert!(!error.to_string().contains(secret), "{error}");
         }
         let long = with(fine.replace(",n,", &format!(",{},", "n".repeat(60 * 1024))));
-        assert!(read_rows(long.as_bytes()).is_ok());
+        let rows = read_rows(long.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].as_ref().unwrap().name, Some(vec![b'n'; 60 * 1024]));
     }
 
     #[test]

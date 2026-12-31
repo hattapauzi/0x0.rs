@@ -155,6 +155,9 @@ pub fn imported(
             if name.contains(['/', '\\']) || name.len() > MAX_BASENAME_BYTES {
                 return Err(NameError::Invalid);
             }
+            if is_prohibited_extension(&name) {
+                return Err(NameError::Prohibited);
+            }
             name
         }
     };
@@ -278,7 +281,14 @@ mod tests {
 
     #[test]
     fn an_imported_name_is_refused() {
-        for (raw, extension) in [(Some(&b"a.jar"[..]), ".jar"), (None, ".EXE")] {
+        for (raw, extension) in [
+            (Some(&b"a.jar"[..]), ".jar"),
+            (None, ".EXE"),
+            // the name is what a browser saves, whatever the address ends in
+            (Some(b"x.exe"), ".txt"),
+            (Some(b"x.CLASS"), ".txt"),
+            (Some(b"x.txt.jar"), ".txt"),
+        ] {
             assert_eq!(
                 imported(raw, &link(), extension).err(),
                 Some(NameError::Prohibited)
