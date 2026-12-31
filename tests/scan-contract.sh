@@ -339,13 +339,15 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     echo 'id,sha256,token,link,ext,removed,original_name,revision' >"$dir/export/files.csv"
     local file digest link_id row=0
     local -A links=()
-    for file in infected clean; do
+    for file in infected:zip clean:txt; do
+        local ext=${file#*:}
+        file=${file%:*}
         digest=$(sha256sum "$dir/export/$file" | cut -d' ' -f1)
         link_id=$(printf 'import %s' "$file" | sha256sum | cut -d' ' -f1)
         row=$((row + 1))
-        printf '%s,%s,\\N,%s,.zip,f,%s-%s.zip,b2c3d4e5f6a7\n' "$row" "$digest" "$link_id" "$marker" "$file" \
+        printf '%s,%s,\\N,%s,.%s,f,%s-%s.%s,b2c3d4e5f6a7\n' "$row" "$digest" "$link_id" "$ext" "$marker" "$file" "$ext" \
             >>"$dir/export/files.csv"
-        links[$file]=$link_id.zip
+        links[$file]=$link_id.$ext
         echo "$digest" >>"$dir/digests"
         mv "$dir/export/$file" "$dir/export/up/$digest"
     done

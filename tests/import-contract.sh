@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Import contract: an old 0x0-dockerized database and its files, synthetic, exported with the
 # command of the README, then imported by the real program next to a running server, with local
-# and private S3 storage. One import is killed while it stages a file.
+# and private S3 storage. One import is killed while it stages a file, which a
+# trigger in its database holds there.
 # Everything it creates is uniquely named and removed on exit.
 set +x
 set -euo pipefail
@@ -153,7 +154,7 @@ def problem(tag, reason, ext=".txt"):
 
 
 if kind == "large":
-    for tag, size in (("first", None), ("large", 128 * MIB), ("last", None)):
+    for tag, size in (("first", None), ("large", 16 * MIB), ("last", None)):
         data = content(tag, size)
         digest, modified = store(data)
         row(tag, digest, ".bin")
@@ -489,7 +490,8 @@ objects() {
     if [[ $backend == local ]]; then
         (cd "$dir/data" && find . -type f -printf '%p %s\n' | sort)
     else
-        s3_fixture_signed --fail "$STORAGE_S3_ENDPOINT/$STORAGE_S3_BUCKET?list-type=2" >"$dir/list"
+        s3_fixture_signed --fail "$STORAGE_S3_ENDPOINT/$STORAGE_S3_BUCKET?list-type=2" >"$dir/list" ||
+            fail "could not list the bucket"
         { grep -o '<Key>[^<]*' "$dir/list" || true; } | sort
     fi
 }
@@ -499,7 +501,8 @@ state() {
     for table in links link_aliases payloads generations generation_facts restrictions scans \
         media_scores jobs staff_audit; do
         echo "== $table"
-        sql "SELECT t::text FROM fhost.$table t ORDER BY 1"
+        # set -e is off inside $(state): a failed query must not leave two equal snapshots.
+        sql "SELECT t::text FROM fhost.$table t ORDER BY 1" || fail "could not read $table"
     done
     echo "== objects"
     objects
@@ -539,6 +542,7 @@ PY
     local uploaded=${url#"$origin/"}
     local uploaded_expiry
     uploaded_expiry=$(sql "SELECT expires_at FROM fhost.links WHERE id = '${uploaded%.*}'")
+    [[ -n $uploaded_expiry ]] || fail "the uploaded link has no expiry"
 
     local before
     before=$(state)
@@ -575,8 +579,10 @@ PY
     # to import: a b c d e g p q; blocked: j k l m, of which l and the .jar have no name
     reported "to import: 8" "expired: 3" "blocked: 4" "blocked with unknown name: 2" \
         "excluded: $((${#excluded[@]} / 2))" "files without a row: 1"
-    grep -qxF "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lost"])' \
-        "$dir/export/expect.json")" "$dir/report" || fail "the lost block is not named"
+    local lost
+    lost=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lost"])' "$dir/export/expect.json")
+    [[ -n $lost ]] || fail "the fixture names no lost block"
+    grep -qxF "$lost" "$dir/report" || fail "the lost block is not named"
     [[ $(state) == "$before" ]] || fail "a dry run with --exclude wrote something"
 
     import 0 --apply "${excluded[@]}"
@@ -603,25 +609,39 @@ interrupted_import() {
     prepare large
     limit=$((512 * 1024 * 1024))
     local unfinished="SELECT count(*) FROM fhost.generations WHERE state IN ('pending', 'verified', 'deleting')"
-    # The large file's copy: the file before it is published, and it is not.
-    local large="$unfinished AND (SELECT count(*) FROM fhost.links) = 1"
     local large_id
     large_id=$(python3 -c 'import hashlib; print(hashlib.sha256(b"link large").hexdigest())')
+    # The import stops where the large file, stored and read back, is about to be marked staged.
+    sql "CREATE FUNCTION fhost.hold() RETURNS trigger LANGUAGE plpgsql
+            AS 'BEGIN PERFORM pg_sleep(600); RETURN NEW; END';
+         CREATE TRIGGER hold BEFORE UPDATE ON fhost.generations FOR EACH ROW
+            WHEN (NEW.state = 'verified' AND NEW.size = $((16 * 1024 * 1024)))
+            EXECUTE FUNCTION fhost.hold()" >/dev/null
+    local sessions="SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND application_name = 'import'"
 
-    extra=("${storage[@]}" "STORAGE_SCRATCH=$dir/import-scratch" "PUBLIC_ORIGIN=$origin")
+    extra=("${storage[@]}" "STORAGE_SCRATCH=$dir/import-scratch" "PUBLIC_ORIGIN=$origin"
+        "PUBLIC_MAX_BYTES=$limit")
     spawn import import --rows "$rows" --files "$files" --source-max-mib "$(max_mib)" --apply
-    wait_for "the large file to be staged" is "$large" 1
-    # On local storage the bytes are seen as they arrive; S3 lists no unfinished upload.
-    partial() { [[ -n $(find "$dir/data" -name '*.partial' -size +0) ]]; }
-    [[ $backend != local ]] || wait_for "bytes of the large file" partial
+    local tries=0
+    until is "$sessions AND wait_event = 'PgSleep'" 1; do
+        kill -0 "${pids[import]}" 2>/dev/null && ((++tries < 1200)) ||
+            { cat "$dir/import.log" >&2; fail "the import did not reach the large file's staging"; }
+        sleep 0.05
+    done
     kill -KILL "${pids[import]}"
     local rc=0
     wait "${pids[import]}" 2>/dev/null || rc=$?
     unset "pids[import]"
     [[ $rc -eq 137 ]] || fail "the import ended before it was killed"
-    is "$large" 1 || fail "the large file was not being staged when the import was killed"
-    wait_for "the killed import's sessions to end" is \
-        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'import'" 0
+    mv "$dir/import.log" "$dir/killed.log"
+    cat "$dir/killed.log" >>"$dir/reports"
+    # Its database session still sleeps: end it, so that the held update never happens.
+    sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name = 'import'" >/dev/null
+    wait_for "the killed import's sessions to end" is "$sessions" 0
+    sql "DROP TRIGGER hold ON fhost.generations" >/dev/null
+    is "$unfinished AND state = 'pending'" 1 || fail "the large file was not being staged"
     is "SELECT count(*) FROM fhost.links" 1 || fail "the file before the large one is not there"
     local prefix
     for prefix in / /download/ /raw/; do
@@ -635,7 +655,7 @@ interrupted_import() {
 
     echo "== $backend: cleanup"
     # The marker, three payloads and what the killed import left.
-    [[ $backend != local || $(objects | wc -l) -eq 5 ]] || fail "the killed import left no bytes"
+    [[ $(objects | wc -l) -eq 5 ]] || fail "the killed import left no bytes"
     is "$unfinished" 1 || fail "the interrupted copy is not kept until its lease runs out"
     sql "UPDATE fhost.generations SET lease_until = clock_timestamp() WHERE state <> 'present'" >/dev/null
     extra=("${server_env[@]}")
