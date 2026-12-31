@@ -606,6 +606,22 @@ async fn file_find_resolves_links_locally(pool: PgPool) {
         let found = stack.ok(&["file", "find", &given]).await;
         assert_eq!(found["subject"], subject.as_str());
     }
+    // An imported link may keep an extension that no new upload gets.
+    let odd = stack
+        .site
+        .publish_ext(b"find me too", "odd._abcdefg", "._abcdefg")
+        .await;
+    let found = stack
+        .ok(&[
+            "file",
+            "find",
+            &format!("https://public.invalid/{}._abcdefg", odd.id),
+        ])
+        .await;
+    assert_eq!(
+        found["subject"],
+        stack.site.link_subject(&odd).await.as_str()
+    );
     let sessions = stack
         .count("SELECT count(*) FROM fhost.staff_sessions")
         .await;

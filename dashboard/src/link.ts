@@ -14,5 +14,5 @@ export function parseLink(text: string): string | null {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     name = url.pathname.slice(1);
   }
-  return /^[0-9a-f]{64}(\.[0-9A-Za-z.]{0,8})?$/.test(name) ? name : null;
+  return /^[0-9a-f]{64}(\.[0-9A-Za-z._-]{0,8})?$/.test(name) ? name : null;
 }
