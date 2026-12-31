@@ -4,10 +4,11 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
 use support::catalog;
+use tokio::io::{AsyncSeekExt, SeekFrom};
 use zero_host::{
     catalog::{
         ByteClass, ByteKind, CanonicalName, Catalog, Error, FileFacts, InspectError, Limits,
-        MediaFacts,
+        MediaFacts, inspect_file,
     },
     names::{NameError, canonicalize},
     retention::Retention,
@@ -954,5 +955,69 @@ async fn dedup_only_fills_a_missing_media_result(pool: PgPool) {
             .await
             .unwrap();
         assert_eq!(winner_width().await, Some(width));
+    }
+}
+
+async fn rows(pool: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM fhost.generations),
+                (SELECT count(*) FROM fhost.generation_facts)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn local_file_gets_the_verdict_of_a_staged_one(pool: PgPool) {
+    let (root, catalog) = catalog(&pool, Limits::default());
+    let filler = vec![0x55u8; 100_000];
+    let zip = make_zip(&[(b"a.txt", b"", b"inert")]);
+    let jar = make_zip(&[(b"META-INF/MANIFEST.MF", b"", b"inert")]);
+    let large_zip = make_zip(&[(b"a.bin", b"", &filler)]);
+    let large_jar = make_zip(&[
+        (b"a.bin", b"", &filler),
+        (b"META-INF/MANIFEST.MF", b"", b""),
+    ]);
+    let cases = [
+        b"hello\n".to_vec(),
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
+        zip[..zip.len() - 4].to_vec(),
+        large_zip[..large_zip.len() - 4].to_vec(),
+        zip,
+        jar,
+        large_zip,
+        large_jar,
+        make_pe(0x80),
+        make_pe(70_000),
+        b"\xca\xfe\xba\xbe\0\0\0\x34\0\0\0\0".to_vec(),
+    ];
+    let path = root.path().join("local");
+    for data in cases {
+        let what = (data.len(), data[..4].to_vec());
+        std::fs::write(&path, &data).unwrap();
+        let staged = stage_bytes(&catalog, &data).await;
+        let expected = catalog.inspect(&staged).await;
+
+        let before = rows(&pool).await;
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        // wherever the position is
+        file.seek(SeekFrom::Start(3)).await.unwrap();
+        let size = data.len() as u64;
+        assert_eq!(inspect_file(&mut file, size).await, expected, "{what:?}");
+        assert_eq!(rows(&pool).await, before, "{what:?}");
+    }
+
+    // a file that is not the size the caller was told
+    for data in [b"hello\n".to_vec(), make_zip(&[(b"a.bin", b"", &filler)])] {
+        std::fs::write(&path, &data).unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        for size in [data.len() as u64 - 1, data.len() as u64 + 1] {
+            assert_eq!(
+                inspect_file(&mut file, size).await,
+                Err(InspectError::Integrity),
+                "{size}"
+            );
+        }
     }
 }

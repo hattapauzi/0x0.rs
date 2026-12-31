@@ -9,8 +9,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zero_host::{
     catalog::{
-        ByteClass, Error as CatalogError, InspectError, ScanGate, ScoreGate, Staged, UploadContext,
-        nsfw, verified_lease_ms,
+        Error as CatalogError, InspectError, ScanGate, ScoreGate, Staged, UploadContext, nsfw,
+        verified_lease_ms,
     },
     fetch::{
         FetchError, FetchOptions, fetch_to_catalog,
@@ -22,7 +22,6 @@ use zero_host::{
     names::{NameError, canonicalize},
     scan::Scanner,
     staff::{StaffError, TOKEN_PREFIX},
-    storage::Scratch,
 };
 
 use super::{
@@ -595,11 +594,7 @@ async fn finish_staged_upload(
     // Skip wasted decode/sandbox work when the canonical extension cannot serve inline media.
     // Failed validation leaves `facts.media = None` so the upload remains a safe attachment
     // and `/raw/` denies it.
-    if let ByteClass::Format(token) = &facts.class
-        && media::is_media_format_token(token)
-        && media::extension_matches_format(name.extension(), token)
-    {
-        let token = token.clone();
+    if media::needs_validation(&facts, name.extension()) {
         let work_permit = state
             .limiter
             .reserve(key.clone(), Class::ExpensiveWork)
@@ -607,35 +602,18 @@ async fn finish_staged_upload(
             .map_err(map_limit_error)?;
         let work_keep_alive = work_permit.keep_alive();
 
-        let validation = async {
-            if let Ok(stream) = state.catalog.staged_stream(&staged).await
-                && let Ok(mut scratch) = Scratch::materialize(
-                    state.settings.scratch_dir(),
-                    stream,
-                    state.settings.max_bytes,
-                )
-                .await
-            {
-                match media::validate_with(&mut scratch, &facts, &state.media_config).await {
-                    Ok(media_facts) => {
-                        facts.media = Some(media_facts);
-                        state
-                            .catalog
-                            .save_staged_facts(&staged, &facts)
-                            .await
-                            .map_err(|_| UploadError::Unavailable)?;
-                    }
-                    Err(err) => {
-                        tracing::warn!(format = %token, reason = %err, "media validation failed; storing as attachment only");
-                    }
-                }
-            }
-            Ok::<(), UploadError>(())
-        }
+        let validation = media::validate_staged(
+            &state.catalog,
+            &staged,
+            &mut facts,
+            state.settings.scratch_dir(),
+            state.settings.max_bytes,
+            &state.media_config,
+        )
         .await;
         drop(work_keep_alive);
         let _ = work_permit.release().await;
-        validation?;
+        validation.map_err(|_| UploadError::Unavailable)?;
     }
 
     let context = UploadContext::new(ip, state.access.attribution_days);

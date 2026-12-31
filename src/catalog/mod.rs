@@ -17,7 +17,7 @@ pub use attribution::{
 };
 pub(crate) use cleanup::{Deletion, Reclaimed};
 pub use facts::{ByteClass, FileFacts, MediaFacts};
-pub use inspect::InspectError;
+pub use inspect::{InspectError, inspect_file};
 pub use moderation::{Action, HoldDeadline, MAX_HOLD_DURATION_SECONDS, ModerationError, Outcome};
 pub use nsfw::ScoreGate;
 pub(crate) use nsfw::ScorePhase;
