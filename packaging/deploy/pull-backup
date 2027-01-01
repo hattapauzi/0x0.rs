@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# pull-backup: run on the PC. Has the server dump its database, copies the dump, settings and
+# data/ into <local dir>/<time>/ and keeps the newest copies. The copy holds secrets.
+#
+#   pull-backup --host ops@files.example.com
+#
+# Options (flag, else variable, else KEY=VALUE line in ~/.config/0x0-rs/backup.env):
+#   --host BACKUP_HOST  --remote-dir BACKUP_REMOTE_DIR  --local-dir BACKUP_LOCAL_DIR
+#   --rsync-image BACKUP_RSYNC_IMAGE  --project BACKUP_PROJECT  --keep BACKUP_KEEP
+#   --config BACKUP_CONFIG
+#
+# data/ belongs to another user, so rsync runs in a container. Build its image once on the server:
+#   printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y rsync\n' |
+#     docker build -t 0x0-backup-rsync:local -
+set -euo pipefail
+
+die() {
+  echo "pull-backup: $*" >&2
+  exit 1
+}
+
+usage="usage: pull-backup [--host H] [--remote-dir D] [--local-dir D] [--rsync-image I]
+  [--project P] [--keep N] [--config FILE]"
+
+declare -A cli=() file=() cfg=()
+keys=(HOST REMOTE_DIR LOCAL_DIR RSYNC_IMAGE PROJECT KEEP)
+
+while (($#)); do
+  case $1 in
+    --host | --remote-dir | --local-dir | --rsync-image | --project | --keep | --config)
+      (($# > 1)) && [[ -n $2 ]] || die "$1 needs a value"
+      key="${1#--}"
+      key="${key^^}"
+      cli[${key//-/_}]="$2"
+      shift 2
+      ;;
+    -h | --help)
+      echo "$usage"
+      exit 0
+      ;;
+    *) die "unknown argument: $1"$'\n'"$usage" ;;
+  esac
+done
+
+# The config file is read as text and never run.
+config="${cli[CONFIG]:-${BACKUP_CONFIG:-}}"
+if [[ -n $config ]]; then
+  [[ -f $config ]] || die "no such config file: $config"
+else
+  config="$HOME/.config/0x0-rs/backup.env"
+fi
+if [[ -f $config ]]; then
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?BACKUP_([A-Z_]+)=(.*)$ ]] || continue
+    key="${BASH_REMATCH[2]}" value="${BASH_REMATCH[3]%$'\r'}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then value="${BASH_REMATCH[1]}"; fi
+    [[ $value != "~/"* ]] || value="$HOME/${value:2}"
+    file[$key]="$value"
+  done <"$config"
+fi
+
+for key in "${keys[@]}"; do
+  var="BACKUP_$key"
+  cfg[$key]="${cli[$key]:-${!var:-${file[$key]:-}}}"
+done
+
+host="${cfg[HOST]}"
+remote="${cfg[REMOTE_DIR]:-/srv/0x0-rs}"
+local_dir="${cfg[LOCAL_DIR]:-$HOME/backups/0x0-rs}"
+image="${cfg[RSYNC_IMAGE]:-0x0-backup-rsync:local}"
+project="${cfg[PROJECT]}"
+keep="${cfg[KEEP]:-3}"
+ssh_bin="${SSH_BIN:-ssh}"
+rsync_bin="${RSYNC_BIN:-rsync}"
+
+# These reach a remote shell.
+[[ -n $host ]] || die "no server: give --host or BACKUP_HOST"
+[[ $host =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "not a host: $host"
+[[ $remote =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the remote dir must be an absolute, plain path: $remote"
+[[ $image =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "not an image name: $image"
+[[ -z $project || $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "not a project name: $project"
+[[ $keep =~ ^[1-9][0-9]*$ ]] || die "keep must be a positive number: $keep"
+remote="${remote%/}"
+
+umask 077
+mkdir -p -- "$local_dir"
+chmod 0700 -- "$local_dir"
+local_dir="$(cd -- "$local_dir" && pwd)"
+exec 8>"$local_dir/.pull-backup.lock"
+flock -n 8 || die "another pull-backup is running for $local_dir"
+
+# Children get no lock descriptor: an SSH ControlMaster would keep the lock.
+remote_sh() { "$ssh_bin" -- "$host" "$@" 8>&-; }
+copy() { "$rsync_bin" -e "$ssh_bin" --no-owner --no-group "$@" 8>&-; }
+
+ts="$(date -u +%Y%m%dT%H%M%SZ)"
+staging="$local_dir/.in-progress-$ts"
+[[ ! -e $local_dir/$ts ]] || die "$local_dir/$ts already exists; try again"
+
+# 1. A fresh dump, under the lock that update and restore use.
+# Project is last: SSH drops an empty argument.
+answer="$(remote_sh bash -s -- "$remote" "$ts" "$image" "$project" <<'REMOTE'
+set -euo pipefail
+main() {
+  local dir="$1" ts="$2" image="$3" name partial clamd=0
+  export ZERO_APP_DIR="$dir/app" ZERO_DEPLOY_ROOT="$dir"
+  [[ -z ${4-} ]] || export ZERO_PROJECT="$4"
+  exec 9>"$dir/.deploy.lock"
+  flock -n 9 || { echo "pull-backup: an update, restore or backup is running on the server" >&2; return 1; }
+  docker image inspect "$image" </dev/null >/dev/null 2>&1 9>&- || {
+    echo "pull-backup: the server has no image $image; build it there once:" >&2
+    echo "  printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y rsync\n' | docker build -t $image -" >&2
+    return 1
+  }
+  local version
+  version="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}ZERO_VERSION=//p' "$dir/.env" |
+    tail -n 1 | tr -d "\"'\r" | sed 's/[[:space:]].*//')"
+  [[ -z $version ]] || export ZERO_VERSION="$version"
+
+  umask 077
+  mkdir -p "$dir/dumps"
+  chmod 0700 "$dir/dumps"
+  name="fhost-backup-$ts.dump"
+  partial="$dir/dumps/$name.partial"
+  trap "rm -f -- '$partial'" EXIT
+  "$dir/app/packaging/deploy/dc" exec -T db pg_dump -U fhost -Fc fhost </dev/null >"$partial" 9>&-
+  "$dir/app/packaging/deploy/dc" exec -T db pg_restore --list <"$partial" >/dev/null 9>&-
+  mv -- "$partial" "$dir/dumps/$name"
+  # Only these: update's own dumps are not ours to remove.
+  ls -1 "$dir/dumps" | { grep -x 'fhost-backup-[0-9TZ]*\.dump' || true; } | sort -r | tail -n +4 |
+    while IFS= read -r old; do rm -- "$dir/dumps/$old"; done
+  [[ ! -f $dir/clamd.conf ]] || clamd=1
+  echo "$name $(stat -c %s "$dir/dumps/$name") $clamd"
+}
+main "$@"
+REMOTE
+)" || die "the server could not write the dump"
+read -r dump size clamd <<<"${answer##*$'\n'}"
+[[ $dump == "fhost-backup-$ts.dump" && $size =~ ^[0-9]+$ && $clamd =~ ^[01]$ ]] ||
+  die "unexpected answer from the server: $answer"
+
+# 2. Copy into staging. Nothing counts until it is renamed.
+mkdir -- "$staging"
+mkdir -- "$staging/data"
+
+link=()
+shopt -s nullglob
+completed=()
+for path in "$local_dir"/[0-9]*Z; do
+  [[ ${path##*/} =~ ^[0-9]{8}T[0-9]{6}Z$ && -d $path && ! -L $path ]] && completed+=("$path")
+done
+if ((${#completed[@]})) && [[ -d ${completed[-1]}/data ]]; then
+  link=(--link-dest="${completed[-1]}/data")
+fi
+
+container="docker run --rm -i --network none --user 10001:10001 --mount type=bind,src=$remote/data,dst=/data,readonly $image"
+status=0
+# lost+found is the ext4 image's own, readable by root only.
+copy -aH --exclude=/lost+found "${link[@]}" --rsync-path="$container rsync" \
+  "$host:/data/" "$staging/data/" || status=$?
+# 24: files vanished while the app ran. The count below decides.
+((status == 0 || status == 24)) || die "copying data/ failed (rsync $status); left in $staging"
+
+sources=("$host:$remote/./.env" ":$remote/./compose.server.yaml" ":$remote/./secrets" ":$remote/./dumps/$dump")
+((!clamd)) || sources+=(":$remote/./clamd.conf")
+copy -aR --chmod=D700,F600 "${sources[@]}" "$staging/" || die "copying the settings and dump failed; left in $staging"
+[[ -s $staging/dumps/$dump && $(stat -c %s "$staging/dumps/$dump") == "$size" ]] ||
+  die "the copied dump differs from the server's; left in $staging"
+
+# 3. Same number and size of files, then promote.
+# %.0f: mawk would print a large total as 1.2e+10.
+sum='{ n++; s += $1 } END { printf "%.0f %.0f\n", n, s }'
+there="$(remote_sh bash -s -- "$remote" "$image" "$(printf %q "$sum")" <<'REMOTE'
+set -euo pipefail
+docker run --rm --network none --user 10001:10001 \
+  --mount "type=bind,src=$1/data,dst=/data,readonly" "$2" \
+  find /data -path /data/lost+found -prune -o -type f -printf '%s\n' </dev/null | awk "$3"
+REMOTE
+)" || die "could not count data/ on the server; left in $staging"
+here="$(find "$staging/data" -type f -printf '%s\n' | awk "$sum")"
+[[ $there =~ ^[0-9]+\ [0-9]+$ && $there == "$here" ]] ||
+  die "data/ differs (files bytes): server '$there', copy '$here'. Uploads during the copy cause this;" \
+    "run it again. Left in $staging"
+mv -T -- "$staging" "$local_dir/$ts"
+completed+=("$local_dir/$ts")
+remote_sh touch -- "$remote/last-backup" ||
+  die "the backup in $local_dir/$ts is complete, but the server's last-backup was not updated"
+
+# 4. Rotate. The names sort by time.
+for ((i = 0; i < ${#completed[@]} - keep; i++)); do
+  rm -rf -- "${completed[i]}"
+done
+
+echo "pull-backup: $local_dir/$ts: ${here% *} files, ${here#* } bytes in data/, dump $dump"
