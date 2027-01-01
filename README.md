@@ -147,6 +147,8 @@ docker compose exec worker 0x0 policy status
 
 `packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are public, so no `docker login` is needed to pull them. Each [GitHub Release](../../releases) attaches the Debian corresponding source of its images (`debian-sources-v<version>-amd64.tar`), the package list and `SHA256SUMS`.
 
+Every release has an exact image tag `X.Y.Z`; pin that one, as `update <version>` does. Stable releases from 1.0.0 on also move `X.Y`, `X` and `latest`; `0.y.z` releases and pre-releases do not. See [Versioning and Releases](CONTRIBUTING.md#versioning-and-releases).
+
 | File | Purpose |
 | --- | --- |
 | `compose.images.yaml` | Replaces every `build:` with the image of `ZERO_VERSION`. |

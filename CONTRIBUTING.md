@@ -72,6 +72,44 @@ Re-verify tracked checksums after any change to `assets/vendor/mermaid/`:
 sha256sum assets/vendor/mermaid/mermaid.min.js assets/vendor/mermaid/LICENSE
 ```
 
+## Versioning and Releases
+
+Versions follow [Semantic Versioning](https://semver.org/) (`X.Y.Z`, Git tag `vX.Y.Z`):
+
+- `X` (major): breaking changes, such as a removed setting or a changed public URL or API.
+- `Y` (minor): new features that keep existing deployments working.
+- `Z` (patch): bug, operations and security fixes.
+- `X.Y.Z-rc.N`: a release candidate of `X.Y.Z`.
+
+Before 1.0.0 every release is a pre-release, and a minor version may break things.
+
+To release:
+
+1. Set the version everywhere it is written (`Cargo.toml`, `Cargo.lock`, the dashboard's package files, the README warning and the example overlay). This changes files only:
+
+   ```bash
+   packaging/deploy/bump-version patch   # or minor, major, or a full version such as 1.0.0-rc.1
+   ```
+
+   From a release candidate, always give the next version in full (`1.0.0-rc.2` or `1.0.0`).
+2. Review `git diff`, open a pull request and merge it.
+3. When CI on `main` has passed for that commit, tag it. The script prints these commands with the version filled in:
+
+   ```bash
+   git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin refs/tags/vX.Y.Z
+   ```
+
+`.github/workflows/release.yml` then checks the tag, builds the three images, collects their Debian corresponding sources, publishes the GitHub Release and, last, pushes the images. The release notes hold the image names, the license and source notice, and the changelog GitHub generates from the merged pull requests, so give pull requests clear titles. The sources, the package list and `SHA256SUMS` are attached.
+
+Image tags on `ghcr.io`, computed by `packaging/deploy/release-tags.sh`:
+
+| Release | Tags |
+| --- | --- |
+| `0.y.z` or `X.Y.Z-rc.N` | the exact version only |
+| stable, 1.0.0 or later | the exact version, and `X.Y`, `X` and `latest` |
+
+An exact tag is never overwritten. A moving tag only moves forward: releasing `1.0.2` after `1.1.0` moves `1.0`, but not `1` or `latest`. (The tagged commit must still be on `main` with passing CI, so the workflow refuses a tag on a maintenance branch.) "After" goes by the stable `v*` Git tags, so delete the Git tag of a stable version that was never released, or older releases will not move the tags it would hold. Deployments should pin the exact version.
+
 ## Local Verification
 
 Run the same checks enforced by `.github/workflows/ci.yml` before submitting changes. The `#[sqlx::test]` suite requires a reachable disposable PostgreSQL 16 instance with privileges to create and drop test databases; supply `DATABASE_URL` only to test commands rather than storing `.env` or exposing it to `clippy`/`build`:
