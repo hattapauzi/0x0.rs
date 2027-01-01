@@ -1,0 +1,32 @@
+# Overlay for compose.yaml: run published images instead of building them.
+services:
+  migrate:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}:${ZERO_VERSION:?ZERO_VERSION must be set}
+  policy:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}:${ZERO_VERSION:?ZERO_VERSION must be set}
+  app:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}:${ZERO_VERSION:?ZERO_VERSION must be set}
+  scheduler:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}:${ZERO_VERSION:?ZERO_VERSION must be set}
+  worker:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}:${ZERO_VERSION:?ZERO_VERSION must be set}
+  media:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}-media:${ZERO_VERSION:?ZERO_VERSION must be set}
+  frames:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}-media:${ZERO_VERSION:?ZERO_VERSION must be set}
+  previews:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}-media:${ZERO_VERSION:?ZERO_VERSION must be set}
+  model:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}-nsfw:${ZERO_VERSION:?ZERO_VERSION must be set}
+  nsfw:
+    build: !reset null
+    image: ${ZERO_IMAGE_PREFIX:-ghcr.io/hattapauzi/0x0.rs}-nsfw:${ZERO_VERSION:?ZERO_VERSION must be set}
