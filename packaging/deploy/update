@@ -78,6 +78,7 @@ dump_label() { # fhost-<version>-<time>.dump: the version, which may itself cont
 other_dump() { # the newest dump taken while another version than the new one was set
   local file
   while IFS= read -r file; do
+    [[ ${file##*/} != fhost-backup-* ]] || continue # pull-backup's, no version in the name
     if [[ $(dump_label "$file") != "$VERSION" ]]; then
       printf '%s\n' "$file"
       return 0
@@ -291,7 +292,7 @@ main() {
     # another version: retries must not push the dump from before the upgrade out.
     local keep
     keep="$(other_dump)"
-    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | tail -n +6 | { grep -vxF -- "$keep" || true; } |
+    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | grep -v '/fhost-backup-' | tail -n +6 | { grep -vxF -- "$keep" || true; } |
       xargs -r -d '\n' rm --
     STEP=dumped
   fi
