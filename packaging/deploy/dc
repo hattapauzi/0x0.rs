@@ -2,17 +2,33 @@
 # docker compose for a server: the clone's files plus <deploy root>/.env and compose.server.yaml.
 set -euo pipefail
 
+script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
 app_dir="${ZERO_APP_DIR:-}"
-[[ -n $app_dir ]] || app_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ -n $app_dir ]]; then
+  app_dir="$(cd -- "$app_dir" && pwd)"
+else
+  app_dir="$(cd -- "$(dirname -- "$script_path")/../.." && pwd)"
+fi
+
 deploy_root="${ZERO_DEPLOY_ROOT:-}"
-[[ -n $deploy_root ]] || deploy_root="$(dirname "$app_dir")"
-project="${ZERO_PROJECT:-zero-rs}"
+if [[ -n $deploy_root ]]; then
+  deploy_root="$(cd -- "$deploy_root" && pwd)"
+else
+  deploy_root="$(dirname -- "$app_dir")"
+fi
 
 for file in "$deploy_root/.env" "$deploy_root/compose.server.yaml"; do
   [[ -f $file ]] || { echo "dc: missing $file" >&2; exit 1; }
 done
 
-exec docker compose -p "$project" --env-file "$deploy_root/.env" \
+export DEPLOY_ROOT="$deploy_root"
+
+project_args=()
+if [[ -n ${ZERO_PROJECT:-} ]]; then
+  project_args=(-p "$ZERO_PROJECT")
+fi
+
+exec docker compose "${project_args[@]}" --env-file "$deploy_root/.env" \
   -f "$app_dir/compose.yaml" \
   -f "$app_dir/packaging/deploy/compose.images.yaml" \
   -f "$deploy_root/compose.server.yaml" "$@"
