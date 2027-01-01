@@ -62,7 +62,7 @@ count() { grep -cE -- "$1" "$SHIM/log" || true; }
 
 # ---- static checks ----
 t "bash -n on the deploy scripts and this test"
-for file in "$repo"/packaging/deploy/{dc,update,restore,pull-backup} "$repo/tests/deploy.sh"; do
+for file in "$repo"/packaging/deploy/{dc,update,restore,pull-backup,collect-debian-sources.sh} "$repo/tests/deploy.sh"; do
   ok bash -n "$file"
   [[ -x $file ]] || fail "$file is not executable"
 done
@@ -88,6 +88,17 @@ for block in blocks:
     subprocess.run(["bash", "-n"], input=block, text=True, check=True)
 PY
 
+t "release workflow: load, collect, release, then push"
+ok python3 -I - "$repo/.github/workflows/release.yml" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+order = [text.index(s) for s in ("target: runtime", "target: media", "target: nsfw",
+         "collect-debian-sources.sh --version", "gh release create", "docker/login-action", "docker push")]
+assert order == sorted(order), order
+assert text.count("load: true") == text.count("push: false") == 3 and "push: true" not in text
+assert "visibility-check" not in text
+PY
+
 t "privacy: only loopback and documentation addresses, only example and public hosts"
 # An allow-list: a list of the private names to refuse would itself publish them.
 ok python3 -I - "$repo"/packaging/deploy/* "$repo/.github/workflows/release.yml" <<'PY'
@@ -95,7 +106,7 @@ import ipaddress, re, sys
 nets = [ipaddress.ip_network(n) for n in
         ("127.0.0.0/8", "0.0.0.0/32", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
          "172.30.99.0/24")]  # the last is the example Compose subnet
-hosts = re.compile(r'(^|\.)(example\.(com|org|net|ts\.net)|ghcr\.io|github\.com)$')
+hosts = re.compile(r'(^|\.)(example\.(com|org|net|ts\.net)|ghcr\.io|github\.com|(deb|snapshot)\.debian\.org)$')
 bad = []
 for path in sys.argv[1:]:
     for number, line in enumerate(open(path), 1):
@@ -109,6 +120,101 @@ for path in sys.argv[1:]:
 print("\n".join(bad))
 sys.exit(bool(bad))
 PY
+
+# ---- collect-debian-sources.sh ----
+# The docker shim lists two images and stands in for apt: it copies $FIX/apt into the mount.
+# The curl shim is snapshot.debian.org, serving $FIX/snapshot.
+export FIX="$tmp/sources"
+mkdir -p "$FIX/bin" "$FIX/apt" "$FIX/snapshot/file"
+cat >"$FIX/bin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+case $* in
+  *dpkg-query*one*) printf 'liba\t1:1.0\tamd64\taaa\t1:1.0\t\n' ;;
+  *dpkg-query*two*)
+    printf 'liba\t1:1.0\tamd64\taaa\t1:1.0\t\n'
+    printf 'b-bin\t2.0+b1\tamd64\tbbb\t2.0\tccc (= 3.0-1)\n'
+    ;;
+  *debian.sources) printf 'Types: deb\n# http://snapshot.debian.org/archive/debian/x\n' ;;
+  "run "*:/work*)
+    while [[ $1 != *:/work ]]; do shift; done
+    cp "$FIX"/apt/* "${1%:/work}/src/"
+    ;;
+  *) echo "docker shim: unknown: $*" >&2; exit 99 ;;
+esac
+SHIM
+cat >"$FIX/bin/curl" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+out=/dev/stdout url="${!#}"
+while (($#)); do [[ $1 != -o ]] || out=$2; shift; done
+cat "$FIX/snapshot/${url#https://snapshot.debian.org/}" 2>/dev/null >"$out" || exit 22
+SHIM
+chmod +x "$FIX"/bin/*
+# aaa comes from apt; bbb and ccc only from snapshot.
+ok python3 -I - "$FIX" <<'PY'
+import hashlib, json, os, sys
+fix = sys.argv[1]
+for name, version, where in (("aaa", "1:1.0", "apt"), ("bbb", "2.0", "snapshot"), ("ccc", "3.0-1", "snapshot")):
+    stem = f"{name}_{version.split(':')[-1]}"
+    data = f"source of {name}\n".encode()
+    dsc = (f"Source: {name}\nVersion: {version}\nChecksums-Sha256:\n"
+           f" {hashlib.sha256(data).hexdigest()} {len(data)} {stem}.tar.xz\n").encode()
+    if name == "aaa":  # signed: the signature has a Version of its own
+        dsc = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + dsc +
+               b"\n-----BEGIN PGP SIGNATURE-----\nVersion: GnuPG v2\n\nabc=\n-----END PGP SIGNATURE-----\n")
+    info, result = {}, []
+    for file, body in ((stem + ".dsc", dsc), (stem + ".tar.xz", data)):
+        sha1 = hashlib.sha1(body).hexdigest()
+        path = f"{fix}/apt/{file}" if where == "apt" else f"{fix}/snapshot/file/{sha1}"
+        open(path, "wb").write(body)
+        info[sha1] = [{"name": file}]
+        result.append({"hash": sha1})
+    if where == "snapshot":
+        path = f"{fix}/snapshot/mr/package/{name}/{version}"
+        os.makedirs(path)
+        json.dump({"result": result, "fileinfo": info}, open(path + "/srcfiles?fileinfo=1", "w"))
+PY
+collect() { # [VAR=value …]
+  run env PATH="$FIX/bin:$PATH" "$@" "$repo/packaging/deploy/collect-debian-sources.sh" \
+    --version 1.2.3 --arch amd64 --out "$FIX/out" one two
+}
+nothing_written() {
+  ((rc != 0)) || fail "succeeded"
+  has "no verified source for: $1"
+  [[ -z $(ls -A "$FIX/out") ]] || fail "left behind: $(ls -A "$FIX/out")"
+}
+
+t "collect sources: manifest, snapshot fallback, archive and checksums"
+collect
+((rc == 0)) || fail "exit $rc"
+has "Verified 3 source packages (2 from snapshot.debian.org), 6 files"
+listed="$FIX/out/debian-packages-v1.2.3-amd64.txt"
+[[ $(grep -c $'^one\t' "$listed") == 1 && $(grep -c $'^two\t' "$listed") == 3 ]] || fail "manifest rows"
+grep -q $'^two\tb-bin\t2.0+b1\tamd64\tccc\t3.0-1$' "$listed" || fail "Built-Using is not listed"
+[[ $(tar -tf "$FIX/out/debian-sources-v1.2.3-amd64.tar" | tr '\n' ' ') == \
+  "aaa_1.0.dsc aaa_1.0.tar.xz bbb_2.0.dsc bbb_2.0.tar.xz ccc_3.0-1.dsc ccc_3.0-1.tar.xz " ]] || fail "archive"
+(cd "$FIX/out" && sha256sum -c --quiet SHA256SUMS) || fail "SHA256SUMS"
+[[ $(wc -l <"$FIX/out/SHA256SUMS") == 2 ]] || fail "not two checksums"
+cp "$FIX/out/debian-sources-v1.2.3-amd64.tar" "$FIX/whole.tar"
+
+t "collect sources: a large archive is split, and the parts join to the same bytes"
+collect SOURCES_PART_BYTES=4096
+((rc == 0)) || fail "exit $rc"
+[[ -f $FIX/out/debian-sources-v1.2.3-amd64.tar.part01 && ! -e $FIX/out/debian-sources-v1.2.3-amd64.tar ]] || fail "not split"
+cat "$FIX"/out/*.part* | cmp - "$FIX/whole.tar" || fail "parts differ from the whole"
+(cd "$FIX/out" && sha256sum -c --quiet SHA256SUMS) || fail "SHA256SUMS"
+
+t "collect sources: a wrong checksum fails and writes nothing"
+echo tampered >"$FIX/apt/aaa_1.0.tar.xz"
+collect
+nothing_written "aaa=1:1.0"
+
+t "collect sources: a missing .dsc fails and writes nothing"
+echo 'source of aaa' >"$FIX/apt/aaa_1.0.tar.xz"
+rm "$FIX/snapshot/mr/package/ccc/3.0-1/srcfiles?fileinfo=1"
+collect
+nothing_written "ccc=3.0-1"
 
 # ---- overlays, with real `docker compose config` ----
 overlay="$tmp/overlay"

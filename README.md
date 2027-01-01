@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.9.0).** Do **not** deploy v0.9.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
+> **Warning — NOT production-ready (v0.9.1).** Do **not** deploy v0.9.1 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -145,7 +145,7 @@ docker compose exec worker 0x0 policy status
 
 ### Deploying prebuilt images
 
-`packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are currently private, so run `docker login ghcr.io` first with a classic token that has `read:packages`.
+`packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are public, so no `docker login` is needed to pull them. Each [GitHub Release](../../releases) attaches the Debian corresponding source of its images (`debian-sources-v<version>-amd64.tar`), the package list and `SHA256SUMS`.
 
 | File | Purpose |
 | --- | --- |
