@@ -292,7 +292,7 @@ main() {
     # another version: retries must not push the dump from before the upgrade out.
     local keep
     keep="$(other_dump)"
-    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | grep -v '/fhost-backup-' | tail -n +6 | { grep -vxF -- "$keep" || true; } |
+    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | { grep -v '/fhost-backup-[^/]*$' || true; } | tail -n +6 | { grep -vxF -- "$keep" || true; } |
       xargs -r -d '\n' rm --
     STEP=dumped
   fi
