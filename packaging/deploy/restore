@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# restore <dump> <version>: put the database and the clone back together, keep visitors out, and
+# list the moderation done since the dump. The database from before is renamed, never dropped.
+set -euo pipefail
+
+SEMVER='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+# Everything but worker and scheduler.
+CLOSED_SERVICES=(db migrate policy clamav media model nsfw frames previews app)
+# Globals, because the EXIT trap reads them.
+STEP=init VERSION="" BEFORE_DB="" TMP="" APP_DIR="" DEPLOY_ROOT="" DC="" ENV_SHOWN=""
+
+die() {
+  echo "restore: $*" >&2
+  exit 1
+}
+
+env_get() { # KEY: its value in .env, read as text and never run
+  sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1=//p" "$DEPLOY_ROOT/.env" | tail -n 1 |
+    sed -e 's/\r$//' -e "s/^\"\([^\"]*\)\".*/\1/;t" -e "s/^'\([^']*\)'.*/\1/;t" \
+      -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//'
+}
+
+env_set_version() (
+  umask 077
+  new="$(mktemp "$DEPLOY_ROOT/.env.XXXXXX")"
+  awk '!/^[[:space:]]*(export[[:space:]]+)?ZERO_VERSION=/' "$DEPLOY_ROOT/.env" >"$new"
+  echo "ZERO_VERSION=$1" >>"$new"
+  chmod 0600 "$new"
+  mv -- "$new" "$DEPLOY_ROOT/.env"
+)
+
+sql() { # database, psql arguments
+  local db="$1"
+  shift
+  "$DC" exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d "$db" -At -F $'\t' "$@" </dev/null
+}
+
+hash_of() {
+  [[ ! -f $1 ]] || sha256sum <"$1"
+}
+
+closed_up() {
+  echo "PUBLIC_LISTEN=127.0.0.1 $ENV_SHOWN$DC up -d ${CLOSED_SERVICES[*]}"
+}
+
+roll_back() {
+  local exists
+  if ! exists="$(sql postgres -c "SELECT 1 FROM pg_database WHERE datname = '$BEFORE_DB'")"; then
+    echo "The database does not answer. If '$BEFORE_DB' exists, it is the real one: rename it back"
+    echo "to fhost before starting anything."
+  elif [[ -z $exists ]]; then
+    echo "fhost was not renamed and is unchanged. Start the current version again: $ENV_SHOWN$DC up -d"
+  # Only reached when the original is safe under its other name.
+  elif sql postgres -c "DROP DATABASE IF EXISTS fhost WITH (FORCE)" \
+    -c "ALTER DATABASE \"$BEFORE_DB\" RENAME TO fhost" >/dev/null; then
+    echo "Rolled back: fhost is as it was before. Start the current version again: $ENV_SHOWN$DC up -d"
+  else
+    echo "ROLLBACK FAILED. The database from before is '$BEFORE_DB'. Do not run 'dc up -d'."
+    echo "Drop any partial 'fhost' and rename '$BEFORE_DB' to fhost by hand."
+  fi
+}
+
+finish() {
+  set +e # a closed terminal must not cut the rollback short
+  trap '' HUP INT TERM PIPE
+  [[ -z $TMP ]] || rm -rf -- "$TMP"
+  [[ $STEP != done ]] || return 0
+  {
+    echo
+    echo "restore: stopped at step '$STEP'."
+    case $STEP in
+      init) echo "Nothing was changed." ;;
+      stopped) echo "The database is unchanged. Start the current version again: $ENV_SHOWN$DC up -d" ;;
+      swapping) roll_back ;;
+      restored)
+        echo "The database is restored, but the switch to v$VERSION is not finished."
+        echo "Do NOT run 'dc up -d': the newer version would migrate the restored database again."
+        echo "The database from before is '$BEFORE_DB'. Finish by hand:"
+        echo "  git -C $APP_DIR checkout --detach refs/tags/v$VERSION"
+        echo "  set ZERO_VERSION=$VERSION in $DEPLOY_ROOT/.env"
+        echo "  $(closed_up)"
+        ;;
+      switched)
+        echo "The database is restored and v$VERSION is set, but the last steps failed, so the"
+        echo "comparison above may be missing or incomplete. Keep the site closed: do not run"
+        echo "'dc up -d' until you have compared '$BEFORE_DB' with 'fhost'. To start it closed:"
+        echo "  $(closed_up)"
+        ;;
+    esac
+  } >&2
+}
+
+# Rows of one database. A table or column that its schema does not have yet means no rows;
+# any other error stops the script, so that a failed query never reads as "nothing missing".
+collect() { # database, output file, table, column, query
+  local found
+  found="$(sql "$1" -c "SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'fhost' AND table_name = '$3' AND column_name = '$4'")"
+  if [[ $found == 0 ]]; then
+    : >"$2"
+  else
+    sql "$1" -c "$5" >"$2"
+  fi
+}
+
+# Lines of the second file whose first column (or whole line, with "line") is not in the first.
+# Not NR == FNR: that prints nothing when the first file is empty.
+not_in() { # known, candidates, [line]
+  awk -F'\t' -v whole="${3:-}" '{ key = whole ? $0 : $1 }
+    FILENAME == ARGV[1] { seen[key]; next }
+    !(key in seen)' "$1" "$2"
+}
+
+section() { # title, rows
+  printf '\n== %s ==\n' "$1"
+  printf '%s\n' "${2:-(none)}"
+}
+
+compare() {
+  local db side rows
+  for side in before after; do
+    db=fhost
+    [[ $side == after ]] || db="$BEFORE_DB"
+    collect "$db" "$TMP/$side.active" restrictions id "
+      SELECT id, source, scope, kind, coalesce(link_id || extension, encode(digest, 'hex')), reason, created_at
+      FROM fhost.restrictions WHERE lifted_at IS NULL ORDER BY created_at, id"
+    collect "$db" "$TMP/$side.bans" network_bans id "
+      SELECT id, network, reason, created_at, coalesce(expires_at::text, 'permanent')
+      FROM fhost.network_bans WHERE expires_at IS NULL OR expires_at > now() ORDER BY created_at, id"
+    collect "$db" "$TMP/$side.holds" generations hold_until "
+      SELECT encode(g.digest, 'hex') || ' ' || g.generation, extract(epoch FROM g.hold_until), g.hold_until,
+        (SELECT string_agg(l.id || l.extension, ' ') FROM fhost.links l WHERE l.digest = g.digest)
+      FROM fhost.generations g WHERE g.hold_until > now() ORDER BY g.hold_until"
+    collect "$db" "$TMP/$side.purges" purges id "
+      SELECT id, encode(digest, 'hex'), initiated_at, coalesce(completed_at::text, 'pending')
+      FROM fhost.purges ORDER BY initiated_at, id"
+    collect "$db" "$TMP/$side.purged" links purged "
+      SELECT id || extension, encode(digest, 'hex') FROM fhost.links WHERE purged ORDER BY 1"
+  done
+  collect "$BEFORE_DB" "$TMP/before.lifted" restrictions id "
+    SELECT id FROM fhost.restrictions WHERE lifted_at IS NOT NULL"
+
+  echo
+  echo "What was recorded after the dump and is not in the restored database:"
+  rows="$(not_in "$TMP/after.active" "$TMP/before.active")"
+  section "Blocks to repeat (id, source, scope, kind, link or digest, reason, created)" "$rows"
+  rows="$(awk -F'\t' 'FILENAME == ARGV[1] { lifted[$1]; next } $1 in lifted' "$TMP/before.lifted" "$TMP/after.active")"
+  section "Blocks lifted since the dump, active again (same columns)" "$rows"
+  rows="$(not_in "$TMP/after.bans" "$TMP/before.bans" line)"
+  section "Network bans to repeat (id, network, reason, created, expires)" "$rows"
+  rows="$(not_in "$TMP/before.bans" "$TMP/after.bans")"
+  section "Network bans removed since the dump, active again (same columns)" "$rows"
+  rows="$(awk -F'\t' 'FILENAME == ARGV[1] { held[$1] = $2; next }
+    !($1 in held) || held[$1] + 0 < $2 + 0 { print $1 "\t" $3 "\t" $4 }' "$TMP/after.holds" "$TMP/before.holds")"
+  section "Holds to repeat (digest generation, hold until, links)" "$rows"
+  rows="$(not_in "$TMP/after.purges" "$TMP/before.purges")"
+  section "Purges to repeat (id, digest, initiated, completed)" "$rows"
+  rows="$(not_in "$TMP/after.purged" "$TMP/before.purged")"
+  section "Purged links that the restored database still treats as live (link, digest)" "$rows"
+}
+
+main() {
+  [[ $# == 2 ]] || die "usage: restore <dump> <version>   (for example: restore dumps/fhost-….dump 0.9.0)"
+  local dump="$1"
+  VERSION="$2"
+  [[ $VERSION != v* ]] || die "give the version without the leading v: ${VERSION#v}"
+  [[ $VERSION =~ $SEMVER ]] || die "not a version: $VERSION"
+  [[ -f $dump && -r $dump ]] || die "cannot read the dump $dump"
+
+  APP_DIR="${ZERO_APP_DIR:-$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../..}"
+  APP_DIR="$(cd -- "$APP_DIR" && pwd)"
+  DEPLOY_ROOT="$(cd -- "${ZERO_DEPLOY_ROOT:-$(dirname -- "$APP_DIR")}" && pwd)"
+  DC="$APP_DIR/packaging/deploy/dc"
+  # Printed commands carry the caller's overrides, or they would act on the default instance.
+  [[ -z ${ZERO_APP_DIR-} ]] || ENV_SHOWN+="ZERO_APP_DIR=$(printf %q "$APP_DIR") "
+  [[ -z ${ZERO_DEPLOY_ROOT-} ]] || ENV_SHOWN+="ZERO_DEPLOY_ROOT=$(printf %q "$DEPLOY_ROOT") "
+  [[ -z ${ZERO_PROJECT-} ]] || ENV_SHOWN+="ZERO_PROJECT=$(printf %q "$ZERO_PROJECT") "
+  export ZERO_APP_DIR="$APP_DIR" ZERO_DEPLOY_ROOT="$DEPLOY_ROOT"
+  [[ -f $DEPLOY_ROOT/.env ]] || die "missing $DEPLOY_ROOT/.env"
+
+  exec 9>"$DEPLOY_ROOT/.deploy.lock"
+  flock -n 9 || die "another update, restore or backup is running"
+  umask 022 # the checkout must stay readable for ClamAV
+  trap finish EXIT
+
+  # 1. Everything that can be checked or fetched before anything stops.
+  local dirty current
+  dirty="$(git -C "$APP_DIR" status --porcelain)"
+  [[ -z $dirty ]] || die "$APP_DIR has local changes:"$'\n'"$dirty"
+  git -C "$APP_DIR" rev-parse -q --verify "refs/tags/v$VERSION^{commit}" >/dev/null ||
+    die "there is no tag v$VERSION (git -C $APP_DIR fetch --tags origin)"
+  current="$(env_get ZERO_VERSION)"
+  [[ $current =~ $SEMVER ]] || current="$VERSION"
+  export ZERO_VERSION="$current" # compose needs one for every command
+  "$DC" up -d --no-recreate --wait db </dev/null
+  "$DC" exec -T db pg_restore --list <"$dump" >/dev/null || die "$dump is not a readable dump"
+  TMP="$(mktemp -d)"
+  mkdir "$TMP/app"
+  git -C "$APP_DIR" archive "refs/tags/v$VERSION" | tar -x -C "$TMP/app"
+  ZERO_APP_DIR="$TMP/app" ZERO_VERSION="$VERSION" "$DC" pull </dev/null
+
+  local answer=""
+  echo
+  echo "This replaces the database with $dump and switches to v$VERSION."
+  echo "Everything recorded since the dump (uploads, blocks, bans, holds, purges) leaves the site."
+  printf "Type 'yes' to continue: "
+  read -r answer || true
+  [[ $answer == yes ]] || die "not confirmed"
+
+  # 2.
+  STEP=stopped
+  "$DC" stop app worker scheduler </dev/null
+
+  # 3. Rename, then restore into an empty database in one transaction.
+  "$DC" up -d --no-recreate --wait db </dev/null
+  BEFORE_DB="fhost_before_$(date -u +%Y%m%d%H%M%S)"
+  # roll_back() trusts this name to mean "the original", so it must not exist yet.
+  local taken
+  taken="$(sql postgres -c "SELECT 1 FROM pg_database WHERE datname = '$BEFORE_DB'")"
+  [[ -z $taken ]] || die "the database $BEFORE_DB already exists; run restore again"
+  STEP=swapping
+  sql postgres \
+    -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'fhost' AND pid <> pg_backend_pid()" \
+    -c "ALTER DATABASE fhost RENAME TO \"$BEFORE_DB\"" >/dev/null
+  sql postgres -c "CREATE DATABASE fhost OWNER fhost" >/dev/null
+  "$DC" exec -T db pg_restore --single-transaction --exit-on-error --no-owner --role=fhost -U fhost -d fhost <"$dump" ||
+    die "the dump could not be restored"
+  STEP=restored
+
+  # 4. Both, or the newer version would apply its migration again.
+  local conf="$APP_DIR/packaging/clamav/clamd.conf" conf_before conf_after
+  conf_before="$(hash_of "$conf")"
+  git -C "$APP_DIR" checkout --quiet --detach "refs/tags/v$VERSION"
+  env_set_version "$VERSION"
+  export ZERO_VERSION="$VERSION"
+  STEP=switched
+
+  # 5. Staff can sign in; visitors cannot reach it. A failure here still gets the comparison.
+  local up_ok=1 published exposed=""
+  PUBLIC_LISTEN=127.0.0.1 "$DC" up -d "${CLOSED_SERVICES[@]}" </dev/null || up_ok=0
+  # An error here means app is not running, so nothing is published.
+  published="$("$DC" port app 8080 </dev/null 2>/dev/null)" || published=""
+  if [[ $published == *:[1-9]* && $published != 127.0.0.1:* ]]; then
+    "$DC" stop app </dev/null
+    exposed="$published"
+  fi
+  conf_after="$(hash_of "$conf")"
+  [[ $conf_before == "$conf_after" ]] || "$DC" restart clamav </dev/null || up_ok=0
+
+  # 6.
+  "$DC" up -d --no-recreate --wait db </dev/null
+  compare
+
+  # 7.
+  [[ -z $exposed ]] ||
+    die "app was published on $exposed, so it was stopped. compose.server.yaml must use \${PUBLIC_LISTEN}."
+  ((up_ok)) || die "the closed site did not start; see: $ENV_SHOWN$DC logs"
+  STEP=done
+  cat <<EOF
+
+restore: v$VERSION is running on the restored database. The public port is on 127.0.0.1 only.
+Next:
+  1. Repeat what is listed above with the staff tools (the staff address works as usual).
+  2. Open the site and start worker and scheduler:  $ENV_SHOWN$DC up -d
+  3. When you no longer need the old database:
+     $ENV_SHOWN$DC exec db psql -U fhost -d postgres -c 'DROP DATABASE "$BEFORE_DB"'
+EOF
+}
+
+# One line, so bash never reads on in a file that the checkout has replaced.
+main "$@"; exit $?

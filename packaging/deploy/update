@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# update <version>: deploy a released tag on this server. It never goes back by itself; on
+# failure it prints the command that fits the step reached.
+set -euo pipefail
+
+SEMVER='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+# Globals, because the EXIT trap reads them.
+STEP=init VERSION="" OLD="" DUMP="" PARTIAL="" TMP="" FIRST=0 APP_DIR="" DEPLOY_ROOT="" DC="" ENV_SHOWN=""
+
+die() {
+  echo "update: $*" >&2
+  exit 1
+}
+
+env_get() { # KEY: its value in .env, read as text and never run
+  sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1=//p" "$DEPLOY_ROOT/.env" | tail -n 1 |
+    sed -e 's/\r$//' -e "s/^\"\([^\"]*\)\".*/\1/;t" -e "s/^'\([^']*\)'.*/\1/;t" \
+      -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//'
+}
+
+env_set_version() (
+  umask 077
+  new="$(mktemp "$DEPLOY_ROOT/.env.XXXXXX")"
+  awk '!/^[[:space:]]*(export[[:space:]]+)?ZERO_VERSION=/' "$DEPLOY_ROOT/.env" >"$new"
+  echo "ZERO_VERSION=$1" >>"$new"
+  chmod 0600 "$new"
+  mv -- "$new" "$DEPLOY_ROOT/.env"
+)
+
+psql_q() {
+  "$DC" exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d fhost -At -c "$1" </dev/null
+}
+
+hash_of() {
+  [[ ! -f $1 ]] || sha256sum <"$1"
+}
+
+pause_or_give_up() { # deadline, message
+  ((SECONDS < $1)) || die "$2"
+  sleep "${ZERO_POLL_INTERVAL:-2}"
+}
+
+finish() {
+  set +e # a closed terminal must not cut this short
+  trap '' HUP INT TERM PIPE
+  [[ -z $TMP ]] || rm -rf -- "$TMP"
+  [[ -z $PARTIAL ]] || rm -f -- "$PARTIAL"
+  [[ $STEP != done ]] || return 0
+  {
+    echo
+    echo "update: stopped at step '$STEP'."
+    case $STEP in
+      init | pull) echo "The site was not changed; there is nothing to undo." ;;
+      stopped | dumped)
+        if ((FIRST)); then
+          echo "Nothing was running before. Fix the problem and run update again."
+        else
+          echo "app, worker and scheduler are stopped. Start the old version again:"
+          echo "  $ENV_SHOWN$DC up -d"
+        fi
+        ;;
+      started_*)
+        if ((FIRST)); then
+          echo "First start: check '$ENV_SHOWN$DC logs'. To stop everything: $ENV_SHOWN$DC down"
+        elif [[ -z $OLD || $OLD == "$VERSION" ]]; then
+          echo "Check '$ENV_SHOWN$DC logs'. There is no earlier version on record to return to."
+          echo "Earlier dumps are in $DEPLOY_ROOT/dumps; see $ENV_SHOWN$APP_DIR/packaging/deploy/restore."
+        elif [[ $STEP == started_new_schema ]]; then
+          echo "v$VERSION may have migrated the database. To go back (loses what happened since the dump):"
+          echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/restore $(printf %q "$DUMP") $OLD"
+        else
+          echo "The database schema is unchanged. To go back:"
+          echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/update $OLD"
+        fi
+        ;;
+    esac
+  } >&2
+}
+
+smoke_test() {
+  local admin="" public code="" url path origin host deadline
+
+  deadline=$((SECONDS + ${ZERO_READYZ_TIMEOUT:-180}))
+  until admin="$("$DC" port app 8082 </dev/null 2>/dev/null)" &&
+    curl -fsS --max-time 5 -o /dev/null "http://$admin/readyz" 2>/dev/null; do
+    pause_or_give_up "$deadline" "not ready in time; see: $ENV_SHOWN$DC logs migrate app"
+  done
+
+  # The address Docker really published, whether it came from .env or compose.server.yaml.
+  public="$("$DC" port app 8080 </dev/null)"
+  printf '0x0.rs deploy probe\n' >"$TMP/probe"
+  deadline=$((SECONDS + ${ZERO_SMOKE_TIMEOUT:-300}))
+  # Uploads answer 503 while ClamAV loads its signatures.
+  until code="$(curl -fsS --max-time 60 -o "$TMP/answer" -w '%{http_code}' \
+    -F "file=@$TMP/probe;filename=deploy-probe.txt" "http://$public/" 2>"$TMP/curl.err")"; do
+    [[ $code == 000 || $code == 503 ]] || die "test upload refused: $(<"$TMP/curl.err")"
+    pause_or_give_up "$deadline" "test upload still failing: $(<"$TMP/curl.err")"
+  done
+
+  url="$(head -n 1 "$TMP/answer" | tr -d '\r')"
+  [[ $url =~ ^https?://[^/]+(/[^/?#[:space:]]+)$ ]] || die "unexpected upload answer: $url"
+  path="${BASH_REMATCH[1]}"
+  curl -fsS --max-time 60 -o "$TMP/download" "http://$public$path" || die "test download failed"
+  cmp -s "$TMP/probe" "$TMP/download" || die "test download differs from what was uploaded"
+
+  origin="$(env_get PUBLIC_ORIGIN)"
+  host="${origin#*://}"
+  host="${host%%[/:]*}"
+  case $host in
+    "" | localhost | 127.* | \[*) return 0 ;;
+  esac
+  getent ahosts "$host" >/dev/null || return 0
+  curl -fsS --max-time 30 -o /dev/null "${origin%/}/" ||
+    die "the server works locally, but $origin does not answer: check DNS, certificate and reverse proxy first"
+}
+
+main() {
+  [[ $# == 1 ]] || die "usage: update <version>   (for example: update 0.9.1)"
+  VERSION="$1"
+  [[ $VERSION != v* ]] || die "give the version without the leading v: ${VERSION#v}"
+  [[ $VERSION =~ $SEMVER ]] || die "not a version: $VERSION"
+
+  APP_DIR="${ZERO_APP_DIR:-$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../..}"
+  APP_DIR="$(cd -- "$APP_DIR" && pwd)"
+  DEPLOY_ROOT="$(cd -- "${ZERO_DEPLOY_ROOT:-$(dirname -- "$APP_DIR")}" && pwd)"
+  DC="$APP_DIR/packaging/deploy/dc"
+  # Printed commands carry the caller's overrides, or they would act on the default instance.
+  [[ -z ${ZERO_APP_DIR-} ]] || ENV_SHOWN+="ZERO_APP_DIR=$(printf %q "$APP_DIR") "
+  [[ -z ${ZERO_DEPLOY_ROOT-} ]] || ENV_SHOWN+="ZERO_DEPLOY_ROOT=$(printf %q "$DEPLOY_ROOT") "
+  [[ -z ${ZERO_PROJECT-} ]] || ENV_SHOWN+="ZERO_PROJECT=$(printf %q "$ZERO_PROJECT") "
+  export ZERO_APP_DIR="$APP_DIR" ZERO_DEPLOY_ROOT="$DEPLOY_ROOT"
+  [[ -f $DEPLOY_ROOT/.env ]] || die "missing $DEPLOY_ROOT/.env"
+
+  exec 9>"$DEPLOY_ROOT/.deploy.lock"
+  flock -n 9 || die "another update, restore or backup is running"
+  umask 022 # the checkout must stay readable for ClamAV
+  trap finish EXIT
+
+  # 1. The tag and the machine.
+  git -C "$APP_DIR" fetch --tags origin
+  local dirty free
+  dirty="$(git -C "$APP_DIR" status --porcelain)"
+  [[ -z $dirty ]] || die "$APP_DIR has local changes:"$'\n'"$dirty"
+  git -C "$APP_DIR" rev-parse -q --verify "refs/tags/v$VERSION^{commit}" >/dev/null ||
+    die "there is no tag v$VERSION"
+  free="$(df -PB1 "$DEPLOY_ROOT" | awk 'NR == 2 { print $4 }')"
+  ((free >= ${ZERO_MIN_FREE_BYTES:-10737418240})) || die "not enough free space in $DEPLOY_ROOT: $free bytes"
+  [[ -n $(find "$DEPLOY_ROOT/last-backup" -mtime -14 2>/dev/null) ]] ||
+    echo "update: warning: no backup was pulled in the last 14 days" >&2
+
+  # 2. The database, not the clone, says which migrations are applied.
+  OLD="$(env_get ZERO_VERSION)"
+  [[ $OLD =~ $SEMVER ]] || OLD=""
+  export ZERO_VERSION="${OLD:-$VERSION}" # compose needs one for every command
+  # A stopped database is started, so that it is never migrated without a check and a dump.
+  "$DC" up -d --no-recreate --wait db </dev/null
+
+  local has_schema target applied missing adds=0
+  has_schema="$(psql_q "SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")"
+  target="$(git -C "$APP_DIR" ls-tree -r --name-only "refs/tags/v$VERSION" -- migrations/ |
+    sed -n 's|^migrations/0*\([0-9]\{1,\}\)_.*\.sql$|\1|p' | sort -u)"
+  [[ -n $target ]] || die "v$VERSION has no migrations"
+  case $has_schema in
+    f) FIRST=1 ;;
+    t)
+      applied="$(psql_q "SELECT version FROM public._sqlx_migrations WHERE success ORDER BY version" | sort -u)"
+      missing="$(comm -23 <(printf '%s\n' "$applied") <(printf '%s\n' "$target"))"
+      [[ -z $missing ]] || die "the database has migration(s) ${missing//$'\n'/, } that v$VERSION lacks." \
+        "To go back use: $ENV_SHOWN$APP_DIR/packaging/deploy/restore <dump> $VERSION (dumps: $DEPLOY_ROOT/dumps)"
+      [[ -z $(comm -13 <(printf '%s\n' "$applied") <(printf '%s\n' "$target")) ]] || adds=1
+      ;;
+    *) die "unexpected answer from the database: $has_schema" ;;
+  esac
+
+  # 3. Pull with the new version's files while the old one still serves.
+  STEP=pull
+  TMP="$(mktemp -d)"
+  git -C "$APP_DIR" archive "refs/tags/v$VERSION" | tar -x -C "$TMP"
+  ZERO_APP_DIR="$TMP" ZERO_VERSION="$VERSION" "$DC" pull </dev/null
+
+  # 4. Running uploads get their stop grace period.
+  STEP=stopped
+  "$DC" stop app worker scheduler </dev/null
+
+  # 5. Dump and check.
+  if ((!FIRST)); then
+    (
+      umask 077
+      mkdir -p "$DEPLOY_ROOT/dumps"
+      chmod 0700 "$DEPLOY_ROOT/dumps"
+    )
+    local dump
+    dump="$DEPLOY_ROOT/dumps/fhost-${OLD:-initial}-$(date -u +%Y%m%dT%H%M%SZ).dump"
+    PARTIAL="$dump.partial"
+    (
+      umask 077
+      "$DC" exec -T db pg_dump -U fhost -Fc fhost </dev/null >"$PARTIAL"
+    )
+    "$DC" exec -T db pg_restore --list <"$PARTIAL" >/dev/null
+    mv -- "$PARTIAL" "$dump"
+    DUMP="$dump"
+    # Newest five by time: the version in the name does not sort.
+    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | tail -n +6 | xargs -r -d '\n' rm --
+    STEP=dumped
+  fi
+
+  # 6. Switch.
+  local conf="$APP_DIR/packaging/clamav/clamd.conf" conf_before conf_after
+  conf_before="$(hash_of "$conf")"
+  STEP=started_same_schema
+  git -C "$APP_DIR" checkout --quiet --detach "refs/tags/v$VERSION"
+  env_set_version "$VERSION"
+  export ZERO_VERSION="$VERSION"
+  ((!adds)) || STEP=started_new_schema
+  "$DC" up -d </dev/null
+  conf_after="$(hash_of "$conf")"
+  # Compose does not notice a changed bind-mounted file.
+  [[ $conf_before == "$conf_after" ]] || "$DC" restart clamav </dev/null
+
+  # 7. Does it serve?
+  smoke_test
+
+  # 8.
+  STEP=done
+  rm -rf -- "$TMP"
+  echo "update: ${OLD:-nothing} -> $VERSION is running${DUMP:+; dump of the database before: $DUMP}"
+}
+
+# One line, so bash never reads on in a file that the checkout has replaced.
+main "$@"; exit $?
