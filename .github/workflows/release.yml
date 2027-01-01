@@ -5,7 +5,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: read
+  contents: write
   packages: write
   actions: read
 
@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   images:
-    name: Build and push private GHCR images
+    name: Build and publish public GHCR images and corresponding sources
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
@@ -48,6 +48,12 @@ jobs:
             "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=completed&per_page=100" \
             --jq '.workflow_runs[] | select(.conclusion == "success") | .id')
           [[ -n $passed ]] || fail "no successful push CI run for $GITHUB_SHA; wait until CI on main passes, then re-run this job"
+
+          # Only "release not found" means absent; any other failure means we cannot tell.
+          if found=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" 2>&1); then
+            fail "GitHub Release v$version already exists; delete it or release a new version"
+          fi
+          [[ $found == *"release not found"* ]] || fail "cannot tell whether release v$version exists: $found"
 
           repo=${GITHUB_REPOSITORY,,}
           body=$(mktemp)
@@ -82,6 +88,102 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Build runtime
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/releases/tag/v${{ steps.preflight.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+
+      - name: Build media
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: media
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-media:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/releases/tag/v${{ steps.preflight.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+
+      - name: Build nsfw
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: nsfw
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-nsfw:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}/releases/tag/v${{ steps.preflight.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+
+      - name: Collect the Debian corresponding sources of these images
+        env:
+          REPO: ${{ steps.preflight.outputs.repo }}
+          VERSION: ${{ steps.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          packaging/deploy/collect-debian-sources.sh --version "$VERSION" --arch amd64 \
+            --out "$RUNNER_TEMP/release-assets" \
+            "ghcr.io/$REPO:$VERSION" "ghcr.io/$REPO-media:$VERSION" "ghcr.io/$REPO-nsfw:$VERSION"
+
+      # Before any push: no image is handed out without its sources.
+      - name: Create the GitHub Release with the sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ steps.preflight.outputs.repo }}
+          VERSION: ${{ steps.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          flags=()
+          warning=""
+          if [[ $VERSION == 0.* || $VERSION == *-* ]]; then
+            flags=(--prerelease)
+            warning="**Pre-release: not production-ready.** Do not expose it to the public internet."
+          fi
+          cat >"$RUNNER_TEMP/notes.md" <<EOF
+          $warning
+
+          AMD64 images, built from commit $GITHUB_SHA:
+
+          - \`ghcr.io/$REPO:$VERSION\`
+          - \`ghcr.io/$REPO-media:$VERSION\`
+          - \`ghcr.io/$REPO-nsfw:$VERSION\`
+
+          ## Licenses and corresponding source
+
+          0x0 is MIT-licensed. The \`nsfw\` image includes ONNX Runtime 1.32.0 (MIT; notices in
+          \`/usr/share/doc/onnxruntime/\`). \`debian-sources-v$VERSION-amd64.tar\` and
+          \`debian-packages-v$VERSION-amd64.txt\` below provide the exact corresponding Debian
+          Bookworm source code for the container images of this release, including \`ffmpeg\` and
+          all base, GPL and LGPL packages. \`SHA256SUMS\` covers them. If the archive is in parts
+          (\`.tar.part00\` and so on), join them in order with \`cat\`.
+          EOF
+          cd "$RUNNER_TEMP/release-assets"
+          # One call: gh publishes the release only after every file is uploaded.
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" \
+            "${flags[@]}" --notes-file "$RUNNER_TEMP/notes.md" \
+            "debian-packages-v$VERSION-amd64.txt" "debian-sources-v$VERSION-amd64.tar"* SHA256SUMS
+
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -89,87 +191,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # First, because it holds no FFmpeg: the gate below proves all three packages are private
-      # using only this FFmpeg-free image before media or nsfw are pushed.
-      - name: Build and push runtime
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: runtime
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          tags: ghcr.io/${{ steps.preflight.outputs.repo }}:${{ steps.preflight.outputs.version }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
-
-      # Remove in v1.0 once packages become public
-      - name: Require that all three packages refuse a pull without login
+      - name: Push the images the sources were collected from
         env:
-          GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ steps.preflight.outputs.repo }}
           VERSION: ${{ steps.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          fail() { echo "::error::$*"; exit 1; }
-
-          # Seed -media and -nsfw with the FFmpeg-free runtime image under a marker tag so
-          # visibility is verified on all three package names before any FFmpeg layer is pushed.
-          docker buildx imagetools create -t "ghcr.io/$REPO-media:visibility-check" "ghcr.io/$REPO:$VERSION"
-          docker buildx imagetools create -t "ghcr.io/$REPO-nsfw:visibility-check" "ghcr.io/$REPO:$VERSION"
-
-          body=$(mktemp)
-          get() { curl -sS -o "$body" -w '%{http_code}' "$@"; }
-          accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-
-          for pair in "$REPO:$VERSION" "$REPO-media:visibility-check" "$REPO-nsfw:visibility-check"; do
-            image=${pair%:*}
-            tag=${pair##*:}
-            token_url="https://ghcr.io/token?service=ghcr.io&scope=repository:$image:pull"
-            manifest_url="https://ghcr.io/v2/$image/manifests/$tag"
-
-            # A wrong name is refused just like a private one: first see the image with a login.
-            status=$(get -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "$token_url")
-            [[ $status == 200 ]] || fail "no pull token with login for ghcr.io/$image:$tag (HTTP $status)"
-            token=$(jq -er .token "$body")
-            status=$(get -H "Authorization: Bearer $token" -H "$accept" "$manifest_url")
-            [[ $status == 200 ]] || fail "ghcr.io/$image:$tag is not readable with login (HTTP $status)"
-
-            status=$(get "$token_url")
-            if [[ $status == 200 ]]; then
-              token=$(jq -er .token "$body")
-              status=$(get -H "Authorization: Bearer $token" -H "$accept" "$manifest_url")
-            fi
-            [[ $status == 401 || $status == 403 ]] \
-              || fail "ghcr.io/$image:$tag must refuse a pull without login, got HTTP $status"
+          for image in "$REPO" "$REPO-media" "$REPO-nsfw"; do
+            docker push "ghcr.io/$image:$VERSION" || {
+              echo "::error::push of ghcr.io/$image:$VERSION failed. Before re-running, delete release v$VERSION and any image of this version already on ghcr.io."
+              exit 1
+            }
           done
-
-      - name: Build and push media
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: media
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-media:${{ steps.preflight.outputs.version }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
-
-      - name: Build and push nsfw
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: nsfw
-          platforms: linux/amd64
-          push: true
-          provenance: false
-          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-nsfw:${{ steps.preflight.outputs.version }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
