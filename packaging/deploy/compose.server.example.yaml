@@ -1,16 +1,25 @@
-# Example server overlay. Copy to <deploy root>/compose.server.yaml (outside the clone) and adjust.
+# Example server overlay (requires Docker Compose 2.24.4+ for !reset and !override).
+# Copy to <deploy root>/compose.server.yaml (outside the clone) and adjust.
 #
 # In <deploy root>/.env (mode 0600) set:
 #   ZERO_VERSION=0.9.0
-#   PUBLIC_ORIGIN=https://files.example.com     # the default is a loopback URL
-#   PUBLIC_LISTEN=192.0.2.10                    # this host's address, reached by the reverse proxy
-#   DEPLOY_ROOT=/srv/0x0-rs                     # needed if the root is elsewhere
-#   SECRETS_DIR=/srv/0x0-rs/secrets             # otherwise ./secrets inside the clone
-# Also adjust the subnet below if it collides with one of yours, and clamav's cpus if the host
-# has fewer than 4.
+#   PUBLIC_ORIGIN=https://files.example.com         # the default is a loopback URL
+#   PUBLIC_LISTEN=192.0.2.10                        # host address reached by the reverse proxy
+#   ACCESS_TRUSTED_PROXIES=192.0.2.20,172.30.99.1   # reverse proxy + gateway of subnet below
+#   ACCESS_STAFF_ORIGIN=https://staff.example.ts.net
+# Optional overrides for large imports or smaller hosts:
+#   APP_MEMORY=3g  WORKER_MEMORY=3g  CLAMAV_MEMORY=3g  CLAMAV_CPUS=4.0
 #
-# Before the first start, create <deploy root>/db and <deploy root>/data. data must be writable
-# by 10001:10001.
+# Always run through packaging/deploy/dc so DEPLOY_ROOT is exported from the instance directory
+# (used for pgdata, appdata, secrets and optional custom clamd.conf).
+#
+# For a second or rehearsal instance on the same host, give it a distinct:
+#   name (below), networks.default subnet/gateway, PUBLIC_LISTEN_PORT, and ADMIN_PORT.
+#
+# Before the first start, create <deploy root>/db and <deploy root>/data.
+# <deploy root>/data must be writable by 10001:10001.
+
+name: zero-rs
 
 x-logging: &logging
   driver: json-file
@@ -23,10 +32,10 @@ services:
     ports: !override
       - "${PUBLIC_LISTEN:-192.0.2.10}:${PUBLIC_LISTEN_PORT:-8083}:8080"
       - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
-    mem_limit: 3g
+    mem_limit: ${APP_MEMORY:-3g}
     logging: *logging
   worker:
-    mem_limit: 3g
+    mem_limit: ${WORKER_MEMORY:-3g}
     logging: *logging
   db:
     mem_limit: 1g
@@ -35,13 +44,12 @@ services:
     mem_limit: 256m
     logging: *logging
   clamav:
-    mem_limit: 3g
-    cpus: 4.0
+    cpus: ${CLAMAV_CPUS:-4.0}
     logging: *logging
     # To use your own clamd.conf, kept outside the clone, uncomment. It replaces the mount from
     # compose.yaml because the target is the same.
     # volumes:
-    #   - ${DEPLOY_ROOT:-/srv/0x0-rs}/clamd.conf:/etc/clamav/clamd.conf:ro
+    #   - ${DEPLOY_ROOT:?run through dc}/clamd.conf:/etc/clamav/clamd.conf:ro
   migrate:
     logging: *logging
   policy:
@@ -63,13 +71,19 @@ volumes:
     driver_opts:
       type: none
       o: bind
-      device: ${DEPLOY_ROOT:-/srv/0x0-rs}/db
+      device: ${DEPLOY_ROOT:?run through dc}/db
   appdata:
     driver: local
     driver_opts:
       type: none
       o: bind
-      device: ${DEPLOY_ROOT:-/srv/0x0-rs}/data
+      device: ${DEPLOY_ROOT:?run through dc}/data
+
+secrets:
+  db_password:
+    file: ${SECRETS_DIR:-${DEPLOY_ROOT:?run through dc}/secrets}/db_password
+  database_url:
+    file: ${SECRETS_DIR:-${DEPLOY_ROOT:?run through dc}/secrets}/database_url
 
 networks:
   default:
