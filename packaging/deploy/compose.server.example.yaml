@@ -1,0 +1,79 @@
+# Example server overlay. Copy to <deploy root>/compose.server.yaml (outside the clone) and adjust.
+#
+# In <deploy root>/.env (mode 0600) set:
+#   ZERO_VERSION=0.9.0
+#   PUBLIC_ORIGIN=https://files.example.com     # the default is a loopback URL
+#   PUBLIC_LISTEN=192.0.2.10                    # this host's address, reached by the reverse proxy
+#   DEPLOY_ROOT=/srv/0x0-rs                     # needed if the root is elsewhere
+#   SECRETS_DIR=/srv/0x0-rs/secrets             # otherwise ./secrets inside the clone
+# Also adjust the subnet below if it collides with one of yours, and clamav's cpus if the host
+# has fewer than 4.
+#
+# Before the first start, create <deploy root>/db and <deploy root>/data. data must be writable
+# by 10001:10001.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  app:
+    ports: !override
+      - "${PUBLIC_LISTEN:-192.0.2.10}:${PUBLIC_LISTEN_PORT:-8083}:8080"
+      - "127.0.0.1:${ADMIN_PORT:-8082}:8082"
+    mem_limit: 3g
+    logging: *logging
+  worker:
+    mem_limit: 3g
+    logging: *logging
+  db:
+    mem_limit: 1g
+    logging: *logging
+  scheduler:
+    mem_limit: 256m
+    logging: *logging
+  clamav:
+    mem_limit: 3g
+    cpus: 4.0
+    logging: *logging
+    # To use your own clamd.conf, kept outside the clone, uncomment. It replaces the mount from
+    # compose.yaml because the target is the same.
+    # volumes:
+    #   - ${DEPLOY_ROOT:-/srv/0x0-rs}/clamd.conf:/etc/clamav/clamd.conf:ro
+  migrate:
+    logging: *logging
+  policy:
+    logging: *logging
+  media:
+    logging: *logging
+  model:
+    logging: *logging
+  nsfw:
+    logging: *logging
+  frames:
+    logging: *logging
+  previews:
+    logging: *logging
+
+volumes:
+  pgdata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DEPLOY_ROOT:-/srv/0x0-rs}/db
+  appdata:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${DEPLOY_ROOT:-/srv/0x0-rs}/data
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+          gateway: 172.30.99.1
