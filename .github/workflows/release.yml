@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+
+# Two runs for one tag must not both pass the "not published yet" check.
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  images:
+    name: Build and push private GHCR images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repositories need v6.0.3+)
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag, versions, branch, CI result and existing images
+        id: preflight
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "tag $GITHUB_REF_NAME is not v<semver>"
+
+          cargo=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          dashboard=$(jq -r .version dashboard/package.json)
+          [[ $cargo == "$version" ]] || fail "Cargo.toml has version $cargo, the tag says $version"
+          [[ $dashboard == "$version" ]] || fail "dashboard/package.json has version $dashboard, the tag says $version"
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || fail "commit $GITHUB_SHA is not on main"
+
+          passed=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=100" \
+            --jq '.workflow_runs[] | select(.conclusion == "success") | .id')
+          [[ -n $passed ]] || fail "no successful CI run for $GITHUB_SHA; wait until CI passes, then re-run this job"
+
+          repo=${GITHUB_REPOSITORY,,}
+          body=$(mktemp)
+          get() { curl -sS -o "$body" -w '%{http_code}' "$@"; }
+          denied() { jq -e '.errors[0].code | . == "DENIED" or . == "NAME_UNKNOWN"' "$body" >/dev/null 2>&1; }
+
+          # Prove the credentials work, so that a denial below cannot come from a broken token.
+          status=$(get -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "https://ghcr.io/token?service=ghcr.io")
+          [[ $status == 200 ]] || fail "GHCR rejected the workflow token (HTTP $status)"
+
+          # With a working token, "denied" means there is no such package (or none this
+          # repository may write, and then the push fails instead of overwriting).
+          for image in "$repo" "$repo-media" "$repo-nsfw"; do
+            status=$(get -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$image:pull")
+            if [[ $status == 200 ]]; then
+              token=$(jq -er .token "$body")
+              status=$(get -H "Authorization: Bearer $token" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+                "https://ghcr.io/v2/$image/manifests/$version")
+              [[ $status != 200 ]] || fail "ghcr.io/$image:$version already exists; refusing to overwrite"
+              [[ $status == 404 ]] || { [[ $status == 401 || $status == 403 ]] && denied; } \
+                || fail "cannot tell whether ghcr.io/$image:$version exists (HTTP $status)"
+            else
+              { [[ $status == 401 || $status == 403 ]] && denied; } \
+                || fail "cannot tell whether ghcr.io/$image:$version exists (token HTTP $status)"
+            fi
+          done
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # First, because it holds no FFmpeg: the gate below runs before the others exist.
+      - name: Build and push runtime
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+          cache-from: type=gha
+          # A failed cache export must not fail a release whose tag is already pushed.
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      # Remove in v1.0 once packages become public
+      - name: Require that a pull without login is refused
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ steps.preflight.outputs.repo }}
+          VERSION: ${{ steps.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          body=$(mktemp)
+          get() { curl -sS -o "$body" -w '%{http_code}' "$@"; }
+          token_url="https://ghcr.io/token?service=ghcr.io&scope=repository:$REPO:pull"
+          manifest_url="https://ghcr.io/v2/$REPO/manifests/$VERSION"
+          accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+
+          # A wrong name is refused just like a private one: first see the image with a login.
+          status=$(get -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "$token_url")
+          [[ $status == 200 ]] || fail "no pull token with login (HTTP $status)"
+          token=$(jq -er .token "$body")
+          status=$(get -H "Authorization: Bearer $token" -H "$accept" "$manifest_url")
+          [[ $status == 200 ]] || fail "the pushed image is not readable with login (HTTP $status)"
+
+          status=$(get "$token_url")
+          if [[ $status == 200 ]]; then
+            token=$(jq -er .token "$body")
+            status=$(get -H "Authorization: Bearer $token" -H "$accept" "$manifest_url")
+          fi
+          [[ $status == 401 || $status == 403 ]] \
+            || fail "ghcr.io/$REPO:$VERSION must refuse a pull without login, got HTTP $status"
+
+      - name: Build and push media
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: media
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-media:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+          cache-from: type=gha
+
+      - name: Build and push nsfw
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: nsfw
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ steps.preflight.outputs.repo }}-nsfw:${{ steps.preflight.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.preflight.outputs.version }}
+          cache-from: type=gha
