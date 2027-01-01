@@ -6,6 +6,7 @@ set -euo pipefail
 SEMVER='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 # Globals, because the EXIT trap reads them.
 STEP=init VERSION="" OLD="" DUMP="" PARTIAL="" TMP="" FIRST=0 APP_DIR="" DEPLOY_ROOT="" DC="" ENV_SHOWN=""
+CLAMD_SUM="" CLAMD_RESTART=0
 
 die() {
   echo "update: $*" >&2
@@ -27,17 +28,80 @@ env_set_version() (
   mv -- "$new" "$DEPLOY_ROOT/.env"
 )
 
+# Children get no lock descriptor: a detached git maintenance would keep the lock.
+dc() { "$DC" "$@" 9>&-; }
+git() { command git "$@" 9>&-; }
+
+# clamd reads its config only when it starts, and Compose does not notice a changed bind-mounted
+# file. The marker holds the hash clamd was last started with; no marker means restart it.
+clamd_before_up() {
+  local config conf running marker="$DEPLOY_ROOT/.clamd.conf.sha256"
+  config="$(dc config </dev/null)" || return
+  # The file really mounted: compose.server.yaml may replace the clone's.
+  conf="$(awk '$1 == "source:" { src = substr($0, index($0, ": ") + 2) }
+    $1 == "target:" && $2 == "/etc/clamav/clamd.conf" { gsub(/^["\047]|["\047]$/, "", src); print src }' \
+    <<<"$config")"
+  [[ -f $conf ]] || return 0
+  CLAMD_SUM="$(sha256sum <"$conf")"
+  [[ ! -f $marker || $(<"$marker") != "$CLAMD_SUM" ]] || return 0
+  running="$(dc ps -q --status running clamav </dev/null)" || running=unknown # restart if unsure
+  [[ -z $running ]] || CLAMD_RESTART=1
+  # Gone until the restart succeeds, so that a failed or different run cannot leave it stale.
+  rm -f -- "$marker"
+}
+
+clamd_after_up() {
+  [[ -n $CLAMD_SUM ]] || return 0
+  ((!CLAMD_RESTART)) || dc restart clamav </dev/null || return
+  echo "$CLAMD_SUM" >"$DEPLOY_ROOT/.clamd.conf.sha256"
+}
+
 psql_q() {
-  "$DC" exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d fhost -At -c "$1" </dev/null
+  dc exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d fhost -At -c "$1" </dev/null
 }
 
-hash_of() {
-  [[ ! -f $1 ]] || sha256sum <"$1"
-}
-
-pause_or_give_up() { # deadline, message
+pause_or_give_up() { # deadline, message, [seconds between tries]
   ((SECONDS < $1)) || die "$2"
-  sleep "${ZERO_POLL_INTERVAL:-2}"
+  sleep "${3:-${ZERO_POLL_INTERVAL:-2}}"
+}
+
+migrations_of() { # version: its migration numbers, from the tag
+  git -C "$APP_DIR" ls-tree -r --name-only "refs/tags/v$1" -- migrations/ |
+    sed -n 's|^migrations/0*\([0-9]\{1,\}\)_.*\.sql$|\1|p' | sort -u
+}
+
+dump_label() { # fhost-<version>-<time>.dump: the version, which may itself contain hyphens
+  local name="${1##*/fhost-}"
+  printf '%s\n' "${name%-*.dump}"
+}
+
+other_dump() { # the newest dump taken while another version than the new one was set
+  local file
+  while IFS= read -r file; do
+    if [[ $(dump_label "$file") != "$VERSION" ]]; then
+      printf '%s\n' "$file"
+      return 0
+    fi
+  done < <(ls -1t -- "$DEPLOY_ROOT"/dumps/fhost-*.dump 2>/dev/null)
+}
+
+# .env no longer says what ran before (a retry, or no version set): the dumps still do.
+advise_from_dumps() {
+  local dump prev=""
+  dump="$(other_dump)"
+  [[ -z $dump ]] || prev="$(dump_label "$dump")"
+  if [[ ! $prev =~ $SEMVER ]]; then
+    echo "There is no earlier version on record to return to."
+    echo "Earlier dumps are in $DEPLOY_ROOT/dumps; see $ENV_SHOWN$APP_DIR/packaging/deploy/restore."
+    [[ -z $dump ]] || echo "The newest one from before this version: $dump"
+  elif [[ -n $(comm -13 <(migrations_of "$prev" 2>/dev/null) <(migrations_of "$VERSION")) ]]; then
+    echo "v$VERSION may have migrated the database. To go back to v$prev (loses everything since that dump):"
+    echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/restore $(printf %q "$dump") $prev"
+  else
+    echo "v$VERSION has the same database schema as v$prev. To go back:"
+    echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/update $prev"
+    echo "The last dump from another version is $dump."
+  fi
 }
 
 finish() {
@@ -54,6 +118,9 @@ finish() {
       stopped | dumped)
         if ((FIRST)); then
           echo "Nothing was running before. Fix the problem and run update again."
+        elif [[ $OLD == "$VERSION" ]]; then # a retry: .env already names the new version
+          echo "app, worker and scheduler are stopped. Start v$VERSION again: $ENV_SHOWN$DC up -d"
+          advise_from_dumps
         else
           echo "app, worker and scheduler are stopped. Start the old version again:"
           echo "  $ENV_SHOWN$DC up -d"
@@ -63,8 +130,8 @@ finish() {
         if ((FIRST)); then
           echo "First start: check '$ENV_SHOWN$DC logs'. To stop everything: $ENV_SHOWN$DC down"
         elif [[ -z $OLD || $OLD == "$VERSION" ]]; then
-          echo "Check '$ENV_SHOWN$DC logs'. There is no earlier version on record to return to."
-          echo "Earlier dumps are in $DEPLOY_ROOT/dumps; see $ENV_SHOWN$APP_DIR/packaging/deploy/restore."
+          echo "Check '$ENV_SHOWN$DC logs'."
+          advise_from_dumps
         elif [[ $STEP == started_new_schema ]]; then
           echo "v$VERSION may have migrated the database. To go back (loses what happened since the dump):"
           echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/restore $(printf %q "$DUMP") $OLD"
@@ -72,6 +139,11 @@ finish() {
           echo "The database schema is unchanged. To go back:"
           echo "  $ENV_SHOWN$APP_DIR/packaging/deploy/update $OLD"
         fi
+        ;;
+      serving)
+        echo "v$VERSION is installed and the server here answers; only a last check did not finish."
+        echo "Do not roll back for this."
+        [[ -z $DUMP ]] || echo "Dump of the database before: $DUMP"
         ;;
     esac
   } >&2
@@ -81,26 +153,39 @@ smoke_test() {
   local admin="" public code="" url path origin host deadline
 
   deadline=$((SECONDS + ${ZERO_READYZ_TIMEOUT:-180}))
-  until admin="$("$DC" port app 8082 </dev/null 2>/dev/null)" &&
-    curl -fsS --max-time 5 -o /dev/null "http://$admin/readyz" 2>/dev/null; do
+  until admin="$(dc port app 8082 </dev/null 2>/dev/null)" &&
+    curl --disable --noproxy '*' -fsS --max-time 5 -o /dev/null "http://$admin/readyz" 2>/dev/null; do
     pause_or_give_up "$deadline" "not ready in time; see: $ENV_SHOWN$DC logs migrate app"
   done
 
   # The address Docker really published, whether it came from .env or compose.server.yaml.
-  public="$("$DC" port app 8080 </dev/null)"
+  public="$(dc port app 8080 </dev/null)"
+  # Uploads answer 503 until ClamAV has loaded its signatures, and every try counts against the
+  # hourly upload limit: wait for clamd first, then try rarely.
+  local clamav
+  clamav="$(dc ps -q --status running clamav </dev/null)" || clamav="" # no such service
+  if [[ -n $clamav ]]; then
+    deadline=$((SECONDS + ${ZERO_SMOKE_TIMEOUT:-300}))
+    until dc exec -T clamav clamdscan --ping 1 </dev/null >/dev/null 2>&1; do
+      pause_or_give_up "$deadline" "ClamAV does not answer; see: $ENV_SHOWN$DC logs clamav"
+    done
+  fi
   printf '0x0.rs deploy probe\n' >"$TMP/probe"
   deadline=$((SECONDS + ${ZERO_SMOKE_TIMEOUT:-300}))
-  # Uploads answer 503 while ClamAV loads its signatures.
-  until code="$(curl -fsS --max-time 60 -o "$TMP/answer" -w '%{http_code}' \
+  until code="$(curl --disable --noproxy '*' -fsS --max-time 60 -o "$TMP/answer" -w '%{http_code}' \
     -F "file=@$TMP/probe;filename=deploy-probe.txt" "http://$public/" 2>"$TMP/curl.err")"; do
+    if [[ $code == 429 ]]; then
+      STEP=serving
+      die "upload rate limit reached; verify manually once the window resets"
+    fi
     [[ $code == 000 || $code == 503 ]] || die "test upload refused: $(<"$TMP/curl.err")"
-    pause_or_give_up "$deadline" "test upload still failing: $(<"$TMP/curl.err")"
+    pause_or_give_up "$deadline" "test upload still failing: $(<"$TMP/curl.err")" "${ZERO_UPLOAD_POLL_INTERVAL:-10}"
   done
 
   url="$(head -n 1 "$TMP/answer" | tr -d '\r')"
   [[ $url =~ ^https?://[^/]+(/[^/?#[:space:]]+)$ ]] || die "unexpected upload answer: $url"
   path="${BASH_REMATCH[1]}"
-  curl -fsS --max-time 60 -o "$TMP/download" "http://$public$path" || die "test download failed"
+  curl --disable --noproxy '*' -fsS --max-time 60 -o "$TMP/download" "http://$public$path" || die "test download failed"
   cmp -s "$TMP/probe" "$TMP/download" || die "test download differs from what was uploaded"
 
   origin="$(env_get PUBLIC_ORIGIN)"
@@ -110,8 +195,10 @@ smoke_test() {
     "" | localhost | 127.* | \[*) return 0 ;;
   esac
   getent ahosts "$host" >/dev/null || return 0
-  curl -fsS --max-time 30 -o /dev/null "${origin%/}/" ||
-    die "the server works locally, but $origin does not answer: check DNS, certificate and reverse proxy first"
+  if ! curl -fsS --max-time 30 -o /dev/null "${origin%/}/"; then
+    STEP=serving
+    die "the local server is up and working, but $origin does not answer: check DNS, certificate and reverse proxy"
+  fi
 }
 
 main() {
@@ -137,7 +224,9 @@ main() {
   trap finish EXIT
 
   # 1. The tag and the machine.
-  git -C "$APP_DIR" fetch --tags origin
+  # Going back must work offline; a tag that is not here is still refused below.
+  git -C "$APP_DIR" fetch --tags origin ||
+    echo "update: warning: could not fetch tags; using those already in $APP_DIR" >&2
   local dirty free
   dirty="$(git -C "$APP_DIR" status --porcelain)"
   [[ -z $dirty ]] || die "$APP_DIR has local changes:"$'\n'"$dirty"
@@ -153,12 +242,11 @@ main() {
   [[ $OLD =~ $SEMVER ]] || OLD=""
   export ZERO_VERSION="${OLD:-$VERSION}" # compose needs one for every command
   # A stopped database is started, so that it is never migrated without a check and a dump.
-  "$DC" up -d --no-recreate --wait db </dev/null
+  dc up -d --no-recreate --wait db </dev/null
 
   local has_schema target applied missing adds=0
   has_schema="$(psql_q "SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")"
-  target="$(git -C "$APP_DIR" ls-tree -r --name-only "refs/tags/v$VERSION" -- migrations/ |
-    sed -n 's|^migrations/0*\([0-9]\{1,\}\)_.*\.sql$|\1|p' | sort -u)"
+  target="$(migrations_of "$VERSION")"
   [[ -n $target ]] || die "v$VERSION has no migrations"
   case $has_schema in
     f) FIRST=1 ;;
@@ -176,11 +264,11 @@ main() {
   STEP=pull
   TMP="$(mktemp -d)"
   git -C "$APP_DIR" archive "refs/tags/v$VERSION" | tar -x -C "$TMP"
-  ZERO_APP_DIR="$TMP" ZERO_VERSION="$VERSION" "$DC" pull </dev/null
+  ZERO_APP_DIR="$TMP" ZERO_VERSION="$VERSION" dc pull --policy missing </dev/null
 
   # 4. Running uploads get their stop grace period.
   STEP=stopped
-  "$DC" stop app worker scheduler </dev/null
+  dc stop app worker scheduler </dev/null
 
   # 5. Dump and check.
   if ((!FIRST)); then
@@ -194,28 +282,29 @@ main() {
     PARTIAL="$dump.partial"
     (
       umask 077
-      "$DC" exec -T db pg_dump -U fhost -Fc fhost </dev/null >"$PARTIAL"
+      dc exec -T db pg_dump -U fhost -Fc fhost </dev/null >"$PARTIAL"
     )
-    "$DC" exec -T db pg_restore --list <"$PARTIAL" >/dev/null
+    dc exec -T db pg_restore --list <"$PARTIAL" >/dev/null
     mv -- "$PARTIAL" "$dump"
     DUMP="$dump"
-    # Newest five by time: the version in the name does not sort.
-    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | tail -n +6 | xargs -r -d '\n' rm --
+    # Newest five by time (the version in the name does not sort), and always the last one from
+    # another version: retries must not push the dump from before the upgrade out.
+    local keep
+    keep="$(other_dump)"
+    ls -1t -- "$DEPLOY_ROOT"/dumps/*.dump | tail -n +6 | { grep -vxF -- "$keep" || true; } |
+      xargs -r -d '\n' rm --
     STEP=dumped
   fi
 
   # 6. Switch.
-  local conf="$APP_DIR/packaging/clamav/clamd.conf" conf_before conf_after
-  conf_before="$(hash_of "$conf")"
   STEP=started_same_schema
   git -C "$APP_DIR" checkout --quiet --detach "refs/tags/v$VERSION"
   env_set_version "$VERSION"
   export ZERO_VERSION="$VERSION"
   ((!adds)) || STEP=started_new_schema
-  "$DC" up -d </dev/null
-  conf_after="$(hash_of "$conf")"
-  # Compose does not notice a changed bind-mounted file.
-  [[ $conf_before == "$conf_after" ]] || "$DC" restart clamav </dev/null
+  clamd_before_up
+  dc up -d </dev/null
+  clamd_after_up
 
   # 7. Does it serve?
   smoke_test

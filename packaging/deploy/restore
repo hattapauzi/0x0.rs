@@ -7,7 +7,8 @@ SEMVER='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 # Everything but worker and scheduler.
 CLOSED_SERVICES=(db migrate policy clamav media model nsfw frames previews app)
 # Globals, because the EXIT trap reads them.
-STEP=init VERSION="" BEFORE_DB="" TMP="" APP_DIR="" DEPLOY_ROOT="" DC="" ENV_SHOWN=""
+STEP=init VERSION="" BEFORE_DB="" COMPARE_DB="" TMP="" APP_DIR="" DEPLOY_ROOT="" DC="" ENV_SHOWN=""
+CLAMD_SUM="" CLAMD_RESTART=0
 
 die() {
   echo "restore: $*" >&2
@@ -29,14 +30,38 @@ env_set_version() (
   mv -- "$new" "$DEPLOY_ROOT/.env"
 )
 
+# Children get no lock descriptor: a detached git maintenance would keep the lock.
+dc() { "$DC" "$@" 9>&-; }
+git() { command git "$@" 9>&-; }
+
+# clamd reads its config only when it starts, and Compose does not notice a changed bind-mounted
+# file. The marker holds the hash clamd was last started with; no marker means restart it.
+clamd_before_up() {
+  local config conf running marker="$DEPLOY_ROOT/.clamd.conf.sha256"
+  config="$(dc config </dev/null)" || return
+  # The file really mounted: compose.server.yaml may replace the clone's.
+  conf="$(awk '$1 == "source:" { src = substr($0, index($0, ": ") + 2) }
+    $1 == "target:" && $2 == "/etc/clamav/clamd.conf" { gsub(/^["\047]|["\047]$/, "", src); print src }' \
+    <<<"$config")"
+  [[ -f $conf ]] || return 0
+  CLAMD_SUM="$(sha256sum <"$conf")"
+  [[ ! -f $marker || $(<"$marker") != "$CLAMD_SUM" ]] || return 0
+  running="$(dc ps -q --status running clamav </dev/null)" || running=unknown # restart if unsure
+  [[ -z $running ]] || CLAMD_RESTART=1
+  # Gone until the restart succeeds, so that a failed or different run cannot leave it stale.
+  rm -f -- "$marker"
+}
+
+clamd_after_up() {
+  [[ -n $CLAMD_SUM ]] || return 0
+  ((!CLAMD_RESTART)) || dc restart clamav </dev/null || return
+  echo "$CLAMD_SUM" >"$DEPLOY_ROOT/.clamd.conf.sha256"
+}
+
 sql() { # database, psql arguments
   local db="$1"
   shift
-  "$DC" exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d "$db" -At -F $'\t' "$@" </dev/null
-}
-
-hash_of() {
-  [[ ! -f $1 ]] || sha256sum <"$1"
+  dc exec -T db psql -X -v ON_ERROR_STOP=1 -U fhost -d "$db" -At -F $'\t' "$@" </dev/null
 }
 
 closed_up() {
@@ -76,6 +101,7 @@ finish() {
         echo "The database is restored, but the switch to v$VERSION is not finished."
         echo "Do NOT run 'dc up -d': the newer version would migrate the restored database again."
         echo "The database from before is '$BEFORE_DB'. Finish by hand:"
+        [[ $COMPARE_DB == "$BEFORE_DB" ]] || echo "(the moderation to repeat is in '$COMPARE_DB')"
         echo "  git -C $APP_DIR checkout --detach refs/tags/v$VERSION"
         echo "  set ZERO_VERSION=$VERSION in $DEPLOY_ROOT/.env"
         echo "  $(closed_up)"
@@ -83,7 +109,7 @@ finish() {
       switched)
         echo "The database is restored and v$VERSION is set, but the last steps failed, so the"
         echo "comparison above may be missing or incomplete. Keep the site closed: do not run"
-        echo "'dc up -d' until you have compared '$BEFORE_DB' with 'fhost'. To start it closed:"
+        echo "'dc up -d' until you have compared '$COMPARE_DB' with 'fhost'. To start it closed:"
         echo "  $(closed_up)"
         ;;
     esac
@@ -111,6 +137,41 @@ not_in() { # known, candidates, [line]
     !(key in seen)' "$1" "$2"
 }
 
+# Rows on stdin end in a digest, which the staff tools cannot look up: give the subject ID and
+# links they can, as the restored database has them. Removing a link takes the link's own subject
+# ID (those rows have "link" as third column and the link as fifth).
+annotate() {
+  awk -F'\t' -v OFS='\t' '
+    FILENAME == ARGV[1] { restored[$1]; subject[$1] = $2; links[$1] = $3; next }
+    FILENAME == ARGV[2] { old[$1] = $2; next }
+    FILENAME == ARGV[3] { link[$1] = $2; next }
+    $0 == "" { next }
+    {
+      d = $NF
+      l = links[d] != "" ? links[d] : old[d]
+      if (l == "") l = "none"
+      if ($3 == "link")
+        $NF = $5 in link ? "subject=" link[$5] : "[link not in restored db — cannot remove; watch for reupload]"
+      else if (d in restored)
+        $NF = "subject=" (subject[d] != "" ? subject[d] : "unknown") OFS "links=" l
+      else
+        $NF = "[not in restored db — cannot pre-ban; watch for reupload]" OFS "links before=" l OFS "sha256=" d
+      print
+    }' "$TMP/after.map" "$TMP/before.map" "$TMP/after.links" -
+}
+
+# ports entries of app in a rendered config that are not on 127.0.0.1; without a host_ip an entry
+# listens everywhere. "?" when app is not found, so that a new output format fails closed.
+open_ports() {
+  awk '
+    /^[^ ]/ { top = $1 }
+    /^  [^ ]/ { app = (top == "services:" && $1 == "app:"); found += app; ports = 0 }
+    app && /^    [^ ]/ { ports = ($1 == "ports:") }
+    app && ports && /^      - / { entries++ }
+    app && ports && /^ +(- )?host_ip: 127\.0\.0\.1$/ { loopback++ }
+    END { if (!found) print "?"; else if (entries != loopback) print entries - loopback }'
+}
+
 section() { # title, rows
   printf '\n== %s ==\n' "$1"
   printf '%s\n' "${2:-(none)}"
@@ -120,47 +181,69 @@ compare() {
   local db side rows
   for side in before after; do
     db=fhost
-    [[ $side == after ]] || db="$BEFORE_DB"
+    [[ $side == after ]] || db="$COMPARE_DB"
     collect "$db" "$TMP/$side.active" restrictions id "
-      SELECT id, source, scope, kind, coalesce(link_id || extension, encode(digest, 'hex')), reason, created_at
+      SELECT id, source, scope, kind, coalesce(link_id || extension, '-'), reason, created_at,
+        encode(digest, 'hex')
       FROM fhost.restrictions WHERE lifted_at IS NULL ORDER BY created_at, id"
     collect "$db" "$TMP/$side.bans" network_bans id "
       SELECT id, network, reason, created_at, coalesce(expires_at::text, 'permanent')
       FROM fhost.network_bans WHERE expires_at IS NULL OR expires_at > now() ORDER BY created_at, id"
     collect "$db" "$TMP/$side.holds" generations hold_until "
       SELECT encode(g.digest, 'hex') || ' ' || g.generation, extract(epoch FROM g.hold_until), g.hold_until,
-        (SELECT string_agg(l.id || l.extension, ' ') FROM fhost.links l WHERE l.digest = g.digest)
+        encode(g.digest, 'hex')
       FROM fhost.generations g WHERE g.hold_until > now() ORDER BY g.hold_until"
     collect "$db" "$TMP/$side.purges" purges id "
-      SELECT id, encode(digest, 'hex'), initiated_at, coalesce(completed_at::text, 'pending')
+      SELECT id, initiated_at, coalesce(completed_at::text, 'pending'), encode(digest, 'hex')
       FROM fhost.purges ORDER BY initiated_at, id"
     collect "$db" "$TMP/$side.purged" links purged "
       SELECT id || extension, encode(digest, 'hex') FROM fhost.links WHERE purged ORDER BY 1"
   done
-  collect "$BEFORE_DB" "$TMP/before.lifted" restrictions id "
+  # to_jsonb: a dump from before subject IDs existed still shows which digests it has.
+  collect fhost "$TMP/after.map" payloads digest "
+    SELECT encode(p.digest, 'hex'), to_jsonb(p) ->> 'subject_id',
+      (SELECT string_agg(l.id || l.extension, ' ' ORDER BY l.id) FROM fhost.links l WHERE l.digest = p.digest)
+    FROM fhost.payloads p"
+  collect fhost "$TMP/after.links" links id "
+    SELECT id || extension, to_jsonb(l) ->> 'subject_id' FROM fhost.links l"
+  collect "$COMPARE_DB" "$TMP/before.map" links digest "
+    SELECT encode(digest, 'hex'), string_agg(id || extension, ' ' ORDER BY id) FROM fhost.links GROUP BY digest"
+  collect "$COMPARE_DB" "$TMP/before.lifted" restrictions id "
     SELECT id FROM fhost.restrictions WHERE lifted_at IS NOT NULL"
 
   echo
   echo "What was recorded after the dump and is not in the restored database:"
-  rows="$(not_in "$TMP/after.active" "$TMP/before.active")"
-  section "Blocks to repeat (id, source, scope, kind, link or digest, reason, created)" "$rows"
-  rows="$(awk -F'\t' 'FILENAME == ARGV[1] { lifted[$1]; next } $1 in lifted' "$TMP/before.lifted" "$TMP/after.active")"
+  rows="$(not_in "$TMP/after.active" "$TMP/before.active" | annotate)"
+  section "Blocks to repeat (id, source, scope, kind, link, reason, created, what to act on)" "$rows"
+  rows="$(awk -F'\t' 'FILENAME == ARGV[1] { lifted[$1]; next } $1 in lifted' "$TMP/before.lifted" "$TMP/after.active" | annotate)"
   section "Blocks lifted since the dump, active again (same columns)" "$rows"
   rows="$(not_in "$TMP/after.bans" "$TMP/before.bans" line)"
   section "Network bans to repeat (id, network, reason, created, expires)" "$rows"
   rows="$(not_in "$TMP/before.bans" "$TMP/after.bans")"
   section "Network bans removed since the dump, active again (same columns)" "$rows"
   rows="$(awk -F'\t' 'FILENAME == ARGV[1] { held[$1] = $2; next }
-    !($1 in held) || held[$1] + 0 < $2 + 0 { print $1 "\t" $3 "\t" $4 }' "$TMP/after.holds" "$TMP/before.holds")"
-  section "Holds to repeat (digest generation, hold until, links)" "$rows"
-  rows="$(not_in "$TMP/after.purges" "$TMP/before.purges")"
-  section "Purges to repeat (id, digest, initiated, completed)" "$rows"
-  rows="$(not_in "$TMP/after.purged" "$TMP/before.purged")"
-  section "Purged links that the restored database still treats as live (link, digest)" "$rows"
+    !($1 in held) || held[$1] + 0 < $2 + 0 { print $3 "\t" $4 }' "$TMP/after.holds" "$TMP/before.holds" | annotate)"
+  section "Holds to repeat (hold until, what to act on)" "$rows"
+  rows="$(not_in "$TMP/after.purges" "$TMP/before.purges" | annotate)"
+  section "Purges to repeat (id, initiated, completed, what to act on)" "$rows"
+  rows="$(not_in "$TMP/after.purged" "$TMP/before.purged" | annotate)"
+  section "Purged links that the restored database still treats as live (link, what to act on)" "$rows"
 }
 
 main() {
-  [[ $# == 2 ]] || die "usage: restore <dump> <version>   (for example: restore dumps/fhost-….dump 0.9.0)"
+  local against="" args=()
+  while (($#)); do
+    if [[ $1 == --compare-against && $# -gt 1 ]]; then
+      against="$2"
+      shift 2
+    else
+      args+=("$1")
+      shift
+    fi
+  done
+  set -- "${args[@]}"
+  [[ $# == 2 ]] || die "usage: restore [--compare-against <fhost_before_…>] <dump> <version>" \
+    "  (for example: restore dumps/fhost-….dump 0.9.0)"
   local dump="$1"
   VERSION="$2"
   [[ $VERSION != v* ]] || die "give the version without the leading v: ${VERSION#v}"
@@ -192,12 +275,30 @@ main() {
   current="$(env_get ZERO_VERSION)"
   [[ $current =~ $SEMVER ]] || current="$VERSION"
   export ZERO_VERSION="$current" # compose needs one for every command
-  "$DC" up -d --no-recreate --wait db </dev/null
-  "$DC" exec -T db pg_restore --list <"$dump" >/dev/null || die "$dump is not a readable dump"
+  dc up -d --no-recreate --wait db </dev/null
+  # After an earlier restore, the records made before it are in that fhost_before_ database, not in
+  # the current one: comparing with the current one would wrongly report nothing.
+  local earlier
+  earlier="$(sql postgres -c "SELECT datname FROM pg_database WHERE starts_with(datname, 'fhost_before_') ORDER BY datname")"
+  if [[ -n $against ]]; then
+    grep -qxF -- "$against" <<<"$earlier" || die "there is no database '$against' to compare against"
+  elif [[ -n $earlier ]]; then
+    die "a database from an earlier restore still exists:"$'\n'"$earlier"$'\n'"Nothing was changed." \
+      "If it is an old leftover, check and drop it, then run restore again. If you are redoing that" \
+      "restore and it holds the real records, compare against it:"$'\n'"  $ENV_SHOWN$APP_DIR/packaging/deploy/restore" \
+      "--compare-against ${earlier%%$'\n'*} $(printf %q "$dump") $VERSION"
+  fi
+  dc exec -T db pg_restore --list <"$dump" >/dev/null || die "$dump is not a readable dump"
   TMP="$(mktemp -d)"
   mkdir "$TMP/app"
   git -C "$APP_DIR" archive "refs/tags/v$VERSION" | tar -x -C "$TMP/app"
-  ZERO_APP_DIR="$TMP/app" ZERO_VERSION="$VERSION" "$DC" pull </dev/null
+  ZERO_APP_DIR="$TMP/app" ZERO_VERSION="$VERSION" dc pull --policy missing </dev/null
+  # Checked before anything is swapped. Never print the config: it can hold tokens.
+  local config open
+  config="$(PUBLIC_LISTEN=127.0.0.1 ZERO_APP_DIR="$TMP/app" ZERO_VERSION="$VERSION" dc config </dev/null)"
+  open="$(open_ports <<<"$config")"
+  [[ -z $open ]] || die "app would be published beyond 127.0.0.1. compose.server.yaml must use \${PUBLIC_LISTEN}" \
+    "for every such port. Nothing was changed."
 
   local answer=""
   echo
@@ -209,11 +310,12 @@ main() {
 
   # 2.
   STEP=stopped
-  "$DC" stop app worker scheduler </dev/null
+  dc stop app worker scheduler </dev/null
 
   # 3. Rename, then restore into an empty database in one transaction.
-  "$DC" up -d --no-recreate --wait db </dev/null
+  dc up -d --no-recreate --wait db </dev/null
   BEFORE_DB="fhost_before_$(date -u +%Y%m%d%H%M%S)"
+  COMPARE_DB="${against:-$BEFORE_DB}"
   # roll_back() trusts this name to mean "the original", so it must not exist yet.
   local taken
   taken="$(sql postgres -c "SELECT 1 FROM pg_database WHERE datname = '$BEFORE_DB'")"
@@ -223,13 +325,11 @@ main() {
     -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'fhost' AND pid <> pg_backend_pid()" \
     -c "ALTER DATABASE fhost RENAME TO \"$BEFORE_DB\"" >/dev/null
   sql postgres -c "CREATE DATABASE fhost OWNER fhost" >/dev/null
-  "$DC" exec -T db pg_restore --single-transaction --exit-on-error --no-owner --role=fhost -U fhost -d fhost <"$dump" ||
+  dc exec -T db pg_restore --single-transaction --exit-on-error --no-owner --role=fhost -U fhost -d fhost <"$dump" ||
     die "the dump could not be restored"
   STEP=restored
 
   # 4. Both, or the newer version would apply its migration again.
-  local conf="$APP_DIR/packaging/clamav/clamd.conf" conf_before conf_after
-  conf_before="$(hash_of "$conf")"
   git -C "$APP_DIR" checkout --quiet --detach "refs/tags/v$VERSION"
   env_set_version "$VERSION"
   export ZERO_VERSION="$VERSION"
@@ -237,19 +337,22 @@ main() {
 
   # 5. Staff can sign in; visitors cannot reach it. A failure here still gets the comparison.
   local up_ok=1 published exposed=""
-  PUBLIC_LISTEN=127.0.0.1 "$DC" up -d "${CLOSED_SERVICES[@]}" </dev/null || up_ok=0
+  clamd_before_up || up_ok=0
+  PUBLIC_LISTEN=127.0.0.1 dc up -d "${CLOSED_SERVICES[@]}" </dev/null || up_ok=0
   # An error here means app is not running, so nothing is published.
-  published="$("$DC" port app 8080 </dev/null 2>/dev/null)" || published=""
+  published="$(dc port app 8080 </dev/null 2>/dev/null)" || published=""
   if [[ $published == *:[1-9]* && $published != 127.0.0.1:* ]]; then
-    "$DC" stop app </dev/null
+    dc stop app </dev/null
     exposed="$published"
   fi
-  conf_after="$(hash_of "$conf")"
-  [[ $conf_before == "$conf_after" ]] || "$DC" restart clamav </dev/null || up_ok=0
+  # Even after a failed up: the command printed for recovery does not restart a running clamd.
+  clamd_after_up || up_ok=0
 
   # 6.
-  "$DC" up -d --no-recreate --wait db </dev/null
+  dc up -d --no-recreate --wait db </dev/null
   compare
+  [[ $COMPARE_DB == "$BEFORE_DB" ]] || printf '\n%s\n' \
+    "Compared with $COMPARE_DB. Moderation done since that earlier restore is in $BEFORE_DB and is NOT listed."
 
   # 7.
   [[ -z $exposed ]] ||
@@ -261,6 +364,7 @@ main() {
 restore: v$VERSION is running on the restored database. The public port is on 127.0.0.1 only.
 Next:
   1. Repeat what is listed above with the staff tools (the staff address works as usual).
+     Re-check staff accounts and API tokens: any disabled or revoked since the dump work again.
   2. Open the site and start worker and scheduler:  $ENV_SHOWN$DC up -d
   3. When you no longer need the old database:
      $ENV_SHOWN$DC exec db psql -U fhost -d postgres -c 'DROP DATABASE "$BEFORE_DB"'
