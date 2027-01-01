@@ -143,6 +143,34 @@ docker compose exec worker 0x0 policy status
 
 `POSTGRES_PASSWORD_FILE` only initializes a fresh `pgdata` volume on first boot. To rotate credentials later without deleting `pgdata`, open an interactive `psql` session (`docker compose exec db psql -U fhost -d fhost`), run `\password fhost`, update both `db_password` (raw password) and `database_url` (percent-encoded if needed), and run `docker compose up -d --force-recreate app worker scheduler`.
 
+### Deploying prebuilt images
+
+`packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are currently private, so `docker login ghcr.io` first.
+
+| File | Purpose |
+| --- | --- |
+| `compose.images.yaml` | Replaces every `build:` with the image of `ZERO_VERSION`. |
+| `compose.server.example.yaml` | Copy to `<deploy root>/compose.server.yaml` and adjust. Its comments list the `.env` settings, for example `PUBLIC_ORIGIN=https://files.example.com` and `PUBLIC_LISTEN=192.0.2.10`. |
+| `dc` | `docker compose` with the right files and `.env`. Always run Compose through it. |
+| `update <version>` | Dumps the database, switches to the released tag and tests it. If it fails, it prints how to go back. |
+| `restore <dump> <version>` | Restores a dump with the public port closed, and lists the moderation done since. |
+| `pull-backup --host ops@files.example.com` | Run on another computer: copies a fresh dump, the settings, secrets and `data/`, and keeps the newest three. The copy holds secrets. |
+
+`pull-backup` needs an image with `rsync` on the server. Build it there once:
+
+```bash
+printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y rsync\n' |
+  docker build -t 0x0-backup-rsync:local -
+```
+
+A backup on the other computer is private to your user there. After copying it back to a server, keep `secrets/` itself at `0700` and set, in the deploy root:
+
+```bash
+chmod 0644 secrets/*
+[ ! -f clamd.conf ] || chmod 0644 clamd.conf
+sudo chown -R 10001:10001 data/
+```
+
 ## Malware scanning
 
 No file gets a link before ClamAV has checked it. A detection answers `451` and the content is [blocked](#blocked-malware). If the scanner cannot vouch for a file (it is down, or its signatures are older than 48 hours), the upload answers `503`; try again later. Downloads never need the scanner.
