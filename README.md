@@ -145,7 +145,7 @@ docker compose exec worker 0x0 policy status
 
 ### Deploying prebuilt images
 
-`packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are currently private, so `docker login ghcr.io` first.
+`packaging/deploy/` runs a server on released images instead of building them. The server keeps a clone of this repository in `<deploy root>/app`; its settings, secrets, database and files sit beside it in `<deploy root>`, outside the clone. This needs Docker Compose 2.24.4 or later (for `!reset` and `!override`). The images on `ghcr.io` are currently private, so run `docker login ghcr.io` first with a classic token that has `read:packages`.
 
 | File | Purpose |
 | --- | --- |
@@ -163,7 +163,7 @@ printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y rsyn
   docker build -t 0x0-backup-rsync:local -
 ```
 
-A backup on the other computer is private to your user there. After copying it back to a server, keep `secrets/` itself at `0700` and set, in the deploy root:
+A backup on the other computer is private to your user there. To recover on a new server, clone this repository into `<deploy root>/app`, create `<deploy root>/db`, copy the backup's files into `<deploy root>`, keep `secrets/` itself at `0700`, set permissions in `<deploy root>`, and then run `app/packaging/deploy/restore <dump> <version>`:
 
 ```bash
 chmod 0644 secrets/*
