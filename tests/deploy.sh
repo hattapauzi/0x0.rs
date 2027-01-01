@@ -62,12 +62,12 @@ count() { grep -cE -- "$1" "$SHIM/log" || true; }
 
 # ---- static checks ----
 t "bash -n on the deploy scripts and this test"
-for file in "$repo"/packaging/deploy/{dc,update,restore,pull-backup,collect-debian-sources.sh} "$repo/tests/deploy.sh"; do
+for file in "$repo"/packaging/deploy/{dc,update,restore,pull-backup,collect-debian-sources.sh,bump-version,release-tags.sh} "$repo/tests/deploy.sh"; do
   ok bash -n "$file"
   [[ -x $file ]] || fail "$file is not executable"
 done
 
-t "release workflow: run blocks parse, no latest tag"
+t "release workflow: run blocks parse, no unconditional latest tag"
 ok python3 -I - "$repo/.github/workflows/release.yml" <<'PY'
 import re, subprocess, sys, textwrap
 text = open(sys.argv[1]).read()
@@ -93,10 +93,14 @@ ok python3 -I - "$repo/.github/workflows/release.yml" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
 order = [text.index(s) for s in ("target: runtime", "target: media", "target: nsfw",
-         "collect-debian-sources.sh --version", "gh release create", "docker/login-action", "docker push")]
+         "collect-debian-sources.sh --version", "gh release create", "docker/login-action", "docker push",
+         "git fetch --no-tags --force origin '+refs/tags/v*", "tags=$(packaging/deploy/release-tags.sh", "docker tag")]
 assert order == sorted(order), order
 assert text.count("load: true") == text.count("push: false") == 3 and "push: true" not in text
 assert "visibility-check" not in text
+# The notes: generated before the release, and written after the source notice.
+notes = [text.index(s) for s in ("releases/generate-notes", "corresponding source\n", '"$changelog" >>', "gh release create")]
+assert notes == sorted(notes), notes
 PY
 
 t "privacy: only loopback and documentation addresses, only example and public hosts"
@@ -120,6 +124,162 @@ for path in sys.argv[1:]:
 print("\n".join(bad))
 sys.exit(bool(bad))
 PY
+
+# ---- release-tags.sh ----
+tags_are() { # version, expected tags, existing v* tags
+  local version="$1" expected="$2"
+  shift 2
+  ok "$repo/packaging/deploy/release-tags.sh" --stdin "$version" <<<"$(printf '%s\n' "$@")"
+  [[ ${out//$'\n'/ } == "$expected" ]] || fail "$version: expected '$expected'"
+}
+
+t "release tags: 0.y.z and pre-releases get only the exact tag"
+tags_are 0.9.2 "0.9.2" v0.9.1 v0.9.2
+tags_are 1.0.0-rc.1 "1.0.0-rc.1" v0.9.2
+tags_are 1.2.0-0.x-y.7 "1.2.0-0.x-y.7" v1.1.0
+
+t "release tags: a stable release moves X.Y, X and latest"
+tags_are 1.0.0 "1.0.0 1.0 1 latest"
+tags_are 1.0.0 "1.0.0 1.0 1 latest" v0.9.2 v1.0.0-rc.1 v1.0.0
+tags_are 1.1.0 "1.1.0 1.1 1 latest" v1.0.0 v1.0.1 v1.1.0
+tags_are 1.10.0 "1.10.0 1.10 1 latest" v1.9.0 v1.1.5
+tags_are 2.0.0 "2.0.0 2.0 2 latest" v1.0.0 v1.10.3
+
+t "release tags: an older release does not take a tag from a newer one"
+tags_are 1.0.2 "1.0.2 1.0" v1.0.0 v1.0.1 v1.1.0
+tags_are 1.0.0 "1.0.0" v1.0.2
+tags_are 1.9.0 "1.9.0 1.9" v1.10.0
+tags_are 1.2.0 "1.2.0 1.2 1" v1.1.0 v2.0.0 v10.0.0
+
+t "release tags: tags that are not stable releases do not count"
+tags_are 1.0.0 "1.0.0 1.0 1 latest" v2.0.0-rc.1 v1.1 v1.08.0 v1.0.01 vnext 3.0.0 xv3.0.0
+
+t "release tags: reads the Git tags by default, and fails without a repository"
+mkdir "$tmp/tagged" "$tmp/untagged"
+git -C "$tmp/tagged" init -q
+git -C "$tmp/tagged" commit -qm one --allow-empty
+git -C "$tmp/tagged" tag v1.0.1
+git -C "$tmp/tagged" tag -a v1.1.0 -m v1.1.0
+ok env -C "$tmp/tagged" "$repo/packaging/deploy/release-tags.sh" 1.0.1
+[[ $out == $'1.0.1\n1.0' ]] || fail "wrong tags"
+refused "not a git repository" env -C "$tmp/untagged" "$repo/packaging/deploy/release-tags.sh" 1.0.1
+
+not_semver=(01.0.0 1.00.0 1.0.01 1.0 1.0.0.0 1.0.0- 1.0.0-rc..1 1.0.0-rc.01 1.0.0+build $'1.0.0\n' latest)
+t "release tags: rejects what is not a semantic version"
+for version in "${not_semver[@]}" v1.0.0 ""; do
+  refused "not a semantic version" "$repo/packaging/deploy/release-tags.sh" --stdin "$version" </dev/null
+done
+
+# ---- bump-version ----
+# A small project whose dependencies have its own version.
+bumped="$tmp/bumped"
+mkdir -p "$bumped/dashboard" "$bumped/packaging/deploy"
+git -C "$bumped" init -q
+project() { # version
+  cat >"$bumped/Cargo.toml" <<EOF
+[package]
+name = "zero-host"
+version = "$1"
+
+[dependencies.liba]
+version = "$1"
+EOF
+  printf '[[package]]\nname = "%s"\nversion = "%s"\n\n' liba "$1" zero-host "$1" zero-host-x "$1" >"$bumped/Cargo.lock"
+  printf '{\n  "name": "d",\n  "version": "%s",\n  "dependencies": {\n    "version": "%s"\n  }\n}\n' \
+    "$1" "$1" >"$bumped/dashboard/package.json"
+  cat >"$bumped/dashboard/package-lock.json" <<EOF
+{
+  "name": "d",
+  "version": "$1",
+  "packages": {
+    "": {
+      "version": "$1"
+    },
+    "node_modules/version": {
+      "version": "$1"
+    }
+  }
+}
+EOF
+  printf '# é\n\n> **Warning — NOT production-ready (v%s).** Not v%s yet; see v0.9 and v%s1.\n\nSince v%s.\n' \
+    "$1" "$1" "$1" "$1" >"$bumped/README.md"
+  printf '#   ZERO_VERSION=%s\n# v%s\n' "$1" "$1" >"$bumped/packaging/deploy/compose.server.example.yaml"
+  git -C "$bumped" add -A
+  git -C "$bumped" commit -qm "$1" --allow-empty
+}
+bump() { "$repo/packaging/deploy/bump-version" --repo "$bumped" "$@"; }
+bumps() { # from, argument, to
+  project "$1"
+  ok bump "$2"
+  has "$1 -> $3"
+  has "git tag -a v$3 -m \"v$3\" && git push origin refs/tags/v$3"
+  ok python3 -I - "$bumped" "$1" "$3" <<'PY'
+import json, sys, tomllib
+root, old, new = sys.argv[1:]
+read = lambda path: open(f"{root}/{path}", encoding="utf-8").read()
+cargo = tomllib.loads(read("Cargo.toml"))
+assert (cargo["package"]["version"], cargo["dependencies"]["liba"]["version"]) == (new, old), cargo
+crates = {p["name"]: p["version"] for p in tomllib.loads(read("Cargo.lock"))["package"]}
+assert crates == {"liba": old, "zero-host": new, "zero-host-x": old}, crates
+package = json.loads(read("dashboard/package.json"))
+assert (package["version"], package["dependencies"]["version"]) == (new, old), package
+lock = json.loads(read("dashboard/package-lock.json"))
+assert lock["version"] == lock["packages"][""]["version"] == new, lock
+assert lock["packages"]["node_modules/version"]["version"] == old, lock
+assert read("README.md") == (f"# é\n\n> **Warning — NOT production-ready (v{new}).** Not v{new} yet; "
+                             f"see v0.9 and v{old}1.\n\nSince v{old}.\n"), read("README.md")
+assert read("packaging/deploy/compose.server.example.yaml") == f"#   ZERO_VERSION={new}\n# v{old}\n"
+PY
+  [[ $(git -C "$bumped" diff --numstat | awk '{ a += $1; d += $2 } END { print a, d }') == "7 7" ]] ||
+    fail "other lines changed: $(git -C "$bumped" diff)"
+}
+not_bumped() { # message, argument…
+  refused "$1" bump "${@:2}"
+  [[ -z $(git -C "$bumped" status --porcelain) ]] || fail "files changed: $*"
+}
+
+t "bump-version: patch, minor, major and explicit versions, leaving dependencies alone"
+bumps 0.9.1 patch 0.9.2
+bumps 0.9.9 patch 0.9.10
+bumps 0.9.1 minor 0.10.0
+bumps 0.9.1 major 1.0.0
+bumps 1.2.3 major 2.0.0
+bumps 0.9.1 1.0.0-rc.1 1.0.0-rc.1
+bumps 1.0.0-rc.1 1.0.0-rc.2 1.0.0-rc.2
+bumps 1.0.0-rc.1 1.0.0 1.0.0
+
+t "bump-version: refusals change nothing"
+project 1.0.0-rc.1
+for part in patch minor major; do not_bumped "give the next version in full, for example 1.0.0" "$part"; done
+not_bumped "already 1.0.0-rc.1" 1.0.0-rc.1
+not_bumped "without the leading v: 1.0.0" v1.0.0
+for version in "${not_semver[@]}"; do not_bumped "a semantic version" "$version"; done
+not_bumped "usage: bump-version"
+not_bumped "give one version" 1.0.0 1.0.1
+sed -i 's/"version": "1.0.0-rc.1"/"version": "0.9.1"/' "$bumped/dashboard/package.json"
+git -C "$bumped" commit -qam mismatch
+not_bumped "dashboard/package.json has 0.9.1" 1.0.0
+project 0.9.1
+sed -i 's/^name = "zero-host"$/name = "other"/' "$bumped/Cargo.lock"
+git -C "$bumped" commit -qam "no lock entry"
+not_bumped "in Cargo.lock, found 0" patch
+
+t "bump-version: changes only version lines in this repository's own files"
+for file in Cargo.toml Cargo.lock dashboard/package.json dashboard/package-lock.json README.md \
+  packaging/deploy/compose.server.example.yaml; do
+  cp "$repo/$file" "$bumped/$file"
+done
+git -C "$bumped" commit -qam real
+ok bump 999.0.0-test.1
+ok git -C "$bumped" diff --numstat -- Cargo.toml Cargo.lock dashboard packaging
+[[ $out == $'1\t1\tCargo.lock\n1\t1\tCargo.toml\n2\t2\tdashboard/package-lock.json\n1\t1\tdashboard/package.json\n1\t1\tpackaging/deploy/compose.server.example.yaml' ]] ||
+  fail "unexpected changes"
+warnings="$(grep -c '^> \*\*Warning.*NOT production-ready' "$repo/README.md" || true)"
+[[ $(grep -c 'NOT production-ready (v999.0.0-test.1)' "$bumped/README.md" || true) == "$warnings" ]] || fail "README warning"
+
+t "bump-version: --help"
+ok bump --help
+has "usage: bump-version"
 
 # ---- collect-debian-sources.sh ----
 # The docker shim lists two images and stands in for apt: it copies $FIX/apt into the mount.

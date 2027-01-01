@@ -34,7 +34,10 @@ jobs:
           fail() { echo "::error::$*"; exit 1; }
 
           version=${GITHUB_REF_NAME#v}
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "tag $GITHUB_REF_NAME is not v<semver>"
+          num='(0|[1-9][0-9]*)' id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ $GITHUB_REF_NAME == v* && $version =~ ^$num\.$num\.$num(-$id(\.$id)*)?$ ]] || fail "tag $GITHUB_REF_NAME is not v<semver>"
+          # Computed again before the push; here only so that a failure stops the release early.
+          packaging/deploy/release-tags.sh "$version" || fail "cannot compute the image tags"
 
           cargo=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           dashboard=$(jq -r .version dashboard/package.json)
@@ -64,6 +67,7 @@ jobs:
           status=$(get -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "https://ghcr.io/token?service=ghcr.io")
           [[ $status == 200 ]] || fail "GHCR rejected the workflow token (HTTP $status)"
 
+          # Only the exact version is refused: X.Y, X and the newest-release tag are meant to move.
           # With a working token, "denied" means there is no such package (or none this
           # repository may write, and then the push fails instead of overwriting).
           for image in "$repo" "$repo-media" "$repo-nsfw"; do
@@ -160,6 +164,12 @@ jobs:
             flags=(--prerelease)
             warning="**Pre-release: not production-ready.** Do not expose it to the public internet."
           fi
+          # On failure gh may print the error body, so the output only counts on success.
+          if ! changelog=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="v$VERSION" -f target_commitish="$GITHUB_SHA" --jq .body) || [[ -z $changelog ]]; then
+            echo "::warning::GitHub generated no release notes; linking the commits instead"
+            changelog="Changes: https://github.com/$GITHUB_REPOSITORY/commits/v$VERSION"
+          fi
           cat >"$RUNNER_TEMP/notes.md" <<EOF
           $warning
 
@@ -178,6 +188,8 @@ jobs:
           all base, GPL and LGPL packages. \`SHA256SUMS\` covers them. If the archive is in parts
           (\`.tar.part00\` and so on), join them in order with \`cat\`.
           EOF
+          # Last: it holds pull request titles, whose markup must not hide the notice above.
+          printf '\n%s\n' "$changelog" >>"$RUNNER_TEMP/notes.md"
           cd "$RUNNER_TEMP/release-assets"
           # One call: gh publishes the release only after every file is uploaded.
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" \
@@ -197,9 +209,25 @@ jobs:
           VERSION: ${{ steps.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          for image in "$REPO" "$REPO-media" "$REPO-nsfw"; do
-            docker push "ghcr.io/$image:$VERSION" || {
-              echo "::error::push of ghcr.io/$image:$VERSION failed. Before re-running, delete release v$VERSION and any image of this version already on ghcr.io."
+          images=("ghcr.io/$REPO" "ghcr.io/$REPO-media" "ghcr.io/$REPO-nsfw")
+          for image in "${images[@]}"; do
+            docker push "$image:$VERSION" || {
+              echo "::error::push of $image:$VERSION failed. Before re-running, delete release v$VERSION and any image of this version already on ghcr.io."
               exit 1
             }
+          done
+
+          # A newer version may have been tagged during the build: ask for the tags again.
+          moved() {
+            echo "::error::release v$VERSION and its exact images are published, but $*. Do not re-run; set the missing tags with: docker buildx imagetools create -t <image>:<tag> <image>:$VERSION"
+            exit 1
+          }
+          git fetch --no-tags --force origin '+refs/tags/v*:refs/tags/v*' || moved "the Git tags could not be read"
+          tags=$(packaging/deploy/release-tags.sh "$VERSION") || moved "the moving tags could not be computed"
+          for tag in $tags; do
+            [[ $tag != "$VERSION" ]] || continue
+            for image in "${images[@]}"; do
+              docker tag "$image:$VERSION" "$image:$tag"
+              docker push "$image:$tag" || moved "the push of $image:$tag failed"
+            done
           done

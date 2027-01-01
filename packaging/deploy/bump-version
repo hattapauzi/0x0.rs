@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# bump-version: sets the next version in every file that holds it, and prints how to release it.
+# Changes files only: no commit, tag or push. Needs Python 3.11 or later.
+set -euo pipefail
+
+die() {
+  echo "bump-version: $*" >&2
+  exit 1
+}
+
+usage="usage: bump-version [--repo DIR] <patch|minor|major|X.Y.Z[-prerelease]>
+
+  patch   X.Y.Z -> X.Y.(Z+1)   fixes
+  minor   X.Y.Z -> X.(Y+1).0   features
+  major   X.Y.Z -> (X+1).0.0   breaking changes
+
+From a pre-release (1.0.0-rc.1), give the next version in full.
+--repo DIR works on another checkout instead of the one this script is in."
+
+repo="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../.."
+target=""
+while (($#)); do
+  case $1 in
+    --repo)
+      (($# > 1)) && [[ -n $2 ]] || die "--repo needs a value"
+      repo="$2"
+      shift 2
+      ;;
+    -h | --help)
+      echo "$usage"
+      exit 0
+      ;;
+    -*) die "unknown option: $1"$'\n'"$usage" ;;
+    *)
+      [[ -z $target ]] || die "give one version"$'\n'"$usage"
+      target="$1"
+      shift
+      ;;
+  esac
+done
+[[ -n $target ]] || die "$usage"
+cd -- "$repo"
+
+python3 -I - "$target" <<'PY'
+import json, re, sys, tomllib
+from pathlib import Path
+
+NUM = r"(0|[1-9][0-9]*)"
+ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER = re.compile(rf"{NUM}\.{NUM}\.{NUM}(-{ID}(?:\.{ID})*)?")
+
+
+def die(message):
+    sys.exit(f"bump-version: {message}")
+
+
+def read(path):
+    return Path(path).read_text(encoding="utf-8")
+
+
+def set_version(path, pattern):
+    """Replaces the quoted version after the one match of pattern."""
+    text, count = re.subn(rf'({pattern}version = )"[^"]*"', rf'\g<1>"{new}"', read(path), flags=re.M)
+    if count != 1:
+        die(f"expected one version of this project in {path}, found {count}; nothing changed")
+    return text
+
+
+def dump(data):  # the way npm writes it
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+target = sys.argv[1]
+old = tomllib.loads(read("Cargo.toml"))["package"]["version"]
+package = json.loads(read("dashboard/package.json"))
+if package["version"] != old:
+    die(f"Cargo.toml has version {old}, dashboard/package.json has {package['version']}; make them equal first")
+current = SEMVER.fullmatch(old) or die(f"Cargo.toml: not a semantic version: {old}")
+
+if target in ("patch", "minor", "major"):
+    if current[4]:
+        die(f"{old} is a pre-release: give the next version in full, for example {old.partition('-')[0]}")
+    x, y, z = (int(part) for part in current.groups()[:3])
+    new = {"patch": f"{x}.{y}.{z + 1}", "minor": f"{x}.{y + 1}.0", "major": f"{x + 1}.0.0"}[target]
+else:
+    new = target
+    if re.match(r"v[0-9]", new):
+        die(f"give the version without the leading v: {new[1:]}")
+    if not SEMVER.fullmatch(new):
+        die(f"not patch, minor, major or a semantic version (X.Y.Z or X.Y.Z-prerelease, no leading zeros): {new}")
+    if new == old:
+        die(f"the version is already {old}")
+
+# Every new text is ready before the first write, so a refusal changes nothing.
+package["version"] = new
+lock = json.loads(read("dashboard/package-lock.json"))
+lock["version"] = lock["packages"][""]["version"] = new
+texts = {
+    "Cargo.toml": set_version("Cargo.toml", r"^\[package\]\n(?:(?!\[).*\n)*?"),
+    "Cargo.lock": set_version("Cargo.lock", r'^\[\[package\]\]\nname = "zero-host"\n'),
+    "dashboard/package.json": dump(package),
+    "dashboard/package-lock.json": dump(lock),
+    # Both only if present: the warning goes away with 1.0.
+    "README.md": re.sub(
+        r"^> \*\*Warning.*NOT production-ready.*$",
+        lambda line: re.sub(rf"\bv{re.escape(old)}(?![0-9A-Za-z-]|\.[0-9A-Za-z])", f"v{new}", line[0]),
+        read("README.md"), count=1, flags=re.M),
+    "packaging/deploy/compose.server.example.yaml": re.sub(
+        rf"^(#   ZERO_VERSION=){re.escape(old)}$", rf"\g<1>{new}",
+        read("packaging/deploy/compose.server.example.yaml"), flags=re.M),
+}
+changed = [path for path, text in texts.items() if text != read(path)]
+for path in changed:
+    Path(path).write_text(texts[path], encoding="utf-8")
+
+print(f"{old} -> {new}")
+for path in changed:
+    print(f"  {path}")
+print(f"""
+Next, in the repository:
+  git diff
+  git switch -c release-v{new}
+  git commit -m "chore(release): v{new}" -- {' '.join(changed)}
+  git push -u origin release-v{new} && gh pr create --fill
+
+After the merge, when CI on main has passed:
+  git switch main && git pull --ff-only
+  git tag -a v{new} -m "v{new}" && git push origin refs/tags/v{new}""")
+PY
