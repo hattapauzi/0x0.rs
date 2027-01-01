@@ -714,7 +714,8 @@ expect "preview looked at"
 k NPage
 k 5
 expect "[5]Status"
-expect "server version 0.9.0"
+pkg_version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+expect "server version $pkg_version"
 k "?"
 expect "Esc      Back / close"
 esc "Esc      Back / close"
