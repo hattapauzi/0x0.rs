@@ -107,9 +107,11 @@ def checked(pair):
             return [dsc] + [n for _, _, n in listed]
 
 def curl(url, *args):
-    # --retry backs off on 429 and 503 and honours Retry-After.
-    return subprocess.run(["curl", "-fsSL", "--proto", "=https", "--retry", "8", *args, url],
-                          check=True, stdout=subprocess.PIPE).stdout
+    # --retry backs off on 429 and 503 and honours Retry-After; --retry-all-errors covers resets.
+    return subprocess.run(
+        ["curl", "-fsSL", "--proto", "=https", "--retry", "8", "--retry-all-errors",
+         "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", "60", *args, url],
+        check=True, stdout=subprocess.PIPE).stdout
 
 def snapshot(pair):
     name, version = (urllib.parse.quote(part, safe="") for part in pair)
