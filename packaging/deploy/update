@@ -186,7 +186,8 @@ smoke_test() {
   url="$(head -n 1 "$TMP/answer" | tr -d '\r')"
   [[ $url =~ ^https?://[^/]+(/[^/?#[:space:]]+)$ ]] || die "unexpected upload answer: $url"
   path="${BASH_REMATCH[1]}"
-  curl --disable --noproxy '*' -fsS --max-time 60 -o "$TMP/download" "http://$public$path" || die "test download failed"
+  # Not $path itself: for a text file that is the HTML preview page.
+  curl --disable --noproxy '*' -fsS --max-time 60 -o "$TMP/download" "http://$public/download$path" || die "test download failed"
   cmp -s "$TMP/probe" "$TMP/download" || die "test download differs from what was uploaded"
 
   origin="$(env_get PUBLIC_ORIGIN)"

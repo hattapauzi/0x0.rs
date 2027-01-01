@@ -160,16 +160,23 @@ annotate() {
     }' "$TMP/after.map" "$TMP/before.map" "$TMP/after.links" -
 }
 
-# ports entries of app in a rendered config that are not on 127.0.0.1; without a host_ip an entry
-# listens everywhere. "?" when app is not found, so that a new output format fails closed.
+# How many entries publish app's public port 8080 beyond 127.0.0.1 in a rendered config; without a
+# host_ip an entry listens everywhere. The staff port 8082 may stay reachable: staff repeat the
+# moderation there. An entry without a readable target counts too, and "?" means app was not
+# found, so that a new output format fails closed.
 open_ports() {
   awk '
-    /^[^ ]/ { top = $1 }
-    /^  [^ ]/ { app = (top == "services:" && $1 == "app:"); found += app; ports = 0 }
-    app && /^    [^ ]/ { ports = ($1 == "ports:") }
-    app && ports && /^      - / { entries++ }
-    app && ports && /^ +(- )?host_ip: 127\.0\.0\.1$/ { loopback++ }
-    END { if (!found) print "?"; else if (entries != loopback) print entries - loopback }'
+    function entry_done() {
+      if (entry && (target !~ /^[0-9]+$/ || target == 8080) && host != "127.0.0.1") open++
+      entry = 0; target = host = ""
+    }
+    /^[^ ]/ { entry_done(); top = $1 }
+    /^  [^ ]/ { entry_done(); app = (top == "services:" && $1 == "app:"); found += app; ports = 0 }
+    app && /^    [^ ]/ { entry_done(); ports = ($1 == "ports:") }
+    app && ports && /^      - / { entry_done(); entry = 1 }
+    app && ports && /^ +(- )?host_ip: / { host = $NF }
+    app && ports && /^ +(- )?target: / { target = $NF }
+    END { entry_done(); if (!found) print "?"; else if (open) print open }'
 }
 
 section() { # title, rows
@@ -297,8 +304,8 @@ main() {
   local config open
   config="$(PUBLIC_LISTEN=127.0.0.1 ZERO_APP_DIR="$TMP/app" ZERO_VERSION="$VERSION" dc config </dev/null)"
   open="$(open_ports <<<"$config")"
-  [[ -z $open ]] || die "app would be published beyond 127.0.0.1. compose.server.yaml must use \${PUBLIC_LISTEN}" \
-    "for every such port. Nothing was changed."
+  [[ -z $open ]] || die "app's public port 8080 would be published beyond 127.0.0.1." \
+    "compose.server.yaml must publish it on \${PUBLIC_LISTEN}. Nothing was changed."
 
   local answer=""
   echo

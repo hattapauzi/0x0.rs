@@ -406,7 +406,8 @@ fi
 case $url in
   http://127.0.0.1:8082/readyz) [[ ! -f $SHIM/notready ]] ;;
   https://files.example.com/) [[ ! -f $SHIM/origin_fail ]] ;;
-  http://*:8083/abc.txt) cp "$SHIM/uploaded" "$out" ;;
+  http://*:8083/download/abc.txt) cp "$SHIM/uploaded" "$out" ;;
+  http://*:8083/abc.txt) echo "<!doctype html><pre>$(<"$SHIM/uploaded")</pre>" >"$out" ;; # the preview page
   *) echo "curl shim: unknown URL $url" >&2; exit 99 ;;
 esac
 SHIM
@@ -527,7 +528,7 @@ env_is 0.9.1
 [[ $(stat -c %a "$root/.env") == 600 ]] || fail ".env is not 0600"
 [[ $(cat "$root"/dumps/fhost-0.9.0-*.dump) == DUMP ]] || fail "no dump"
 logged 'curl upload http://192.0.2.10:8083/$'
-logged 'curl http://192.0.2.10:8083/abc.txt$'
+logged 'curl http://192.0.2.10:8083/download/abc.txt$'
 logged 'curl https://files.example.com/$'
 
 t "update: clamav restarts only when clamd.conf changed, also after a failed up"
@@ -650,13 +651,27 @@ has "Nothing was changed"
 unlogged ':: stop'
 unchanged
 
-t "restore: refuses a hardcoded public port before stopping anything"
-sed -i 's/\${PUBLIC_LISTEN:-192.0.2.10}/192.0.2.10/' "$root/compose.server.yaml"
+t "restore: refuses a public port that ignores PUBLIC_LISTEN before stopping anything"
+for listen in '192.0.2.10:' '0.0.0.0:' '[::]:' ''; do
+  new_restore
+  sed -i "s/\\\${PUBLIC_LISTEN:-192.0.2.10}:/$listen/" "$root/compose.server.yaml"
+  grep -qF -- "- \"$listen\${PUBLIC_LISTEN_PORT:-8083}:8080\"" "$root/compose.server.yaml" || fail "port not edited"
+  restore yes "$dump" 0.9.0
+  ((rc != 0)) || fail "accepted the public port on '$listen'"
+  has "app's public port 8080 would be published beyond 127.0.0.1"
+  unlogged ':: stop'
+  unchanged
+done
+
+t "restore: a staff port on another address is allowed"
+new_restore
+sed -i 's/127.0.0.1:\${ADMIN_PORT:-8082}:8082/192.0.2.10:8082:8082/' "$root/compose.server.yaml"
+grep -qF -- '- "192.0.2.10:8082:8082"' "$root/compose.server.yaml" || fail "port not edited"
 restore yes "$dump" 0.9.0
-((rc != 0)) || fail "accepted a hardcoded port"
-has "app would be published beyond 127.0.0.1"
-unlogged ':: stop'
-unchanged
+((rc == 0)) || fail "exit $rc"
+head_is 0.9.0
+env_is 0.9.0
+logged '^docker L=127.0.0.1 V=0.9.0 .* :: up -d db migrate'
 
 t "restore: an earlier fhost_before_ database needs --compare-against"
 new_restore
