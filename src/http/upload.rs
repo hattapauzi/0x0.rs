@@ -667,7 +667,7 @@ async fn finish_staged_upload(
         state.catalog.queue_scoring();
     }
 
-    let body = format!("{}/{}{}\n", state.settings.origin, link.id, link.extension);
+    let body = format!("{}/{}\n", state.settings.origin, link.short_name());
     let mut response = (
         StatusCode::OK,
         [

@@ -31,7 +31,7 @@ use super::{
 
 pub const MAX_URI_BYTES: usize = 4096;
 
-const ALLOW_FILE_METHODS: &str = "GET, HEAD, OPTIONS";
+pub(crate) const ALLOW_FILE_METHODS: &str = "GET, HEAD, OPTIONS";
 const FILE_CSP: &str = "sandbox; default-src 'none'";
 pub(crate) const RETRY_AFTER_SECS: u32 = 30;
 

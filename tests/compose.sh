@@ -292,12 +292,14 @@ upload() { # content; sets `code`, and the answer is in TMP_CHECK
     code=$(printf '%s\n' "$1" | curl -q -s --noproxy '*' -o "$TMP_CHECK" -w '%{http_code}' \
         -F 'file=@-;filename=smoke.txt' "http://127.0.0.1:$PUBLIC_PORT/")
 }
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
 downloads() { [[ $(curl -q -fsS --noproxy '*' "http://127.0.0.1:$PUBLIC_PORT/download/${link##*/}") == unscanned ]]; }
 SCAN_VIRUS=off dc up -d --wait --wait-timeout 300 --scale clamav=0
 [[ $(policies) == "2 false" && -z $(dc ps -q clamav) ]]
 upload unscanned
 [[ $code == 200 ]]
-link=$(<"$TMP_CHECK")
+link=$(long_of "$(<"$TMP_CHECK")")
 downloads
 # An import beside the serving app, which the media sidecar checks the video of.
 TMP_EXPORT=$(mktemp -d)
@@ -496,7 +498,8 @@ png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 1, 8, 2, 
 open(sys.argv[1], "wb").write(png)
 PY
 png_link=$(curl -fsS --noproxy '*' -F "file=@$TMP_CHECK;filename=smoke.png" "http://127.0.0.1:$PUBLIC_PORT/")
-png_id=${png_link##*/}
+png_id=$(long_of "$png_link")
+png_id=${png_id##*/}
 png_id=${png_id%%.*}
 subj=$(dc exec -T db psql -U fhost -d fhost -Atc "SELECT p.subject_id FROM fhost.payloads p JOIN fhost.links l USING (digest) WHERE l.id = '$png_id'")
 csrf=$(staff -f --cookie-jar "$SECRETS_DIR/cookies" \

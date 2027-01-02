@@ -265,8 +265,10 @@ PY
 for name in ban-one ban-two hold-me remove-me purge-me; do
     printf '%s\n' "$name" >"$tmp/$name.txt"
 done
-upload() { # file name; prints the public URL
-    curl -q -fsS --noproxy '*' -F "file=@$tmp/$1" "$public/"
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
+upload() { # file name; prints the long public URL
+    long_of "$(curl -q -fsS --noproxy '*' -F "file=@$tmp/$1" "$public/")"
 }
 declare -A url
 for file in flag-me.png block-me.png unchecked-me.png ban-one.txt ban-two.txt hold-me.txt \
@@ -276,6 +278,7 @@ done
 # From a replica's own address, so that a network block of that address holds one link only.
 url[from-net]=$(docker exec -i "$run-app2" curl -q -fsS --noproxy '*' -H 'Host: 127.0.0.1' \
     -F 'file=@-;filename=from-net.txt' http://proxy:8080/ <<<"from another network")
+url[from-net]=$(long_of "${url[from-net]}")
 link_id() { local path=${url[$1]##*/}; echo "${path%.*}"; }
 digest_where() { echo "digest = (SELECT digest FROM fhost.links WHERE id = '$(link_id "$1")')"; }
 content_of() { # file name -> content subject

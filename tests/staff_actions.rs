@@ -630,6 +630,12 @@ async fn find_by_link(pool: PgPool) {
             assert!(found["state"].is_string() && found["expires_at"].is_string());
             let shown = found.to_string();
             assert!(!shown.contains("attribution") && !shown.contains("198.51.100.7"));
+            // The short link finds the same, under its own type only.
+            assert_eq!(found["short"], link.short_name().as_str());
+            let (status, same) = get(addr, session, &find(link.short_name())).await;
+            assert_eq!((status, &same), (200, &found));
+            let wrong = link.short_name().replace("txt/", "pdf/");
+            assert_eq!(get(addr, session, &find(wrong)).await.0, 404);
         }
     }
     let reads: i64 = sqlx::query_scalar(
@@ -842,6 +848,7 @@ fn debug_output_redacts_links() {
         state: "active".into(),
         restricted: false,
         expires_at: None,
+        short: Some("secretx/secret-code".into()),
     };
     let link = zero_host::catalog::NetworkAssociatedLink {
         subject: Uuid::nil(),

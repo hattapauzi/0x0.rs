@@ -16,7 +16,7 @@ use tokio::{
     sync::oneshot,
 };
 use zero_host::{
-    names::is_link_name,
+    names::{is_link_name, short_link},
     staff::{MAX_PASSWORD_BYTES, SESSION_COOKIE_NAME},
 };
 use zeroize::Zeroizing;
@@ -424,7 +424,8 @@ pub(crate) fn answer(
     value.ok_or_else(|| failed("invalid response"))
 }
 
-/// The link name in a public URL or bare `<id><ext>`, read locally and never fetched.
+/// The link name in a public URL, or bare as `<id><ext>` or `<type>/<code>`, read locally
+/// and never fetched.
 pub(crate) fn link_name(given: &str) -> Result<String, CliError> {
     let name = if given.contains("://") {
         Url::parse(given)
@@ -438,8 +439,8 @@ pub(crate) fn link_name(given: &str) -> Result<String, CliError> {
     } else {
         Some(given.to_owned())
     };
-    name.filter(|name| is_link_name(name))
-        .ok_or_else(|| usage("give a file's public URL or its <id><ext>"))
+    name.filter(|name| is_link_name(name) || short_link(name).is_some())
+        .ok_or_else(|| usage("give a file's public URL, its <id><ext> or its <type>/<code>"))
 }
 
 pub(crate) struct Interrupts {

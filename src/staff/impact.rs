@@ -247,6 +247,8 @@ pub struct Alias {
     pub state: String,
     pub restricted: bool,
     pub expires_at: Option<DateTime<Utc>>,
+    /// `<type>/<code>`, unless the link is an older or imported one.
+    pub short: Option<String>,
 }
 
 /// The public ID and names are a capability and a filename: never in diagnostics.
@@ -275,6 +277,9 @@ fn alias(row: &PgRow) -> Alias {
         state: row.get("state"),
         restricted: row.get("restricted"),
         expires_at: row.get("expires_at"),
+        short: row
+            .get::<Option<String>, _>("short_code")
+            .map(|code| format!("{}/{code}", names::short_kind(row.get("extension")))),
     }
 }
 
@@ -747,7 +752,8 @@ pub async fn preview(
 
     let rows = sqlx::query(
         "SELECT l.subject_id, p.subject_id AS content_subject, l.id, l.extension,
-                l.canonical_name, l.state, l.restricted, l.expires_at, count(*) OVER () AS total
+                l.canonical_name, l.state, l.restricted, l.expires_at, l.short_code,
+                count(*) OVER () AS total
          FROM fhost.links l JOIN fhost.payloads p ON p.digest = l.digest
          WHERE l.id = ANY($1) OR l.digest = ANY($2)
          ORDER BY l.subject_id
@@ -1749,32 +1755,41 @@ pub async fn list_files(
     Ok(FilePage { files, next_after })
 }
 
-/// Finds one link by its exact `<id><ext>`, whatever its state. Discloses no attribution.
+/// Finds one link by its exact `<id><ext>` or `<type>/<code>`, whatever its state. Discloses no attribution.
 /// `restricted` here is what the public sees: the link, its content or a purge denies it.
 pub async fn find_file(
     pool: &PgPool,
     principal: &Principal,
     link: &str,
 ) -> Result<Alias, StaffError> {
-    if !names::is_link_name(link) {
+    let short = names::short_link(link);
+    if short.is_none() && !names::is_link_name(link) {
         return Err(StaffError::InvalidInput);
     }
-    let (id, extension) = link.split_at(64);
+    let (id, extension) = match short {
+        Some(_) => ("", ""),
+        None => link.split_at(64),
+    };
     let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
     let row = sqlx::query(
         "SELECT l.subject_id, p.subject_id AS content_subject, l.id, l.extension,
                 l.canonical_name, l.state,
-                l.restricted OR l.purged OR p.blocked AS restricted, l.expires_at
+                l.restricted OR l.purged OR p.blocked AS restricted, l.expires_at,
+                l.short_code
          FROM fhost.links l JOIN fhost.payloads p ON p.digest = l.digest
-         WHERE l.id = $1 AND l.extension = $2",
+         WHERE (l.id = $1 AND l.extension = $2) OR l.short_code = $3",
     )
     .bind(id)
     .bind(extension)
+    .bind(short.map(|(_, code)| code))
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| StaffError::Unavailable)?;
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
-    row.as_ref().map(alias).ok_or(StaffError::NotFound)
+    row.as_ref()
+        .map(alias)
+        .filter(|alias| short.is_none() || alias.short.as_deref() == Some(link))
+        .ok_or(StaffError::NotFound)
 }
 
 /// Inspects a content or link subject. Disclosing attribution is audited in the same transaction.
@@ -1812,7 +1827,7 @@ pub async fn get_file(
 
     let rows = sqlx::query(
         "SELECT subject_id, $1::uuid AS content_subject, id, extension, canonical_name, state,
-                restricted, expires_at
+                restricted, expires_at, short_code
          FROM fhost.links
          WHERE digest = $2 AND ($3::uuid IS NULL OR subject_id > $3)
          ORDER BY subject_id

@@ -12,6 +12,7 @@ use super::{
     Catalog, Error, Link, Staged,
     facts::{DbFacts, FileFacts, decode_facts},
 };
+use crate::names::short_kind;
 use crate::storage::{ByteStream, StoreError};
 
 pub struct Opened {
@@ -133,6 +134,20 @@ impl Catalog {
     pub async fn resolve(&self, path: &str) -> Result<Resolved, Error> {
         let (id, extension) = parse_path(path)?;
         self.authorize(id, extension).await
+    }
+
+    /// Authorize the short link `<kind>/<code>`, as its long link.
+    pub async fn resolve_short(&self, kind: &str, code: &str) -> Result<Resolved, Error> {
+        let (id, extension): (String, String) =
+            sqlx::query_as("SELECT id, extension FROM fhost.links WHERE short_code = $1")
+                .bind(code)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(Error::NotFound)?;
+        if kind != short_kind(&extension) {
+            return Err(Error::NotFound);
+        }
+        self.authorize(&id, &extension).await
     }
 
     /// Re-authorize a resolved handle and verify backing object existence and size via HEAD.
@@ -272,6 +287,7 @@ impl Catalog {
                     l.expires_at,
                     l.canonical_name,
                     g.generation,
+                    l.short_code,
                     p.size,
                     p.kind,
                     -- `CASE` asks what the content is only in `reject`; no policy is off.
@@ -344,6 +360,7 @@ impl Catalog {
                 id: id.to_owned(),
                 extension: extension.to_owned(),
                 expires_ms: expires_at.map(|at| at.timestamp_millis()),
+                short_code: row.try_get("short_code")?,
             },
             canonical_name,
             size,

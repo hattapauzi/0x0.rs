@@ -91,6 +91,9 @@ stop_pid() {
     wait "$pid" 2>/dev/null || true
 }
 
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
+
 db_url_with_name() {
     python3 - "$1" <<'PY'
 import os, sys
@@ -410,18 +413,24 @@ run_backend() {
     local url1
     url1=$(cat "$btmp/up1.body")
     python3 -c '
-import sys
+import re, sys
 raw = open(sys.argv[1], "rb").read()
 origin = sys.argv[2]
 assert raw.endswith(b"\n") and raw.count(b"\n") == 1, repr(raw)
 text = raw[:-1].decode("ascii")
 assert text.startswith(origin + "/"), (text, origin)
-assert text.endswith(".txt"), text
+assert re.fullmatch(r"/txt/[A-Za-z0-9][A-Za-z0-9_-]{9}[A-Za-z0-9]", text[len(origin):]), text
 ' "$btmp/up1.body" "$origin"
     local exp1
     exp1=$(awk -F': ' 'tolower($1)=="x-expires"{print $2}' "$btmp/up1.hdr" | tr -d '\r')
     [[ -n $exp1 ]] || { echo "FAIL: missing X-Expires header" >&2; exit 1; }
-    local path1=${url1#"$origin"}
+    local path1
+    path1=$(long_of "$url1")
+    path1=${path1#"$origin"}
+    [[ $path1 == /*.txt ]] || { echo "FAIL: short link $url1 led curl to '$path1'" >&2; exit 1; }
+    curl -q --silent --noproxy '*' --fail -A 'Chat/1.0' -o "$btmp/short.html" "$url1"
+    grep -qF "content=\"0;url=$path1\"" "$btmp/short.html"
+    grep -qF '<meta property="og:title" content="hello.txt">' "$btmp/short.html"
     echo "  [OK] piped upload ($path1, X-Expires: $exp1)"
 
     # 4. Duplicate reuse (same ID, non-shortened expiry)
@@ -497,7 +506,8 @@ PY
     # 6. Video real poster (host bwrap sandbox)
     local vurl vpath
     vurl=$(curl -q --silent --noproxy '*' --fail -F "file=@$SAMPLE_MP4;type=video/mp4" "$origin/")
-    vpath=${vurl#"$origin"}
+    vpath=$(long_of "$vurl")
+    vpath=${vpath#"$origin"}
     curl -q --silent --noproxy '*' --fail -D "$btmp/rawv.hdr" -o "$btmp/rawv.mp4" "$origin/raw$vpath"
     grep -iq '^content-type: video/mp4' "$btmp/rawv.hdr"
     cmp "$SAMPLE_MP4" "$btmp/rawv.mp4"
@@ -563,7 +573,7 @@ PY
     chunk_res=$(stream_multipart_upload 127.0.0.1 "$pub" "chunked.txt" 1024)
     chunk_status=${chunk_res%% *}
     chunk_url=${chunk_res#* }
-    [[ $chunk_status == 200 && $chunk_url == "$origin/"*.txt ]] || { echo "FAIL: chunked upload: $chunk_res" >&2; exit 1; }
+    [[ $chunk_status == 200 && $chunk_url == "$origin/txt/"* ]] || { echo "FAIL: chunked upload: $chunk_res" >&2; exit 1; }
     echo "  [OK] raw socket HTTP/1.1 chunked upload (no Content-Length)"
 
     # 9. No-length HTTP/2 upload
@@ -572,14 +582,14 @@ PY
     h2_code=$(curl -q --silent --noproxy '*' --http2-prior-knowledge \
         -F 'file=@-;filename=h2.txt' -o "$btmp/h2.body" -w '%{http_code}' "$origin/" < "$btmp/h2.txt")
     [[ $h2_code == 200 ]] || { echo "FAIL: HTTP/2 upload returned $h2_code" >&2; exit 1; }
-    grep -q "^$origin/.*\.txt$" "$btmp/h2.body"
+    grep -q "^$origin/txt/" "$btmp/h2.body"
     echo "  [OK] no-length HTTP/2 prior-knowledge upload"
 
     # 10. Client cancellation before commit & invalid late trailing multipart part
     local count_before
     count_before=$(run_psql "$dbname" -Atc "SELECT count(*) FROM fhost.links;")
     local h2_id
-    h2_id=$(sed -E "s|^$origin/([^/.]+)\..*|\1|" "$btmp/h2.body")
+    h2_id=$(long_of "$(<"$btmp/h2.body")" | sed -E "s|^$origin/([^/.]+)\..*|\1|")
     local h2_exp_before
     h2_exp_before=$(run_psql "$dbname" -Atc "SELECT (extract(epoch from expires_at)*1000)::bigint FROM fhost.links WHERE id = '$h2_id';")
 
@@ -649,7 +659,8 @@ PY
     head -c 2097152 /dev/urandom > "$btmp/slow.bin"
     local slow_url slow_path
     slow_url=$(curl -q --silent --noproxy '*' --fail -F "file=@$btmp/slow.bin" "$origin/")
-    slow_path=${slow_url#"$origin"}
+    slow_path=$(long_of "$slow_url")
+    slow_path=${slow_path#"$origin"}
     python3 - 127.0.0.1 "$pub" "/download$slow_path" "$btmp/slow.bin" <<'PY'
 import hashlib, socket, sys, time
 host, port, target, src = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -708,7 +719,8 @@ PY
     local np_pid=$SPAWNED_PID np_origin=$SPAWNED_ORIGIN
     local np_url np_path np_raw_code np_canon_ct
     np_url=$(curl -q --silent --noproxy '*' --fail -F "file=@$SAMPLE_MP4_FALLBACK;type=video/mp4" "$np_origin/")
-    np_path=${np_url#"$np_origin"}
+    np_path=$(long_of "$np_url")
+    np_path=${np_path#"$np_origin"}
     np_raw_code=$(curl -q --silent --noproxy '*' -o /dev/null -w '%{http_code}' "$np_origin/raw$np_path")
     np_canon_ct=$(curl -q --silent --noproxy '*' -D - -o /dev/null "$np_origin$np_path" | awk -F': ' 'tolower($1)=="content-type"{print tolower($2)}' | tr -d '\r')
     [[ $np_raw_code == 404 && $np_canon_ct == "application/octet-stream" ]] || {

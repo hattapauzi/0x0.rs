@@ -27,6 +27,7 @@ pub(super) struct AliasView {
     state: String,
     restricted: bool,
     expires_at: Option<String>,
+    short: Option<String>,
 }
 
 impl From<&Alias> for AliasView {
@@ -40,6 +41,7 @@ impl From<&Alias> for AliasView {
             state: alias.state.clone(),
             restricted: alias.restricted,
             expires_at: alias.expires_at.map(|ts| ts.to_rfc3339()),
+            short: alias.short.clone(),
         }
     }
 }

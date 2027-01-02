@@ -143,11 +143,7 @@ async fn restore_race(pool: PgPool) {
         .fetch_one(&mut restore_session)
         .await
         .unwrap();
-    let racing_link = Link {
-        id: link.id.clone(),
-        extension: link.extension.clone(),
-        expires_ms: link.expires_ms,
-    };
+    let racing_link = link.clone();
     let restoring = tokio::spawn(async move { restore(&mut restore_session, &racing_link).await });
     timeout(WAIT, async {
         while !sqlx::query_scalar::<_, bool>("SELECT cardinality(pg_blocking_pids($1)) > 0")

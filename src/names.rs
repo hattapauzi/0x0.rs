@@ -10,6 +10,9 @@ pub const MAX_BASENAME_BYTES: usize = 255;
 /// Maximum byte length for an extracted extension (including leading dots).
 pub const MAX_EXTENSION_BYTES: usize = 9;
 
+/// About 2^66 codes: at 1,000 guesses a second against 10,000 links, one hit in 200,000 years.
+pub(crate) const SHORT_CODE_LENGTH: usize = 11;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
     /// Malformed name, invalid UTF-8, disallowed control/BiDi codepoint,
@@ -59,6 +62,28 @@ pub fn is_link_name(name: &str) -> bool {
         && extension
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The `(<type>, <code>)` of a short link's `<type>/<code>`. The code has 11 letters, digits, `-`
+/// and `_`, and begins and ends with a letter or digit. Whether the type is right is not checked.
+pub fn short_link(name: &str) -> Option<(&str, &str)> {
+    name.split_once('/')
+        .filter(|(kind, code)| !kind.is_empty() && is_short_code(code))
+}
+
+pub(crate) fn is_short_code(code: &str) -> bool {
+    let code = code.as_bytes();
+    code.len() == SHORT_CODE_LENGTH
+        && code
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && code[0].is_ascii_alphanumeric()
+        && code[SHORT_CODE_LENGTH - 1].is_ascii_alphanumeric()
+}
+
+/// The `<type>` of a short link to a file with `extension`, such as `mp4` or `tar.gz`.
+pub fn short_kind(extension: &str) -> String {
+    extension.trim_start_matches('.').to_ascii_lowercase()
 }
 
 /// Whether an imported link may keep `extension`, which is part of its address: one or more
@@ -312,6 +337,28 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn short_links_are_a_type_and_a_code() {
+        for ok in ["mp4/4uhD_5ct-8x", "tar.gz/a-_______-9", "csv/AAAAAAAAAAA"] {
+            assert_eq!(short_link(ok), ok.split_once('/'), "{ok:?}");
+        }
+        for no in [
+            "4uhD_5ct-8x",
+            "/4uhD_5ct-8x",
+            "mp4/4uhD_5ct-8",
+            "mp4/4uhD_5ct-8xy",
+            "mp4/-uhD_5ct-8x",
+            "mp4/4uhD_5ct-8_",
+            "mp4/4uhD.5ct-8x",
+            "mp4/4uhD%5ct-8x",
+            "mp4/4uhD_5ct-8é",
+            "a/mp4/4uhD_5ct-8x",
+        ] {
+            assert_eq!(short_link(no), None, "{no:?}");
+        }
+        assert_eq!(short_kind(".Tar.GZ"), "tar.gz");
     }
 
     #[test]

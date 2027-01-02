@@ -227,7 +227,7 @@ pub fn page(file: &Resolved, safe: &SafeText, is_head: bool) -> Response {
         .expect("valid preview response")
 }
 
-fn format_duration(ms: u64) -> String {
+pub(crate) fn format_duration(ms: u64) -> String {
     let total_secs = ms / 1000;
     let tenths = (ms % 1000) / 100;
     if total_secs >= 3600 {

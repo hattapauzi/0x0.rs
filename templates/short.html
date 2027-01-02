@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>{{ filename }}</title>
+<meta property="og:title" content="{{ filename }}">
+<meta property="og:type" content="{% if is_video %}video.other{% else %}website{% endif %}">
+<meta property="og:site_name" content="{{ site }}">
+<meta property="og:description" content="{{ description }}">
+{% if let Some(media) = media %}
+{% if is_video %}
+<meta property="og:video" content="{{ origin }}/raw/{{ target }}">
+<meta property="og:video:type" content="{{ media.mime }}">
+<meta property="og:video:width" content="{{ media.width }}">
+<meta property="og:video:height" content="{{ media.height }}">
+<meta property="og:image" content="{{ origin }}/thumb/{{ target }}/poster.jpg">
+<meta name="twitter:card" content="player">
+{% else %}
+<meta property="og:image" content="{{ origin }}/raw/{{ target }}">
+<meta property="og:image:type" content="{{ media.mime }}">
+<meta property="og:image:width" content="{{ media.width }}">
+<meta property="og:image:height" content="{{ media.height }}">
+<meta name="twitter:card" content="summary_large_image">
+{% endif %}
+{% else %}
+<meta name="twitter:card" content="summary">
+{% endif %}
+<meta http-equiv="refresh" content="0;url=/{{ target }}">
+</head>
+<body>
+<p><a href="/{{ target }}">Open {{ filename }}</a></p>
+</body>
+</html>

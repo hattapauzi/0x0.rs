@@ -12,6 +12,7 @@ const alias = (n: number, name: string): Alias => ({
   state: 'active',
   restricted: false,
   expires_at: null,
+  short: null,
 });
 
 test('what a network action would do, with the first names as text', () => {

@@ -186,12 +186,14 @@ start_clamd() {
 scans() { docker logs "$clamd" 2>&1 | grep -c 'instream.*: OK' || true; }
 
 client=203.0.113.77
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
 # upload SERVER FILE NAME: sets `code` and `path`. The name is a marker that no log may hold.
 upload() {
     code=$(curl -q -s --noproxy '*' -H "X-Forwarded-For: $client" -D "$dir/headers" -o "$dir/answer" \
         -w '%{http_code}' -F "file=@$2;filename=$marker-$3" "$1/")
     path=""
-    [[ $code != 200 ]] || { path=$(<"$dir/answer"); path=${path#"$a"}; }
+    [[ $code != 200 ]] || { path=$(long_of "$1/$(cut -d/ -f4- "$dir/answer")"); path=${path#"$1"}; }
     sha256sum "$2" | cut -d' ' -f1 >>"$dir/digests"
 }
 status_of() { curl -q -s --noproxy '*' -o /dev/null -w '%{http_code}' "$1"; }

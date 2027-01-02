@@ -258,6 +258,7 @@ pub struct LinkInfo {
     pub state: Safe,
     pub restricted: bool,
     pub expires_at: Option<Safe>,
+    pub short: Option<Safe>,
     pub attribution: Option<AttributionInfo>,
 }
 
@@ -2089,6 +2090,7 @@ fn apply_file_detail(state: &mut FileViewState, v: &Value, reset: bool) {
                         state: safe::line(l["state"].as_str().unwrap_or("")),
                         restricted: l["restricted"].as_bool().unwrap_or(false),
                         expires_at: l["expires_at"].as_str().map(safe::line),
+                        short: l["short"].as_str().map(safe::line),
                         attribution,
                     })
                 })

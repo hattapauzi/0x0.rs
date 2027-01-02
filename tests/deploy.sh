@@ -560,12 +560,13 @@ if [[ -n $upload ]]; then
   printf '%s' "$code"
   ((code < 400)) || { echo "curl: HTTP $code" >&2; exit 22; }
   cp "$upload" "$SHIM/uploaded"
-  echo "http://files.example.com/abc.txt" >"$out"
+  echo "http://files.example.com/txt/4uhD_5ct-8x" >"$out"
   exit
 fi
 case $url in
   http://127.0.0.1:8082/readyz) [[ ! -f $SHIM/notready ]] ;;
   https://files.example.com/) [[ ! -f $SHIM/origin_fail ]] ;;
+  http://*:8083/txt/4uhD_5ct-8x) printf '%s' "${url%/txt/*}/abc.txt" ;; # where it redirects to
   http://*:8083/download/abc.txt) cp "$SHIM/uploaded" "$out" ;;
   http://*:8083/abc.txt) echo "<!doctype html><pre>$(<"$SHIM/uploaded")</pre>" >"$out" ;; # the preview page
   *) echo "curl shim: unknown URL $url" >&2; exit 99 ;;

@@ -107,7 +107,7 @@ test('keyboard-only upload, finite expiry, copy on click only, and privacy in li
       await expect(resultSection).toBeVisible();
       const resultUrl = await page.locator('#result-url').inputValue();
       expect(resultUrl.startsWith(`${server.origin}/`)).toBe(true);
-      expect(resultUrl.endsWith('.txt')).toBe(true);
+      expect(new URL(resultUrl).pathname).toMatch(/^\/txt\/[\w-]{11}$/);
 
       // Finite expiry is displayed from X-Expires.
       const expiryText = await page.locator('#result-expiry').textContent();
@@ -374,7 +374,7 @@ test('native HTML multipart form submission works without JavaScript', async ({ 
 
     const bodyText = (await page.textContent('body'))?.trim() ?? '';
     expect(bodyText.startsWith(`${server.origin}/`)).toBe(true);
-    expect(bodyText.endsWith('.txt')).toBe(true);
+    expect(new URL(bodyText).pathname).toMatch(/^\/txt\/[\w-]{11}$/);
     expect(external).toEqual([]);
     await context.close();
   } finally {

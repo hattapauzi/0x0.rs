@@ -9,6 +9,7 @@ mod home;
 mod home_tests;
 mod media;
 mod multipart;
+mod short;
 mod staff;
 mod upload;
 #[cfg(test)]
@@ -48,7 +49,7 @@ use zero_host::{
     limits::Limiter,
     media::{PosterCache, sandbox::SandboxConfig},
     metrics::{HttpListener, Metrics},
-    names::is_link_name,
+    names::{is_link_name, short_link},
     scan::Scanner,
     staff::{
         Secret, Staff,
@@ -329,6 +330,12 @@ async fn enforce_uri_length(req: Request, next: Next) -> Response {
 async fn public_dispatch(State(state): State<PublicState>, req: Request) -> Response {
     // Drop the request body immediately before awaiting catalog/storage I/O.
     let (head, _body) = req.into_parts();
+    // Before the other routes: a type may be called `csv` or `raw`, and no code has the form of
+    // a file name there.
+    let path = head.uri.path().to_owned();
+    if let Some((kind, code)) = path.strip_prefix('/').and_then(short_link) {
+        return short::serve(&state, kind, code, head).await;
+    }
     let Some((surface, rest)) = classify_public_path(head.uri.path()) else {
         let is_head = head.method == Method::HEAD;
         let accept = head.headers.get(header::ACCEPT);

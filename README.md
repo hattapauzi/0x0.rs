@@ -21,9 +21,23 @@ printf 'hello world\n' | curl -fsS -D - -F 'file=@-;filename=hello.txt' http://1
 ```
 
 Successful uploads return `200 OK` with:
-- Response body: exact `<PUBLIC_ORIGIN>/<id><ext>\n` (single trailing newline)
+- Response body: exact [short link](#short-links) `<PUBLIC_ORIGIN>/<type>/<code>\n` (single trailing newline)
 - Header: `X-Expires: <unix-epoch-ms>` (omitted for permanent retention)
 - Duplicate content uploaded with the same canonical filename and extension reuses the existing alias ID without shortening its expiry; different canonical filenames create distinct aliases with independent expirations, sharing only physical storage.
+
+#### Short links
+
+An upload answers with a short link such as `https://files.example/mp4/4uhD_5ct-8x`: the file type in lower case, then 11 random letters, digits, `-` and `_`. That is about 2^66 codes, so finding any of 10,000 links at 1,000 guesses a second takes over 200,000 years on average. The length is not a setting. A code under the wrong type answers `404`.
+
+- **Browsers and chat applications** get a small page with the name, size and, for pictures and videos, a picture of the file. It sends people on to the long link, `/<id><ext>`, at once.
+- **`curl` and `wget`** get a `302` to the long link. Add `-L` to follow it. For pictures, videos and text the long link is a page too; to get the file itself, put `/download` before the path of the long link:
+
+  ```bash
+  long=$(curl -s -o /dev/null -w '%{redirect_url}' "$short")
+  curl -fO "${long/"$origin"/"$origin/download"}"
+  ```
+
+A short link expires and is blocked together with its long link, and uploading the same file under the same name gives the same one. Long links keep working. Links from before v0.10 and imported links have no short link until the same file is uploaded again.
 
 Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-cache`). Raw media (`/raw/<id><ext>`) is only served when extension, byte inspection, and decoder-validated media metadata all agree; otherwise clients receive `404` and fall back to attachment download.
 
@@ -606,6 +620,19 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.9
+
+**Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup.
+
+- **Uploads answer with a [short link](#short-links)** instead of the long one. Scripts that take the ID or a `/download/` address out of the answer must follow the short link first, as shown there. Links that were given out before keep working.
+- **With `packaging/deploy`, run the `update` of v0.10 for this one upgrade.** The one in your v0.9 clone does not know short links and reports its test upload as failed. In `<deploy root>/app`:
+
+  ```bash
+  git fetch --tags
+  git show v0.10.0:packaging/deploy/update > /tmp/update-v0.10
+  ZERO_APP_DIR=$PWD bash /tmp/update-v0.10 0.10.0
+  ```
+
 ### Upgrading from v0.8
 
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05).
@@ -799,7 +826,7 @@ Open the staff origin in a browser, such as `https://staff.internal.example/`, a
 | Status | Policy, coverage, background jobs, components, storage and settings; problems first. Settings are read only |
 | Accounts, Tokens | Admins only. Create accounts, enable or disable them, change roles and set passwords; issue, list and revoke fetch tokens |
 
-A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. While an uploader's address is shown, **Block this address** fills in the form for a new network block. The field at the top of every page finds a file from its public link or `<id><ext>`. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
+A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. While an uploader's address is shown, **Block this address** fills in the form for a new network block. The field at the top of every page finds a file from its public link, short or long. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
 
 **Previews** are the [same as in the terminal interface](#previews), and larger on screen, not in detail: the server makes pictures of at most 384 × 384 pixels, and the page shows them at no more than twice that size. There are no larger pictures, no playback and no download of the file. Nothing is previewed until you press **Show preview**, which is recorded in the audit log. Pictures arrive blurred; **Remove blur** and **Blur again** act on that file only, and the next file starts blurred. Text is shown as plain text, not blurred.
 
@@ -838,7 +865,7 @@ Run it on your own machine, or on any host that can reach the staff origin, over
 
 | Where | Keys |
 | --- | --- |
-| Everywhere | `/` finds a file from its public link or `<id><ext>`, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
+| Everywhere | `/` finds a file from its public link, short or long, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
 | Lists | arrows move, `PageDown` loads more, `Enter` opens, `Space` selects (at most 100), `a` acts on the selection or the current row |
 | A file | `a` acts, `v` previews, `Left`/`Right` change the picture, arrows scroll, `PageDown` also loads further links and history, `b` blocks the uploader's address, `p` retries a purge (Admin) |
 | Networks | `n` blocks a network, `d` removes a block, `Enter` shows its links, `a` acts on all of them |
@@ -895,7 +922,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff token list
 0x0 staff token revoke <id>
 0x0 staff file list
-0x0 staff file find https://files.example/<id><ext>  # or just <id><ext>
+0x0 staff file find https://files.example/<type>/<code>  # or the long link, or either without the host
 0x0 staff file inspect <subject>
 0x0 staff file history <subject>                # the file, its links and restrictions
 0x0 staff status                                # health, coverage, jobs, settings
@@ -921,7 +948,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff purge retry <subject>
 ```
 
-`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>`.
+`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>` or `?link=<type>/<code>`.
 
 Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore`, `purge`, [`allow`](#nsfw-decisions), [`recheck`](#blocked-malware) (Admin only) and [`review`](#reviewed-files). `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 

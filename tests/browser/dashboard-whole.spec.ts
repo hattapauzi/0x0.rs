@@ -7,6 +7,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, type Locator, type Page } from '@playwright/test';
 import { spawnStaff, type StaffServer } from './staff-server';
 import { bar, test } from './dashboard-test';
+import { longLink } from './server';
 import { PHONE_PREVIEWS } from './playwright.config';
 
 /**
@@ -90,7 +91,7 @@ async function upload(key: string, name: string, content: Buffer | string = `har
   const headers: Record<string, string> = ip ? { 'x-forwarded-for': ip } : {};
   const response = await fetch(`${server.publicOrigin}/`, { method: 'POST', body: form, headers });
   expect(response.status, key).toBe(200);
-  const link = (await response.text()).trim();
+  const link = await longLink((await response.text()).trim());
   const id = new URL(link).pathname.slice(1).split('.')[0]!;
   const [subject, digest] = server
     .sql(`SELECT p.subject_id, encode(p.digest, 'hex') FROM fhost.links l JOIN fhost.payloads p USING (digest) WHERE l.id = '${id}'`)

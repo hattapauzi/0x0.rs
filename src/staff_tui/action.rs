@@ -764,6 +764,7 @@ mod tests {
                     state: safe::line("active"),
                     restricted: false,
                     expires_at: None,
+                    short: None,
                     attribution: None,
                 },
                 LinkInfo {
@@ -774,6 +775,7 @@ mod tests {
                     state: safe::line("active"),
                     restricted: false,
                     expires_at: None,
+                    short: None,
                     attribution: None,
                 },
             ],

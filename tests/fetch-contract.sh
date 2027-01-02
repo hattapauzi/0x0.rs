@@ -176,7 +176,10 @@ http_post_url() {
 # 1. Public-range upstream succeeds (200) and downloaded bytes match sample.txt.
 http_post_url "http://${UP_PUB_IP}/sample.txt"
 [[ $REPLY_CODE == "200" ]] || { echo "ERROR: expected 200 for public-range fetch, got $REPLY_CODE: $REPLY_BODY" >&2; exit 1; }
-link_file=$(printf '%s' "$REPLY_BODY" | awk -F/ '{print $NF}' | tr -d '\r\n')
+short_link=$(printf '%s' "$REPLY_BODY" | tr -d '\r\n')
+link_file=$(pub_curl --silent --show-error --fail --noproxy '*' --max-time 10 -o /dev/null \
+    -w '%{redirect_url}' "$short_link")
+link_file=${link_file##*/}
 downloaded=$(pub_curl --silent --show-error --fail --noproxy '*' --max-time 10 \
     "http://${APP_PUB_IP}:8080/download/${link_file}")
 [[ $downloaded == "public-fetch-contract-payload" ]] || {

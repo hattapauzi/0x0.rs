@@ -76,11 +76,12 @@ async fn read_http_response(stream: &mut TcpStream) -> (u16, String, String) {
     (status, head.to_owned(), body.to_owned())
 }
 
-fn link_path(link_body: &str) -> String {
-    let trimmed = link_body.trim();
-    let after_scheme = trimmed.split_once("://").unwrap().1;
-    let idx = after_scheme.find('/').unwrap();
-    format!("/download{}", &after_scheme[idx..])
+/// The download address of an upload, by way of the long link that it leads `curl` to.
+async fn link_path(addr: SocketAddr, link_body: &str) -> String {
+    format!(
+        "/download{}",
+        support::replica::long_path(addr, link_body).await
+    )
 }
 
 async fn start_slow_upload(addr: SocketAddr, filename: &str, payload: &[u8]) -> TcpStream {
@@ -387,7 +388,7 @@ async fn sigterm_drains_uploads_cuts_slow_downloads_and_updates_staff_port(pool:
     assert!(status.success(), "expected exit 0, got {status}");
 
     // The uploaded file downloads cleanly from replica B.
-    let path = link_path(&up_body);
+    let path = link_path(b.public, &up_body).await;
     let (get_st, get_body) = raw(b.public, "GET", &path, &[], "").await;
     assert_eq!(get_st, 200);
     assert_eq!(get_body, "during-drain");
@@ -510,7 +511,7 @@ async fn sigkill_during_upload_leaves_returned_links_intact_and_clears_expired_l
     assert_eq!(st, 200, "{body}");
     a2.kill_now();
 
-    let (dl_st, dl_body) = raw(b.public, "GET", &link_path(&body), &[], "").await;
+    let (dl_st, dl_body) = raw(b.public, "GET", &link_path(b.public, &body).await, &[], "").await;
     assert_eq!(dl_st, 200);
     assert_eq!(dl_body.as_bytes(), expected);
 
