@@ -13,7 +13,10 @@ use uuid::Uuid;
 use zero_host::{
     catalog::nsfw,
     jobs::{EXPIRED_LINK_DAYS, JobKind},
-    media::{Sampling, sandbox::SandboxConfig},
+    media::{
+        Sampling,
+        sandbox::{SIDECAR_DEFAULT_MAX_INPUT, SandboxConfig},
+    },
     nsfw::Scorer,
     staff::{Secret as StaffSecret, status::ServerSettings},
 };
@@ -234,7 +237,7 @@ pub enum Command {
         #[arg(long)]
         socket: PathBuf,
         /// Maximum accepted video input bytes (must fit inside the sidecar `/tmp` tmpfs).
-        #[arg(long, default_value_t = zero_host::media::sandbox::SIDECAR_DEFAULT_MAX_INPUT)]
+        #[arg(long, default_value_t = SIDECAR_DEFAULT_MAX_INPUT)]
         max_input_bytes: u64,
     },
     /// Run the networkless, secretless NSFW scorer; needs ONNX Runtime at ORT_DYLIB_PATH.
@@ -607,6 +610,7 @@ pub struct Settings {
     pub access: AccessSettings,
     pub fetch: FetchSettings,
     pub media_sandbox_socket: Option<PathBuf>,
+    pub media_max_input_bytes: u64,
     pub scan_clamd_socket: Option<PathBuf>,
     pub scan_max_bytes: u64,
     pub scan_wait: Duration,
@@ -682,6 +686,7 @@ impl Settings {
             scan_nsfw_score_seconds: self.scan_nsfw_per_frame.as_secs(),
             scan_nsfw_decode_seconds: self.scan_nsfw_decode.as_secs(),
             scan_nsfw_decoders: self.scan_nsfw_decoders,
+            media_max_input_bytes: self.media_max_input_bytes,
             scan_nsfw_uploads: self.scan_nsfw_uploads,
             fetch_enabled: self.fetch.enabled,
             fetch_max_bytes: self.fetch.max_bytes,
@@ -997,6 +1002,16 @@ impl Settings {
                 Ok(PathBuf::from(raw))
             })
             .transpose()?;
+        const MEDIA_BYTES: &str = "media: MEDIA_MAX_INPUT_BYTES must be a positive integer";
+        let media_max_input_bytes = match lookup("MEDIA_MAX_INPUT_BYTES") {
+            Some(raw) => public::parse_u64(&raw, MEDIA_BYTES)?,
+            // The sidecar takes no more, and scratch may be in memory there.
+            None if media_sandbox_socket.is_some() => SIDECAR_DEFAULT_MAX_INPUT,
+            None => public.max_bytes,
+        };
+        if media_max_input_bytes == 0 {
+            return Err(ConfigError(MEDIA_BYTES));
+        }
         let scan_nsfw_per_frame = load_scan_nsfw_per_frame(cli, &file.scan, &lookup)?;
         let scan_nsfw_decode = load_scan_nsfw_decode(cli, &file.scan, &lookup)?;
         let scan_nsfw_decoders = load_scan_nsfw_decoders(cli, &file.scan, &lookup)?;
@@ -1054,6 +1069,7 @@ impl Settings {
             access,
             fetch,
             media_sandbox_socket,
+            media_max_input_bytes,
             scan_clamd_socket,
             scan_max_bytes,
             scan_wait,
@@ -1802,6 +1818,27 @@ mod tests {
         }
         fs::write(&path, "[scan]\nnsfw_decoders = 2\n").unwrap();
         assert_eq!(decoders(None), Ok(2));
+    }
+
+    #[test]
+    fn media_max_input_bytes_follows_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let largest = |bytes: Option<&str>, socket: Option<&str>| {
+            load(&path, &["check"], |key| match key {
+                "MEDIA_MAX_INPUT_BYTES" => bytes.map(str::to_owned),
+                "MEDIA_SANDBOX_SOCKET" => socket.map(str::to_owned),
+                _ => fixture_database(key),
+            })
+            .map(|settings| settings.media_max_input_bytes)
+            .ok()
+        };
+        let socket = Some("/run/media.sock");
+        assert_eq!(largest(None, None), Some(512 << 20));
+        assert_eq!(largest(None, socket), Some(96 << 20));
+        assert_eq!(largest(Some("5"), socket), Some(5));
+        assert_eq!(largest(Some("0"), socket), None);
     }
 
     #[test]

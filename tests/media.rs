@@ -4367,6 +4367,25 @@ async fn images_and_pdfs_have_a_small_picture(pool: PgPool) {
     let path = format!("{}.PDF", pdf.link.id);
     assert_eq!(catalog.resolve(&path).await.unwrap().pages, Some(3));
 
+    // That a page cannot be drawn is remembered: nobody is asked again.
+    let broken = publish_as(&catalog, b"%PDF-1.4 broken".to_vec(), ".pdf", None).await;
+    assert_eq!(draw(&broken).await, Err(MediaError::Invalid));
+    let gone = SandboxConfig {
+        socket: Some(root.path().join("gone.sock")),
+        ..config.clone()
+    };
+    let again = media::poster_with(&broken, &catalog, &gone, &cache, root.path()).await;
+    assert_eq!(again, Err(MediaError::Invalid));
+
+    // Too large, before anything is copied.
+    let small = SandboxConfig {
+        picture_max_bytes: pdf.size - 1,
+        ..config.clone()
+    };
+    let none = PosterCache::new(2, 8, 1024);
+    let large = media::poster_with(&pdf, &catalog, &small, &none, root.path()).await;
+    assert_eq!(large, Err(MediaError::TooLarge));
+
     // Only what is called a PDF, too.
     let other = publish_as(&catalog, support::pdf(1, BLUE), ".txt", None).await;
     assert!(!media::has_poster(&other));

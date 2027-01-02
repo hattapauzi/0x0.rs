@@ -987,11 +987,14 @@ async fn run_serve(settings: Settings) -> Result<(), &'static str> {
     let catalog = with_scorer(catalog, scoring)
         .with_scan_slots(settings.scan_uploads)
         .with_score_slots(settings.scan_nsfw_uploads);
-    let media_config = Arc::new(SandboxConfig::with_socket_and_scratch(
-        settings.media_sandbox_socket,
-        settings.public.max_bytes,
-        settings.public.scratch_dir().to_path_buf(),
-    ));
+    let media_config = Arc::new(SandboxConfig {
+        picture_max_bytes: settings.media_max_input_bytes,
+        ..SandboxConfig::with_socket_and_scratch(
+            settings.media_sandbox_socket,
+            settings.public.max_bytes,
+            settings.public.scratch_dir().to_path_buf(),
+        )
+    });
     let metrics = Arc::new(Metrics::default());
     let limiter = Limiter::new(pool.clone(), limit_config).with_metrics(Arc::clone(&metrics));
     let staff = Staff::new(pool.clone());

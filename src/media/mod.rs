@@ -28,8 +28,7 @@ use zune_jpeg::{
 
 use crate::{
     catalog::{
-        ByteClass, ByteKind, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved,
-        Staged,
+        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved, Staged,
         nsfw::{Mode, Policy},
         purge::DERIVATIVE_TTL,
     },
@@ -69,6 +68,8 @@ pub const POSTER_CACHE_MAX_ENTRIES: usize = 64;
 pub const POSTER_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Wall-clock deadline for fetching a source video into scratch.
 pub const POSTER_SOURCE_DEADLINE: Duration = Duration::from_secs(2 * 60);
+/// For the score of a PDF's first page.
+pub const SCORE_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaError {
@@ -1206,7 +1207,7 @@ pub async fn poster_with_limiter(
         .get(&key);
     if let Some(bytes) = cached {
         match catalog.verify_resolved(file).await {
-            // Empty stands for a page over the threshold.
+            // Empty stands for a page that cannot be drawn or is over the threshold.
             Ok(()) if bytes.is_empty() => return Err(MediaError::Invalid),
             Ok(()) => return Ok(bytes),
             Err(err) => {
@@ -1220,9 +1221,10 @@ pub async fn poster_with_limiter(
         }
     }
 
-    if file.size > config.max_input_bytes {
+    if file.size > config.picture_max_bytes {
         return Err(MediaError::TooLarge);
     }
+    let first_page = matches!(drawn, Drawn::FirstPage);
     let work_permit = if let Some((limiter, rate_key)) = admission {
         Some(
             limiter
@@ -1246,7 +1248,11 @@ pub async fn poster_with_limiter(
     if let Some(permit) = work_permit {
         let _ = permit.release().await;
     }
-    let jpeg = result?;
+    let jpeg = match result {
+        // Remembered, or one PDF asked for again and again would keep the sidecar busy.
+        Err(MediaError::Invalid | MediaError::Timeout) if first_page => Bytes::new(),
+        result => result?,
+    };
 
     // Re-authorize after extraction and permit release before caching/returning
     // so revocation during extraction or permit settlement never leaks or caches bytes.
@@ -1281,7 +1287,7 @@ async fn draw_uncached(
     // Dropping the copy on timeout removes it, so no full copy outlives a purge.
     let mut scratch = tokio::time::timeout(cache.source_deadline, async {
         let opened = catalog.open_resolved(file, None).await?;
-        Scratch::materialize(scratch_root, opened.stream, config.max_input_bytes)
+        Scratch::materialize(scratch_root, opened.stream, config.picture_max_bytes)
             .await
             .map_err(|err| match err {
                 crate::storage::StoreError::TooLarge => MediaError::TooLarge,
@@ -1303,10 +1309,14 @@ async fn draw_uncached(
     };
     drop(scratch);
     catalog.save_pages(&file.link, page.pages).await?;
-    if let Some(policy) = judge
-        && score_page(&page.jpeg, catalog, &policy, scratch_root).await? > policy.threshold
-    {
-        return Ok(Bytes::new());
+    if let Some(policy) = judge {
+        let score = score_page(&page.jpeg, catalog, &policy, scratch_root);
+        let score = tokio::time::timeout(SCORE_PAGE_TIMEOUT, score)
+            .await
+            .map_err(|_| MediaError::Unavailable)??;
+        if score > policy.threshold {
+            return Ok(Bytes::new());
+        }
     }
     Ok(page.jpeg)
 }
@@ -1322,14 +1332,10 @@ async fn score_page(
     let mut copy = Scratch::materialize(scratch_root, stream, MAX_POSTER_BYTES as u64)
         .await
         .map_err(|_| MediaError::Unavailable)?;
-    let facts = FileFacts {
-        kind: ByteKind::Binary,
-        class: ByteClass::Format("jpeg".into()),
-        revision: Some(1),
-        media: None,
-    };
-    let taken: Vec<Frame> = frames(&mut copy, &facts, policy.sampling, config)
-        .await?
+    // Not through `frames`: its slots are for the check of uploads.
+    let taken: Vec<Frame> = sandbox::run_raster_frames(&mut copy, "jpeg", policy.sampling, config)
+        .await
+        .map_err(|_| MediaError::Unavailable)?
         .into_iter()
         .map(|sampled| sampled.frame)
         .collect();
