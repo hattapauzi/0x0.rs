@@ -3657,7 +3657,7 @@ fn long_slow_video(dir: &Path) -> Vec<u8> {
     ]);
     ffmpeg(&[
         "-stream_loop",
-        "79",
+        "159",
         "-i",
         part.to_str().unwrap(),
         "-c",
@@ -3917,13 +3917,13 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
     };
 
     for (kind, base) in [("local", &local_base), ("sidecar", &sidecar_base)] {
-        // Frame 0 flushes as soon as frame 1000 arrives (~0.3s), while 150s takes ~4s to reach:
+        // Frame 0 flushes as soon as frame 1000 arrives (~0.3s), while 300s takes over 3s to reach:
         // timeout at 1600ms yields partial frames with complete: false.
         let partial_cfg = SandboxConfig {
             frames_timeout: Duration::from_millis(1600),
             ..base.clone()
         };
-        let partial = pictures_of("mp4", &long, Pick::At(vec![0, 1000, 150_000]), &partial_cfg)
+        let partial = pictures_of("mp4", &long, Pick::At(vec![0, 1000, 300_000]), &partial_cfg)
             .await
             .unwrap_or_else(|e| panic!("{kind} partial: {e}"));
         assert!(!partial.complete, "{kind}");
@@ -3934,13 +3934,13 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
         );
         assert_eq!(partial.frames[0].at_ms, 0, "{kind}");
 
-        // Ask only for 150s with short timeout: 0 frames so far -> Timeout.
+        // Ask only for 300s with short timeout: 0 frames so far -> Timeout.
         let none_cfg = SandboxConfig {
             frames_timeout: Duration::from_millis(200),
             ..base.clone()
         };
         assert_eq!(
-            pictures_of("mp4", &long, Pick::At(vec![150_000]), &none_cfg)
+            pictures_of("mp4", &long, Pick::At(vec![300_000]), &none_cfg)
                 .await
                 .err(),
             Some(MediaError::Timeout),
@@ -3955,7 +3955,7 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
         );
     }
 
-    // Decoder stops after last wanted picture: asking At([0]) on 100s video finishes fast.
+    // Decoder stops after last wanted picture: asking At([0]) on a 320s video finishes fast.
     let started = Instant::now();
     let early = pictures_of("mp4", &long, Pick::At(vec![0]), &sidecar_base)
         .await
@@ -4035,7 +4035,7 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
     let job1 = {
         let (long, cfg) = (long.clone(), job1_cfg);
         tokio::spawn(async move {
-            pictures_of("mp4", &long, Pick::At(vec![0, 1000, 150_000]), &cfg).await
+            pictures_of("mp4", &long, Pick::At(vec![0, 1000, 300_000]), &cfg).await
         })
     };
     sleep(Duration::from_millis(200)).await;

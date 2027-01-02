@@ -6,7 +6,8 @@ Description=0x0 frames sandbox for NSFW scoring
 User=zero-host
 Group=zero-host
 # --max-input-bytes is SCAN_NSFW_MAX_BYTES. /tmp must hold it plus 16 MiB, and MemoryMax counts
-# /tmp too: raise the three together.
+# /tmp too: raise the three together. A video is decoded with one thread for
+# each whole 100% of CPUQuota, up to 4; each after the first can need about 150M more for 4K.
 ExecStart=/usr/local/bin/0x0 media-sandbox --socket /run/0x0-frames/sandbox.sock --max-input-bytes 100663296
 RuntimeDirectory=0x0-frames
 RuntimeDirectoryMode=0700

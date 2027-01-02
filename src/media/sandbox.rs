@@ -78,6 +78,10 @@ const MAX_FSIZE_BYTES: u64 = 8 * 1024 * 1024;
 // Calibrated on host ffmpeg n9.1 (shared vulkan/placebo/llvm libs) and Debian ffmpeg 5.1.9
 // for 720p MP4/WebM probing and poster extraction.
 const MAX_VIRTUAL_MEM_BYTES: u64 = 1024 * 1024 * 1024;
+// What each decoder thread after the first adds: about 250 MiB for 8K 10-bit HEVC.
+const DECODE_THREAD_MEM_BYTES: u64 = 256 * 1024 * 1024;
+/// Past this many threads, memory grows more than speed.
+const MAX_DECODE_THREADS: usize = 4;
 // Calibrated for 512 MiB image::Limits::max_alloc + single-threaded Rust runtime.
 const RASTER_MAX_CPU_SECS: u64 = 6;
 const RASTER_MAX_VIRTUAL_MEM_BYTES: u64 = 768 * 1024 * 1024;
@@ -596,6 +600,17 @@ impl SpawnLimits {
         }
     }
 
+    /// For a decoder with `threads` threads, each of which uses CPU time and memory.
+    fn decode(wall_timeout: Duration, threads: usize) -> Self {
+        let threads = threads as u64;
+        let one = Self::media(wall_timeout);
+        Self {
+            cpu_secs: one.cpu_secs.saturating_mul(threads),
+            as_bytes: one.as_bytes + (threads - 1) * DECODE_THREAD_MEM_BYTES,
+            ..one
+        }
+    }
+
     fn raster() -> Self {
         Self {
             cpu_secs: RASTER_MAX_CPU_SECS,
@@ -1110,6 +1125,15 @@ struct FrameJob<'a> {
 }
 
 impl FrameJob<'_> {
+    /// As many as the sidecar has CPUs, by its container's or unit's limit. Without one the
+    /// job runs beside the server, and gets one.
+    fn threads(&self) -> usize {
+        if self.bwrap {
+            return 1;
+        }
+        std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(MAX_DECODE_THREADS))
+    }
+
     async fn run<T, F: Future<Output = Result<T, MediaError>>>(
         &self,
         program: &Path,
@@ -1130,7 +1154,7 @@ impl FrameJob<'_> {
             cmd,
             read_stdout,
             wall,
-            SpawnLimits::media(wall),
+            SpawnLimits::decode(wall, self.threads()),
             self.bwrap,
             ruleset,
         )
@@ -1355,33 +1379,8 @@ impl FrameJob<'_> {
             chosen.len() + 1
         }
         .to_string();
-        let mut args = vec!["-v", "error", "-nostdin"];
-        args.extend(frames_input_args(self.format, false));
-        args.extend([
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-copyts",
-            "-i",
-            input,
-            "-map",
-            "0:V:0",
-            "-sn",
-            "-dn",
-            "-an",
-            "-vf",
-            &filter,
-            "-fps_mode",
-            "passthrough",
-            "-frames:v",
-            &limit,
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]);
+        let threads = self.threads().to_string();
+        let args = decode_args(self.format, &threads, input, &filter, &limit);
         let wanted = chosen.len();
         let found = self
             .run(&self.config.ffmpeg_bin, &args, |mut out| async move {
@@ -1472,6 +1471,46 @@ fn frames_input_args(format: VideoFormat, edits: bool) -> Vec<&'static str> {
             args.extend(["-ignore_editlist", "1"]);
         }
     }
+    args
+}
+
+fn decode_args<'a>(
+    format: VideoFormat,
+    threads: &'a str,
+    input: &'a str,
+    filter: &'a str,
+    limit: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec!["-v", "error", "-nostdin"];
+    args.extend(frames_input_args(format, false));
+    args.extend([
+        "-threads",
+        threads,
+        "-filter_threads",
+        "1",
+        "-copyts",
+        "-i",
+        input,
+        "-map",
+        "0:V:0",
+        "-sn",
+        "-dn",
+        "-an",
+        // The encoder's: else one for each CPU of the host, and 64 MiB of address space each.
+        "-threads",
+        "1",
+        "-vf",
+        filter,
+        "-fps_mode",
+        "passthrough",
+        "-frames:v",
+        limit,
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]);
     args
 }
 
@@ -2053,7 +2092,7 @@ async fn spawn_and_collect_inner<T, F: Future<Output = Result<T, MediaError>>>(
             set_rlimit(libc::RLIMIT_AS, limits.as_bytes)?;
             // RLIMIT_NPROC is accounted per real UID on Linux and would collide with sibling
             // host processes/threads under the same UID; Docker Compose enforces `pids_limit: 64`
-            // on the dedicated `media` sidecar, and ffmpeg runs with `-threads 1`.
+            // on the dedicated `media` sidecar, and ffmpeg runs with few threads.
             if let Some(rfd) = landlock_fd {
                 restrict_with_ruleset(rfd)?;
             }
@@ -3264,6 +3303,39 @@ mod tests {
             .into_iter()
             .map(|sampled| (sampled.at_ms, sampled.frame.rgb().to_vec()))
             .collect())
+    }
+
+    #[test]
+    fn decoder_threads_follow_the_cpus_and_the_encoder_gets_one() {
+        for threads in ["1", "4"] {
+            let args = decode_args(VideoFormat::Mp4, threads, "/in/input", "null", "3");
+            let input = args.iter().position(|arg| *arg == "-i").unwrap();
+            let given = |args: &[&str]| -> Vec<String> {
+                args.windows(2)
+                    .filter(|pair| pair[0] == "-threads")
+                    .map(|pair| pair[1].to_owned())
+                    .collect()
+            };
+            assert_eq!(given(&args[..input]), [threads]);
+            assert_eq!(given(&args[input..]), ["1"]);
+        }
+    }
+
+    #[test]
+    fn limits_grow_with_the_decoder_threads() {
+        let wall = Duration::from_secs(120);
+        let media = SpawnLimits::media(wall);
+        let one = SpawnLimits::decode(wall, 1);
+        assert_eq!(
+            (one.cpu_secs, one.as_bytes),
+            (media.cpu_secs, media.as_bytes)
+        );
+        // Busy on every thread to the end, it is the clock that stops the job.
+        let four = SpawnLimits::decode(wall, 4);
+        assert!(four.cpu_secs > 4 * 120);
+        // 8K 10-bit HEVC, measured with Debian's ffmpeg 5.1.
+        assert!(SpawnLimits::decode(wall, 2).as_bytes > 1231 << 20);
+        assert!(four.as_bytes > 1659 << 20);
     }
 
     /// The order of a packet list whose pictures are shown in the order `times`.

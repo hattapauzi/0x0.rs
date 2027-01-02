@@ -89,7 +89,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `PREVIEWS_MEMORY` | `512m` | Memory limit of `previews`, which takes the pictures for [staff previews](#previews) and includes its temporary space. It uses little while idle. |
 | `PREVIEWS_TMP` | `128m` | Temporary space of `previews`, in memory. Must be more than `SCAN_NSFW_MAX_BYTES` plus 16 MiB, or `previews` does not start. |
 | `PREVIEWS_PIDS` | `64` | Process and thread limit of `previews`. |
-| `PREVIEWS_CPUS` | `1.0` | CPUs of `previews`. Fewer make previews of long videos slower or incomplete. |
+| `PREVIEWS_CPUS` | `1.0` | CPUs of `previews`. Fewer make previews of long videos slower or incomplete. A video is decoded with one thread for each whole CPU, up to 4; raise `PREVIEWS_MEMORY` with it, as for `frames`. |
 | `CLAMAV_MEMORY` | `3g` | Memory limit of `clamav`. A [signature update peaks at about 1.8 GiB](#malware-scanning). |
 | `CLAMAV_PIDS` | `64` | Process and thread limit of `clamav`. |
 
@@ -355,7 +355,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_PIDS` | `64` | Process and thread limit of `nsfw` and `model`. The scorer uses about `NSFW_THREADS` plus 3, so keep this well above `NSFW_THREADS`, which goes up to 256. |
 | `NSFW_FRAMES_TMP` | `128m` | Temporary space of `frames`, in memory. Must be more than `SCAN_NSFW_MAX_BYTES` plus 16 MiB, or `frames` does not start. |
 | `NSFW_FRAMES_MEMORY` | `512m` | Memory limit of `frames`, which includes that temporary space. It used about 123 MiB beside the video for 120 pictures. |
-| `NSFW_FRAMES_CPUS` | `1.0` | CPUs of `frames`. Fewer make long videos run out of time. |
+| `NSFW_FRAMES_CPUS` | `1.0` | CPUs of `frames`. Fewer make long videos run out of time. A video is decoded with one thread for each whole CPU, up to 4. Each thread after the first can need about 150 MiB more for 4K: raise `NSFW_FRAMES_MEMORY` with it. |
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
@@ -372,7 +372,7 @@ PREVIEWS_MEMORY=768m
 SCRATCH_SIZE=3g
 ```
 
-The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower. It then shows as failed, and is published unchecked. A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
+The whole video is decoded, so a long one can run out of time: with one CPU and the default 120 s, about 30 minutes of 1080p30 is the most. Camera footage can be slower: on a 2.1 GHz Xeon, 55 seconds of 4K30 took 135 s. It then shows as failed, and is published unchecked. To check such videos, raise `NSFW_FRAMES_CPUS`, `SCAN_NSFW_DECODE_SECONDS` or both. A video of several hours runs into this limit: every try holds `frames` for the full `SCAN_NSFW_DECODE_SECONDS` (120 s), and other videos wait.
 
 ### Natively (Debian)
 
