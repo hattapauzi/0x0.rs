@@ -28,7 +28,10 @@ use crossterm::{
     cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste, EventStream},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use futures_util::StreamExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -175,7 +178,7 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
     let mut guard = TerminalGuard::enter()?;
     app.pixels = picture::Pixels::detect(app.colours);
     // A terminal that does not know the question may have printed it.
-    let _ = guard.terminal.clear();
+    let _ = execute!(io::stdout(), Clear(ClearType::All));
     if let Ok(area) = guard.terminal.size() {
         app.size = (area.width, area.height);
     }

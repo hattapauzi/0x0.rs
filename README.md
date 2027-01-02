@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.9.3).** Do **not** deploy v0.9.3 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
+> **Warning — NOT production-ready (v0.9.3).** Do **not** deploy v0.9.3 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.11 limits](#v011-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -631,6 +631,14 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - links on content that staff have ever restricted, even if the restriction was lifted;
 - links on content that is on hold, until the hold ends.
 
+### Upgrading from v0.10
+
+**Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup. There is no new setting.
+
+- The migration adds the `pg_trgm` extension, which comes with PostgreSQL, and an index over the file names. Uploads wait while it is built. The database user must own the database or have `CREATE` on it; otherwise run `CREATE EXTENSION pg_trgm;` as an administrator first. Compose needs nothing.
+- **Rebuild or update the `previews` container together with `app`.** Until both are new, previews of videos and PDFs answer that they are unavailable.
+- **Natively, previews of PDFs need `poppler-utils`** on the server.
+
 ### Upgrading from v0.9
 
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup.
@@ -840,7 +848,7 @@ Open the staff origin in a browser, such as `https://staff.internal.example/`, a
 | Status | Policy, coverage, background jobs, components, storage and settings; problems first. Settings are read only |
 | Accounts, Tokens | Admins only. Create accounts, enable or disable them, change roles and set passwords; issue, list and revoke fetch tokens |
 
-A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. While an uploader's address is shown, **Block this address** fills in the form for a new network block. The field at the top of every page finds a file from its public link, short or long. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
+A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. While an uploader's address is shown, **Block this address** fills in the form for a new network block. The field at the top of every page [finds files](#finding-files) by name or by public link. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
 
 **Previews** are the [same as in the terminal interface](#previews). There is no playback and no download of the file. Nothing is previewed until you press **Show preview**, which is recorded in the audit log. Pictures arrive blurred; **Remove blur** and **Blur again** act on that file only, and the next file starts blurred. Text is shown as plain text, not blurred.
 
@@ -854,7 +862,7 @@ A file's page shows its preview, score against the threshold, reasons, restricti
 
 **Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, apart from the session cookie, which its code cannot read. It clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
 
-Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.9 limits](#v09-limits).
+Not in the dashboard: changing settings, search by uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.11 limits](#v011-limits).
 
 ### Terminal interface
 
@@ -879,7 +887,7 @@ Run it on your own machine, or on any host that can reach the staff origin, over
 
 | Where | Keys |
 | --- | --- |
-| Everywhere | `/` finds a file from its public link, short or long, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
+| Everywhere | `/` [finds files](#finding-files) by name or by public link, `r` reloads, `?` help, `q` or `Ctrl-C` quits, `Esc` goes back |
 | Lists | arrows move, `PageDown` loads more, `Enter` opens, `Space` selects (at most 100), `a` acts on the selection or the current row |
 | A file | `a` acts, `v` previews, `Left`/`Right` change the picture, arrows scroll, `PageDown` also loads further links and history, `b` blocks the uploader's address, `p` retries a purge (Admin) |
 | Networks | `n` blocks a network, `d` removes a block, `Enter` shows its links, `a` acts on all of them |
@@ -887,6 +895,18 @@ Run it on your own machine, or on any host that can reach the staff origin, over
 | Tokens | `n` issue, `d` revoke |
 
 A pasted link or password goes into the field that is open, or nowhere: pasted letters never act as keys.
+
+#### Finding files
+
+`/` in the terminal interface, and the field at the top of the [dashboard](#dashboard), search all files while you type, including blocked and expired ones:
+
+1. names that contain every word you typed, in any order;
+2. then names with those letters in that order, such as `hrep` for `holiday-report.pdf`;
+3. then names that are spelled alike, so a typo still finds them.
+
+The best 100 are shown. Paste a public link, short or long, to open exactly that file. Searching is not written to the audit log; opening a file is recorded as usual. Names are sent in the body of the request, so they do not appear in the access log of a proxy.
+
+**Type** in every list is the extension in the file's name. Where the content is something else, it says so, such as `jpg (really zip)`.
 
 **Actions** show what the server says they affect before anything changes. Press `y` for one target when it can be undone; otherwise type `apply`, or `apply bulk <count>` for several. If the file changed meanwhile, the server refuses and the preview is shown again. Removing single links and restoring a block are offered on a file's page only. A new token is shown once, on the screen; copy it with your terminal.
 
@@ -906,7 +926,11 @@ A pasted link or password goes into the field that is open, or nowhere: pasted l
 - **Text, including Markdown, CSV, source code, SVG and HTML:** the first `preview_text_bytes` as plain text, never rendered.
 - **Anything else** has no preview, and the screen says why.
 
-The terminal draws pictures with coloured half blocks, so they are coarse: enough to recognise the subject, not details. Without true colour it uses 256 colours, and with `NO_COLOR` grey characters. There is no sound, no playback and no download of the file.
+The terminal interface shows real pictures in Kitty, Ghostty, iTerm2 and terminals with Sixel, also over SSH and in `tmux`. It asks the terminal when it starts. Other terminals, and every terminal while a window covers the page, get coloured half blocks: enough to recognise the subject, not details. Without true colour these use 256 colours, and with `NO_COLOR` there are only grey characters.
+
+WezTerm and Konsole say that they know Kitty's pictures but do not draw them this way. On your own machine this is noticed. Over SSH, tell the program: start it with `WEZTERM_EXECUTABLE=1 TERM_PROGRAM=WezTerm` for WezTerm, or `KONSOLE_VERSION=1` for Konsole.
+
+There is no sound, no playback and no download of the file.
 
 Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address. The dashboard says why there is no preview, too.
 
@@ -963,7 +987,7 @@ export STAFF_ENDPOINT=https://staff.internal.example STAFF_LOGIN=admin
 0x0 staff purge retry <subject>
 ```
 
-`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only, parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>` or `?link=<type>/<code>`.
+`file find` turns a reported link into the `subject` and `content_subject` that `inspect` and `action` take. It matches the exact link only ([search by name](#finding-files) is in the terminal interface and the dashboard), parses the URL locally without fetching it, also finds restricted, expired and purged links, and discloses no attribution. In `file find`, `restricted` means the public cannot open the link, while in inspect, preview and network link lists it is only that link's own flag, so `false` there doesn't mean the file is public. The API form is `GET /api/v1/files?link=<id><ext>` or `?link=<type>/<code>`.
 
 Actions are `remove_link`, `quarantine`, `ban`, `set_hold` (`--hold-seconds` or `--hold-until`), `release_hold` (Admin only), `restore`, `purge`, [`allow`](#nsfw-decisions), [`recheck`](#blocked-malware) (Admin only) and [`review`](#reviewed-files). `action apply` prints the impact and applies it only after you type `apply`, or `apply bulk <count>` for a bulk selection; there is no flag to skip this. Output is JSON with control and bidirectional characters escaped.
 
@@ -1069,7 +1093,7 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.10 limits
+### v0.11 limits
 
 - Word, Excel, PowerPoint and OpenDocument files have an icon in chats, not a picture of their content.
 - PDFs that name a font without holding it are drawn with a similar one, or with gaps for scripts that `media` has no font for, such as Chinese or Arabic.
@@ -1077,15 +1101,14 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
-- The [dashboard](#dashboard) shows no larger pictures than the previews above.
 - A reload of one of the dashboard's lists drops the further pages that were loaded: after an action whose rows cannot be changed in place, the list starts again at its first 100.
 - The dashboard's review counts can lag the lists by up to a minute; they show when they were counted.
 - An interrupted upload of purged bytes can leave a private copy for a while, even after the purge reports `complete`. A later `reclaim` run removes it; `purge retry` tries at once.
 - An Admin can lift the ban left by a purge with `restore`, but the purged link stays `451`.
 - Network bulk previews cover at most 100 links at a time.
-- Files are searched by exact link only, not by name or uploader address.
+- Files are not searched by uploader address. With a million names, a search took up to 1 second.
 - [Previews](#previews) show still pictures and plain text, and most files that could not be checked have none.
-- The terminal interface is tested end to end in `tmux` on x86-64 Linux. Other terminals are not tested.
+- The terminal interface is tested end to end in `tmux` on x86-64 Linux. Real pictures were tried in Kitty and Ghostty on Linux; iTerm2, Sixel and pictures through `tmux` were not.
 - The dashboard is tested with Playwright's Chromium, and signing in and out, previews and two actions (allow and quarantine) also with Firefox and WebKit, on x86-64 Linux, in desktop and phone-sized windows. **Not tested:** Safari (WebKit there is not Safari), real phones and tablets, browsers on Windows and macOS, screen readers, and reverse proxies other than the Nginx example.
 
 ## Importing from 0x0-dockerized
