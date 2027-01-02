@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.9.2).** Do **not** deploy v0.9.2 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
+> **Warning — NOT production-ready (v0.9.21).** Do **not** deploy v0.9.21 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
 
 ## Uploading and Downloading (`curl`)
 
