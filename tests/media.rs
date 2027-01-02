@@ -4372,3 +4372,87 @@ async fn images_and_pdfs_have_a_small_picture(pool: PgPool) {
     assert!(!media::has_poster(&other));
     assert_eq!(draw(&other).await, Err(MediaError::Unsupported));
 }
+
+/// Noise does not fit at the first quality.
+#[tokio::test]
+async fn noisy_pictures_are_squeezed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 1u32;
+    let noise = RgbaImage::from_fn(1024, 1024, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = seed.to_le_bytes();
+        Rgba([r, g, b, 255])
+    });
+    let png = dir.path().join("noise.png");
+    fs::write(&png, still(ImageFormat::Png, noise)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args(["decode-raster", "--format", "png", "--thumbnail", "--input"])
+        .arg(&png)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stdout.len() <= media::THUMBNAIL_BYTES,
+        "{}",
+        out.stdout.len()
+    );
+}
+
+#[sqlx::test]
+async fn pictures_for_chats_leave_uploads_alone(pool: PgPool) {
+    let _raster = RASTER_SLOTS.lock().await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let dir = root.path();
+    let with = |worker: PathBuf| SandboxConfig {
+        decode_bin: Some(worker),
+        ..frames_config(dir)
+    };
+
+    // Thumbnails take none of the slots in which uploaded pictures are checked.
+    let drawing = with(script(dir, "draw.sh", "sleep 2"));
+    let checking = with(script(dir, "check.sh", "sleep 0.5; printf '1x1\\n'"));
+    let png = make_raster_bytes(ImageFormat::Png, 4, 4);
+    let facts = Some(MediaFacts::Image {
+        width: 4,
+        height: 4,
+    });
+    let file = publish_as(&catalog, png.clone(), ".png", facts).await;
+    let drawn = tokio::spawn({
+        let (catalog, dir) = (catalog.clone(), dir.to_path_buf());
+        async move { media::poster_with(&file, &catalog, &drawing, &PosterCache::default(), &dir).await }
+    });
+    sleep(Duration::from_millis(300)).await;
+    let uploads = (0..media::MAX_CONCURRENT_RASTER_DECODERS).map(|_| async {
+        let mut scratch = scratch_from(&png, dir).await;
+        media::validate_with(&mut scratch, &format_facts("png"), &checking).await
+    });
+    for checked in futures_util::future::join_all(uploads).await {
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+    assert!(!drawn.is_finished());
+    assert!(drawn.await.unwrap().is_err());
+
+    // A PDF that takes forever ends before a video has waited too long for its turn.
+    let slow = SandboxConfig {
+        // The sandbox runs programs of the system only, so the file is the script.
+        pdfinfo_bin: "/usr/bin/bash".into(),
+        ..frames_config(dir)
+    };
+    let config = SandboxConfig {
+        socket: Some(test_sidecar(dir, slow)),
+        ..frames_config(dir)
+    };
+    let mut pdf = scratch_from(b"sleep 60", dir).await;
+    let mut other = scratch_from(b"sleep 60", dir).await;
+    let mut video = scratch_from(&make_video_bytes("mp4"), dir).await;
+    let (page, (second, probe)) = tokio::join!(sandbox::first_page(&mut pdf, &config), async {
+        sleep(Duration::from_millis(300)).await;
+        tokio::join!(
+            sandbox::first_page(&mut other, &config),
+            sandbox::probe_video(&mut video, VideoFormat::Mp4, &config)
+        )
+    });
+    assert_eq!(page, Err(MediaError::Timeout));
+    assert_eq!(second, Err(MediaError::Busy));
+    assert!(probe.is_ok(), "{probe:?}");
+}

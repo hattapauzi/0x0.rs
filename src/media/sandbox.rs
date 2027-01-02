@@ -31,8 +31,8 @@ use tokio::{
 
 use super::{
     Background, MAX_MEDIA_DIMENSION, MAX_PICTURES_AT, MAX_POSTER_BYTES, MAX_PROBE_BYTES,
-    MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, THUMBNAIL_SIDE,
-    choose, mp4, random,
+    MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, THUMBNAIL_BYTES,
+    THUMBNAIL_QUALITIES, THUMBNAIL_SIDE, choose, mp4, random,
 };
 use crate::{
     nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
@@ -543,6 +543,9 @@ pub struct SandboxConfig {
 
 /// Default wall-clock deadline for one isolated probe or poster job.
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a PDF's first page. Less than a probe waits for its turn, so that no PDF costs the video
+/// of another upload its preview.
+const PDF_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default wall-clock deadline for the frames of one file.
 pub const FRAMES_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -841,7 +844,7 @@ pub async fn first_page(
             out_dir: &out_dir,
             bwrap: true,
             format: VideoFormat::Mp4,
-            deadline: Instant::now() + config.timeout,
+            deadline: Instant::now() + config.timeout.min(PDF_TIMEOUT),
         };
         job.first_page().await?.into()
     };
@@ -1289,25 +1292,32 @@ impl FrameJob<'_> {
             .await?;
         let pages = parse_page_count(&info).ok_or(MediaError::Invalid)?;
         let side = THUMBNAIL_SIDE.to_string();
-        let args = [
-            "-q",
-            "-f",
-            "1",
-            "-l",
-            "1",
-            "-singlefile",
-            "-scale-to",
-            &side,
-            "-jpeg",
-            "-jpegopt",
-            "quality=80",
-            input,
-        ];
-        let jpeg = self
-            .run(&self.config.pdftoppm_bin, &args, |out| {
-                read_bounded(out, MAX_POSTER_BYTES)
-            })
-            .await?;
+        let mut jpeg = Vec::new();
+        for quality in THUMBNAIL_QUALITIES {
+            let quality = format!("quality={quality}");
+            let args = [
+                "-q",
+                "-f",
+                "1",
+                "-l",
+                "1",
+                "-singlefile",
+                "-scale-to",
+                &side,
+                "-jpeg",
+                "-jpegopt",
+                &quality,
+                input,
+            ];
+            jpeg = self
+                .run(&self.config.pdftoppm_bin, &args, |out| {
+                    read_bounded(out, MAX_POSTER_BYTES)
+                })
+                .await?;
+            if jpeg.len() <= THUMBNAIL_BYTES {
+                break;
+            }
+        }
         validate_poster_jpeg(&jpeg)?;
         Ok([&pages.to_be_bytes()[..], &jpeg].concat())
     }
@@ -3168,7 +3178,7 @@ async fn handle_sidecar_conn(
                 () = hung_up(client) => return Ok(()),
             }
         }
-        _ if !matches!(op, OP_PROBE | OP_PDF) => match job_lock.try_lock_owned() {
+        _ if op != OP_PROBE => match job_lock.try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
         },
@@ -3277,7 +3287,7 @@ async fn handle_sidecar_conn(
             out_dir: &out_dir,
             bwrap: false,
             format,
-            deadline: Instant::now() + config.timeout,
+            deadline: Instant::now() + config.timeout.min(PDF_TIMEOUT),
         };
         return match job.first_page().await {
             Ok(answer) => write_sidecar_response(&mut stream, STATUS_OK, &answer).await,

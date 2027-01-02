@@ -33,12 +33,12 @@ An upload answers with a short link such as `https://files.example/mp4/4uhD_5ct-
 
   | File | In the chat |
   | --- | --- |
-  | Picture | The picture, at most 1024 pixels a side (a GIF as it is), its type, size and dimensions |
+  | Picture | The picture, at most 1024 pixels a side and about 300 KB (a GIF as it is), its type, size and dimensions |
   | Video | A still, the size, length and dimensions |
   | PDF | The first page, the size and the number of pages |
   | Anything else, such as Word, Excel, ZIP and text | An icon for that kind of file, its type and size |
 
-  A PDF has the PDF icon instead while its page cannot be drawn: it is damaged, has a password, is over `MEDIA_MAX_INPUT_BYTES`, or takes too long. In the NSFW mode [`reject`](#nsfw-check) the first page must also have a score within the threshold; the PDF itself is not checked and stays available. An upload waits up to 10 seconds for its picture, as applications ask for it at once.
+  A PDF has the PDF icon instead while its page cannot be drawn: it is damaged, has a password, is over `MEDIA_MAX_INPUT_BYTES`, or takes over 4 seconds. In the NSFW mode [`reject`](#nsfw-check) the first page must also have a score within the threshold; the PDF itself is not checked and stays available. An upload waits up to 10 seconds for its picture, as applications ask for it at once.
 - **`curl` and `wget`** get a `302` to the long link. Add `-L` to follow it. For pictures, videos and text the long link is a page too; to get the file itself, put `/download` before the path of the long link:
 
   ```bash
@@ -1072,7 +1072,7 @@ Deleting rows cannot reach database backups, WAL archives or proxy access logs: 
 
 - Word, Excel, PowerPoint and OpenDocument files have an icon in chats, not a picture of their content.
 - PDFs that name a font without holding it are drawn with a similar one, or with gaps for scripts that `media` has no font for, such as Chinese or Arabic.
-- Each chat application decides how it shows a link. The previews were tried with WhatsApp and Discord.
+- Each chat application decides how it shows a link. WhatsApp and Discord were tried with a page of the same form, before PDFs and icons were added; no others were tried.
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.

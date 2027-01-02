@@ -17,7 +17,7 @@ use zero_host::{
         policy::{DestinationPolicy, parse_initial_url},
     },
     limits::{Class, LimitError, Permit, RateKey},
-    media,
+    media::{self, MediaError},
     metrics::{Metrics, UploadOutcome, UploadSource},
     names::{NameError, canonicalize},
     scan::Scanner,
@@ -561,7 +561,11 @@ async fn draw_picture(state: &PublicState, link: &Link) {
     if let Ok(file) = state.catalog.resolve(&path).await {
         let (config, cache) = (&state.media_config, &state.poster_cache);
         let scratch = state.settings.scratch_dir();
-        let _ = media::poster_with(&file, &state.catalog, config, cache, scratch).await;
+        while let Err(MediaError::Busy) =
+            media::poster_with(&file, &state.catalog, config, cache, scratch).await
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 

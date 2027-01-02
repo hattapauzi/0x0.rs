@@ -51,6 +51,10 @@ const MAX_RASTER_AXIS: u32 = 65_535;
 pub const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
 /// Longest side of a picture for chats, of an image or a PDF's first page.
 pub const THUMBNAIL_SIDE: u32 = 1024;
+/// WhatsApp documents 600 KB as its limit for such a picture; it once was 300 KB.
+pub const THUMBNAIL_BYTES: usize = 300_000;
+/// The JPEG qualities to try, until the picture is no larger than [`THUMBNAIL_BYTES`].
+const THUMBNAIL_QUALITIES: [u8; 4] = [80, 50, 25, 10];
 /// Maximum byte length for ffprobe JSON output (64 KiB).
 pub const MAX_PROBE_BYTES: usize = 64 * 1024;
 /// Wall-clock deadline for raster validation.
@@ -616,11 +620,20 @@ fn write_thumbnail(format: ImageFormat, input_path: &Path) -> Result<(), MediaEr
             *to = ((u32::from(from) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
         }
     }
+    let mut jpeg = Vec::new();
+    for quality in THUMBNAIL_QUALITIES {
+        jpeg.clear();
+        JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&rgb)
+            .map_err(|_| MediaError::Unavailable)?;
+        if jpeg.len() <= THUMBNAIL_BYTES {
+            break;
+        }
+    }
     let mut out = io::stdout().lock();
-    JpegEncoder::new_with_quality(&mut out, 80)
-        .encode_image(&rgb)
-        .map_err(|_| MediaError::Unavailable)?;
-    out.flush().map_err(|_| MediaError::Unavailable)
+    out.write_all(&jpeg)
+        .and_then(|()| out.flush())
+        .map_err(|_| MediaError::Unavailable)
 }
 
 /// Entrypoint for `0x0 decode-raster --pictures`, writing picture records (with background byte).
@@ -1282,10 +1295,8 @@ async fn draw_uncached(
 
     let page = match drawn {
         Drawn::Video(format) => return sandbox::extract_poster(&mut scratch, format, config).await,
+        // Not in the slots of uploads, which would lose their preview for good.
         Drawn::Image(token) => {
-            let _permit = Arc::clone(raster_slots())
-                .try_acquire_owned()
-                .map_err(|_| MediaError::Busy)?;
             return sandbox::run_raster_thumbnail(&mut scratch, token, config).await;
         }
         Drawn::FirstPage => sandbox::first_page(&mut scratch, config).await?,
