@@ -33,12 +33,12 @@ An upload answers with a short link such as `https://files.example/mp4/4uhD_5ct-
 
   | File | In the chat |
   | --- | --- |
-  | Picture | The picture, at most 1024 pixels a side and about 300 KB (a GIF as it is), its type, size and dimensions |
+  | Picture | The picture, at most 1024 pixels a side and about 300 KB (a GIF as it is; over `MEDIA_MAX_INPUT_BYTES` an icon), its type, size and dimensions |
   | Video | A still, the size, length and dimensions |
   | PDF | The first page, the size and the number of pages |
   | Anything else, such as Word, Excel, ZIP and text | An icon for that kind of file, its type and size |
 
-  A PDF has the PDF icon instead while its page cannot be drawn: it is damaged, has a password, is over `MEDIA_MAX_INPUT_BYTES`, or takes over 4 seconds. In the NSFW mode [`reject`](#nsfw-check) the first page must also have a score within the threshold; the PDF itself is not checked and stays available. An upload waits up to 10 seconds for its picture, as applications ask for it at once.
+  A PDF has the PDF icon instead while its page cannot be drawn: it is damaged, has a password, is over `MEDIA_MAX_INPUT_BYTES`, or takes over 4 seconds. The server remembers that for 10 minutes. In the NSFW mode [`reject`](#nsfw-check) the first page must also have a score within the threshold; the PDF itself is not checked and stays available. An upload waits up to 10 seconds for its picture, as applications ask for it at once.
 - **`curl` and `wget`** get a `302` to the long link. Add `-L` to follow it. For pictures, videos and text the long link is a page too; to get the file itself, put `/download` before the path of the long link:
 
   ```bash
@@ -106,7 +106,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | Setting | Default | What it limits |
 | --- | --- | --- |
 | `SCRATCH_SIZE` | `1400m` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each), NSFW-checked or [previewed by staff](#previews), so it must grow with that setting; see [scratch space](#settings-and-limits). |
-| `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video or PDF that `media` makes a picture from, and largest video that it checks. |
+| `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video or PDF that `media` makes a picture from, and largest video that it checks. Larger images have an icon in chats. |
 | `MEDIA_TMP` | `128m` | Temporary space of `media`, in memory. Must be more than `MEDIA_MAX_INPUT_BYTES` plus 16 MiB, or `media` does not start. |
 | `MEDIA_MEMORY` | `512m` | Memory limit of `media`, which includes that temporary space. |
 | `MEDIA_PIDS` | `64` | Process and thread limit of `media`. |
@@ -384,7 +384,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | `NSFW_FRAMES_PIDS` | `64` | Process and thread limit of `frames`. |
 | `SCAN_NSFW_SCORER_SOCKET`, `SCAN_NSFW_FRAMES_SOCKET` | set by Compose | Server and worker: where the two services listen. |
 
-**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus 2 × `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (384 MiB) for [staff previews](#previews), which keep two copies of a picture while they decode it and one of a video, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. That is 1376 MiB, which the default of `1400m` fits. Several large files inspected at once need more. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
+**Scratch space.** With Compose, `app` keeps these copies in `SCRATCH_SIZE`, in memory. Allow at least (`SCAN_NSFW_UPLOADS` + `SCAN_NSFW_DECODERS`) × `SCAN_NSFW_MAX_BYTES`, which is 480 MiB with the defaults, plus 2 × `ACCESS_PREVIEWS` × `SCAN_NSFW_MAX_BYTES` (384 MiB) for [staff previews](#previews), which keep two copies of a picture while they decode it and one of a video, plus `PUBLIC_MAX_BYTES` (512 MiB) for one large ZIP archive or video being inspected. That is 1376 MiB, which the default of `1400m` fits. Several large files inspected at once need more, and so do pictures for chats while they are made: up to 4 × `MEDIA_MAX_INPUT_BYTES` (384 MiB) when large images come in together. Raise it with any of these settings. When it is full, large ZIP archives and NSFW checks in `reject` answer `503`, and a video is stored without a preview.
 
 For example, to check videos up to 256 MiB:
 
@@ -654,6 +654,7 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 - **The long link of a PDF opens in the browser** instead of saving the file. Use `/download/` to save it.
 - **Natively, install `poppler-utils`** beside `ffmpeg` and `bubblewrap` for the first pages of PDFs, and `fonts-liberation` for PDFs that do not hold their fonts. Without Poppler they have an icon. With Compose, `media` has both.
 - **Rebuild or update `media` together with `app`.** An older `media` does not draw PDFs.
+- **Upgrade at a quiet time.** While the migration builds an index, a v0.9 server that still runs answers neither uploads nor downloads. `packaging/deploy/update` stops it first.
 
 ### Upgrading from v0.8
 

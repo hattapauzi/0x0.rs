@@ -24,7 +24,7 @@ use super::{
 use crate::{
     csv::{CsvCache, MAX_INDEX_DURATION},
     jobs::{JobError, Lease},
-    media::{POSTER_SOURCE_DEADLINE, PosterCache, sandbox::JOB_TIMEOUT},
+    media::{POSTER_SOURCE_DEADLINE, PosterCache, SCORE_PAGE_TIMEOUT, sandbox::JOB_TIMEOUT},
     staff::{
         Permission, Principal,
         audit::{self, AuditAction, AuditActor, AuditEvent, AuditReason},
@@ -39,11 +39,13 @@ pub const DERIVATIVE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_DERIVATIVE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 // Every deadline on in-flight derivation must fit in that room. A poster fetches its
-// source and then runs one job, which the sidecar client allows two extra seconds.
+// source and then runs one job, which the sidecar client allows two extra seconds. A PDF's
+// page is scored after that.
 const _: () = {
     let room = MAX_DERIVATIVE_LIFETIME.as_secs() - DERIVATIVE_TTL.as_secs();
     assert!(MAX_INDEX_DURATION.as_secs() < room);
-    assert!(POSTER_SOURCE_DEADLINE.as_secs() + JOB_TIMEOUT.as_secs() + 2 < room);
+    let poster = POSTER_SOURCE_DEADLINE.as_secs() + JOB_TIMEOUT.as_secs() + 2;
+    assert!(poster + SCORE_PAGE_TIMEOUT.as_secs() < room);
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

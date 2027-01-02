@@ -85,7 +85,8 @@ pub async fn serve(state: &PublicState, kind: &str, code: &str, head: Parts) -> 
             .body(Body::empty())
             .expect("valid redirect");
     }
-    let Ok(html) = page(&file, &state.settings.origin) else {
+    let largest = state.media_config.picture_max_bytes;
+    let Ok(html) = page(&file, &state.settings.origin, largest) else {
         return files::error_response(PublicError::Integrity, accept, Surface::Canonical, is_head);
     };
     builder
@@ -97,7 +98,8 @@ pub async fn serve(state: &PublicState, kind: &str, code: &str, head: Parts) -> 
         .expect("valid short link page")
 }
 
-fn page(file: &Resolved, origin: &str) -> Result<String, askama::Error> {
+/// Files over `largest` get no picture of their own.
+fn page(file: &Resolved, origin: &str, largest: u64) -> Result<String, askama::Error> {
     let target = format!("{}{}", file.link.id, file.link.extension);
     let mime = media::validated_raw_mime(file);
     let mut description = Vec::new();
@@ -129,7 +131,9 @@ fn page(file: &Resolved, origin: &str) -> Result<String, askama::Error> {
             if let (Some(_), Some(MediaFacts::Image { width, height })) = (mime, facts) {
                 description.push(format!("{width}×{height}"));
             }
-            description.extend(file.pages.map(|pages| match pages {
+            // The same bytes under another name are no PDF.
+            let pages = file.pages.filter(|_| media::is_pdf(file));
+            description.extend(pages.map(|pages| match pages {
                 1 => "1 page".to_owned(),
                 pages => format!("{pages} pages"),
             }));
@@ -139,7 +143,7 @@ fn page(file: &Resolved, origin: &str) -> Result<String, askama::Error> {
         // As it is, so that it moves.
         Some("image/gif") => (format!("/raw/{target}"), "summary_large_image"),
         _ if video.is_some() => (format!("/thumb/{target}/poster.jpg"), "player"),
-        _ if media::has_poster(file) => {
+        _ if media::has_poster(file) && file.size <= largest => {
             (format!("/thumb/{target}/poster.jpg"), "summary_large_image")
         }
         _ => {
