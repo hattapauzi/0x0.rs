@@ -51,7 +51,7 @@ use app::{App, Failure, ListFilter, Me, Request, RequestKind};
 
 /// Previews can decode long videos in the sidecar and return up to 1 MiB of text + JSON.
 pub(crate) const PREVIEW_TIMEOUT: Duration = Duration::from_secs(640);
-pub(crate) const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const PREVIEW_MAX_BYTES: usize = 32 * 1024 * 1024;
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn restore_terminal() {

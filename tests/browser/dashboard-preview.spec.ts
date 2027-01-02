@@ -167,7 +167,7 @@ for (const motion of ['no-preference', 'reduce'] as const) {
     const before = audits('picture');
     await show(page).click();
     await expect(picture(page)).toHaveAttribute('src', /^blob:/);
-    await expect.poll(() => picture(page).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(384);
+    await expect.poll(() => picture(page).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(640);
     await page.waitForTimeout(300);
     const filters = await seen();
     expect(filters.length).toBeGreaterThan(2);
@@ -288,8 +288,8 @@ test('a transparent picture shows its white and black versions', async ({ page }
   await expect(preview(page)).toContainText('Picture 1 of 2, on white');
   await button(page, 'Next picture').click();
   await expect(preview(page)).toContainText('Picture 2 of 2, on black');
-  // The server delivers it with its longer side at 384; never drawn beyond twice that.
-  expect((await picture(page).boundingBox())!.width).toBeLessThanOrEqual(768);
+  // The server delivers it with its longer side at 384; never drawn beyond that.
+  expect((await picture(page).boundingBox())!.width).toBeLessThanOrEqual(384);
 });
 
 test('text is plain text, hidden characters written out, and runs nothing', async ({ page }) => {
@@ -374,8 +374,8 @@ test('busy says how long to wait and asks again only on a click; incomplete says
   await show(page).click();
   await expect(preview(page)).toContainText('not every picture could be made');
   expect(await filterOf(page)).toContain('blur(');
-  // Narrower than the pane, so the width is the drawn size: twice the delivered 40.
-  expect((await picture(page).boundingBox())!.width).toBe(80);
+  // Narrower than the pane, so the width is the drawn size: as delivered.
+  expect((await picture(page).boundingBox())!.width).toBe(40);
   expect(sent).toHaveLength(3);
 });
 

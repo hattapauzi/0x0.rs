@@ -20,7 +20,7 @@ use tokio::{
 use zero_host::{
     catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     media::{
-        self, Background, MediaError, Pick, Picture, Pictures, PosterCache, Sampled, Sampling,
+        self, Background, MediaError, Pick, Pictures, PosterCache, Sampled, Sampling,
         sandbox::{self, SandboxConfig, VideoFormat},
     },
     retention::Retention,
@@ -3595,9 +3595,12 @@ async fn frames_from_a_running_sidecar() {
 
 const GREEN: [u8; 3] = [0, 255, 0];
 
-fn picture_pixel(picture: &Picture, x: usize, y: usize) -> [u8; 3] {
-    let at = (y * 384 + x) * 3;
-    picture.frame.rgb()[at..at + 3].try_into().unwrap()
+/// `x` and `y` of 384.
+fn picture_pixel(got: &Pictures, index: usize, x: usize, y: usize) -> [u8; 3] {
+    let (width, height) = media::picture_size(got.size);
+    let (x, y) = (x * width as usize / 384, y * height as usize / 384);
+    let at = (y * width as usize + x) * 3;
+    got.frames[index].rgb[at..at + 3].try_into().unwrap()
 }
 
 async fn pictures_of(
@@ -3701,7 +3704,7 @@ async fn pictures_at_given_times_for_videos_and_animations() {
         assert_eq!(got.frames.len(), 1, "{token}");
         assert_eq!(got.frames[0].at_ms, 2000, "{token}");
         assert_eq!(got.frames[0].background, None, "{token}");
-        assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+        assert_colour(picture_pixel(&got, 0, 192, 192), RED);
 
         // Multiple ascending times, including the first and middle.
         let both = pictures_of(token, bytes, Pick::At(vec![0, 2000]), &config)
@@ -3710,9 +3713,9 @@ async fn pictures_at_given_times_for_videos_and_animations() {
         assert!(both.complete, "{token}");
         assert_eq!(both.frames.len(), 2, "{token}");
         assert_eq!(both.frames[0].at_ms, 0, "{token}");
-        assert_colour(picture_pixel(&both.frames[0], 192, 192), GREEN);
+        assert_colour(picture_pixel(&both, 0, 192, 192), GREEN);
         assert_eq!(both.frames[1].at_ms, 2000, "{token}");
-        assert_colour(picture_pixel(&both.frames[1], 192, 192), RED);
+        assert_colour(picture_pixel(&both, 1, 192, 192), RED);
 
         // A time with no picture -> Invalid.
         assert_eq!(
@@ -3743,7 +3746,7 @@ async fn pictures_at_given_times_for_videos_and_animations() {
     assert_eq!(still_pic.frames.len(), 1);
     assert_eq!(still_pic.frames[0].at_ms, 0);
     assert_eq!(still_pic.frames[0].background, None);
-    assert_colour(picture_pixel(&still_pic.frames[0], 192, 192), RED);
+    assert_colour(picture_pixel(&still_pic, 0, 192, 192), RED);
     assert_eq!(
         pictures_of("png", &still_png, Pick::At(vec![100]), &config)
             .await
@@ -3826,7 +3829,7 @@ async fn pictures_finds_real_flagged_ms_from_frames_including_non_round_fps() {
         assert_eq!(got.frames.len(), 1, "{token}");
         assert_eq!(got.frames[0].at_ms, chosen, "{token}");
         assert_eq!(got.frames[0].background, None, "{token}");
-        assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+        assert_colour(picture_pixel(&got, 0, 192, 192), RED);
     }
 }
 
@@ -3845,10 +3848,10 @@ async fn pictures_apng_hidden_default_and_transparency_backgrounds() {
     assert_eq!(got.frames.len(), 2);
     assert_eq!(got.frames[0].at_ms, 0);
     assert_eq!(got.frames[0].background, None);
-    assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+    assert_colour(picture_pixel(&got, 0, 192, 192), RED);
     assert_eq!(got.frames[1].at_ms, 0);
     assert_eq!(got.frames[1].background, None);
-    assert_colour(picture_pixel(&got.frames[1], 192, 192), BLUE);
+    assert_colour(picture_pixel(&got, 1, 192, 192), BLUE);
 
     // 2. Transparent hidden default + opaque animation frame -> 3 entries at 0 ms,
     // proving background comes from the decoder's record, not by comparing times.
@@ -3860,13 +3863,13 @@ async fn pictures_apng_hidden_default_and_transparency_backgrounds() {
     assert_eq!(got.frames.len(), 3);
     assert_eq!(got.frames[0].at_ms, 0);
     assert_eq!(got.frames[0].background, Some(Background::White));
-    assert_colour(picture_pixel(&got.frames[0], 192, 192), [255, 255, 255]);
+    assert_colour(picture_pixel(&got, 0, 192, 192), [255, 255, 255]);
     assert_eq!(got.frames[1].at_ms, 0);
     assert_eq!(got.frames[1].background, Some(Background::Black));
-    assert_colour(picture_pixel(&got.frames[1], 192, 192), [0, 0, 0]);
+    assert_colour(picture_pixel(&got, 1, 192, 192), [0, 0, 0]);
     assert_eq!(got.frames[2].at_ms, 0);
     assert_eq!(got.frames[2].background, None);
-    assert_colour(picture_pixel(&got.frames[2], 192, 192), [255, 255, 255]);
+    assert_colour(picture_pixel(&got, 2, 192, 192), [255, 255, 255]);
 
     // 3. Transparent still PNG and WebP -> White then Black for one time, even with max_frames=1.
     for (token, format) in [("png", ImageFormat::Png), ("webp", ImageFormat::WebP)] {
@@ -3884,10 +3887,10 @@ async fn pictures_apng_hidden_default_and_transparency_backgrounds() {
             assert_eq!(got.frames.len(), 2, "{token}");
             assert_eq!(got.frames[0].at_ms, 0, "{token}");
             assert_eq!(got.frames[0].background, Some(Background::White), "{token}");
-            assert_colour(picture_pixel(&got.frames[0], 192, 373), [255, 255, 255]);
+            assert_colour(picture_pixel(&got, 0, 192, 373), [255, 255, 255]);
             assert_eq!(got.frames[1].at_ms, 0, "{token}");
             assert_eq!(got.frames[1].background, Some(Background::Black), "{token}");
-            assert_colour(picture_pixel(&got.frames[1], 192, 373), [0, 0, 0]);
+            assert_colour(picture_pixel(&got, 1, 192, 373), [0, 0, 0]);
         }
     }
 }
@@ -4078,7 +4081,7 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
         .unwrap();
     assert!(waited.complete);
     assert_eq!(waited.frames.len(), 1);
-    assert_colour(picture_pixel(&waited.frames[0], 192, 192), RED);
+    assert_colour(picture_pixel(&waited, 0, 192, 192), RED);
 
     // Pick::Sampled on video over OP_PICTURES also succeeds via the sidecar.
     let sampled = pictures_of(
@@ -4208,7 +4211,7 @@ async fn pictures_from_a_running_sidecar() {
     assert_eq!(got.frames.len(), 1);
     assert_eq!(got.frames[0].at_ms, 2000);
     assert_eq!(got.frames[0].background, None);
-    assert_colour(picture_pixel(&got.frames[0], 192, 192), RED);
+    assert_colour(picture_pixel(&got, 0, 192, 192), RED);
 }
 
 #[sqlx::test]

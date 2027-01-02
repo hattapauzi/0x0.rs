@@ -842,7 +842,7 @@ Open the staff origin in a browser, such as `https://staff.internal.example/`, a
 
 A file's page shows its preview, score against the threshold, reasons, restrictions, hold, malware result and last clean scan, links (with the uploader's address while it may still be [disclosed](#attribution-privacy-and-retention)) and history; Admins see the state of a purge there and can retry it. While an uploader's address is shown, **Block this address** fills in the form for a new network block. The field at the top of every page finds a file from its public link, short or long. Lists load further pages with a button. A selection holds at most 100 files of one list. Addresses of pages hold page names and internal IDs only, never file names, links or uploader addresses.
 
-**Previews** are the [same as in the terminal interface](#previews), and larger on screen, not in detail: the server makes pictures of at most 384 × 384 pixels, and the page shows them at no more than twice that size. There are no larger pictures, no playback and no download of the file. Nothing is previewed until you press **Show preview**, which is recorded in the audit log. Pictures arrive blurred; **Remove blur** and **Blur again** act on that file only, and the next file starts blurred. Text is shown as plain text, not blurred.
+**Previews** are the [same as in the terminal interface](#previews). There is no playback and no download of the file. Nothing is previewed until you press **Show preview**, which is recorded in the audit log. Pictures arrive blurred; **Remove blur** and **Blur again** act on that file only, and the next file starts blurred. Text is shown as plain text, not blurred.
 
 **Which visits write audit records.** Lists, Audit and Status write none.
 
@@ -900,8 +900,9 @@ A pasted link or password goes into the field that is open, or nowhere: pasted l
 
 `v` in the terminal interface, and **Show preview** in the [dashboard](#dashboard), show a file. It never opens by itself, and each preview is written to the audit log before anything is shown. The server never sends the original bytes:
 
-- **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 384 × 384 pixels, several for an animation (the moments that the NSFW check flagged, if any), on white and on black for a transparent one.
+- **JPEG, PNG, GIF and WebP:** newly encoded pictures of at most 1024 × 1024 pixels, several for an animation (the moments that the NSFW check flagged, if any), on white and on black for a transparent one.
 - **MP4 and WebM:** up to `preview_pictures` pictures with their times, spread over the moments that the NSFW check flagged, or over the video. When the time runs out, those made so far are shown, possibly none, and marked as incomplete.
+- **PDF:** a picture of the first page, of at most 1024 × 1024 pixels. A page that takes longer than 4 seconds gives none.
 - **Text, including Markdown, CSV, source code, SVG and HTML:** the first `preview_text_bytes` as plain text, never rendered.
 - **Anything else** has no preview, and the screen says why.
 
@@ -911,7 +912,7 @@ Blocked files can be previewed, while the public still gets `451`. Malware never
 
 `preview_seconds` limits the taking of the pictures. With a sidecar it includes waiting for a slot there and copying the file to it, so moments late in very long videos may be missing, and the preview is then marked incomplete. It does not follow `SCAN_NSFW_DECODE_SECONDS`: if you raise that so that longer videos are checked, raise both.
 
-With Compose, previews are made in the `previews` sidecar, apart from uploads and the NSFW check. A native server makes them itself with `bubblewrap` and `ffmpeg` (Debian packages `bubblewrap` and `ffmpeg`), in `STORAGE_SCRATCH`; no extra service is needed. They work with `SCAN_NSFW=off`.
+With Compose, previews are made in the `previews` sidecar, apart from uploads and the NSFW check. A native server makes them itself with `bubblewrap`, `ffmpeg` and Poppler (Debian packages `bubblewrap`, `ffmpeg` and `poppler-utils`), in `STORAGE_SCRATCH`; no extra service is needed. They work with `SCAN_NSFW=off`.
 
 #### Reviewed files
 

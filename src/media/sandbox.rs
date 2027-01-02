@@ -32,7 +32,7 @@ use tokio::{
 use super::{
     Background, MAX_MEDIA_DIMENSION, MAX_PICTURES_AT, MAX_POSTER_BYTES, MAX_PROBE_BYTES,
     MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, THUMBNAIL_BYTES,
-    THUMBNAIL_QUALITIES, THUMBNAIL_SIDE, choose, mp4, random,
+    THUMBNAIL_QUALITIES, THUMBNAIL_SIDE, choose, mp4, picture_size, random,
 };
 use crate::{
     nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
@@ -50,8 +50,6 @@ const OP_PICTURES: u8 = 4;
 const OP_PDF: u8 = 5;
 /// A frame on the wire: its time in ms, big-endian, and its pixels.
 const FRAME_RECORD: usize = 8 + FRAME_BYTES;
-/// A picture on the wire: its time in ms, background tag (0/1/2), and its pixels.
-const PICTURE_RECORD: usize = 8 + 1 + FRAME_BYTES;
 /// The longest a frames job may ask the sidecar for, and its scratch space beyond the input.
 const MAX_FRAMES_TIMEOUT: Duration = Duration::from_secs(600);
 const SCRATCH_HEADROOM: u64 = 16 * 1024 * 1024;
@@ -73,6 +71,15 @@ const STATUS_UNAVAILABLE: u8 = 4;
 const STATUS_TOO_LARGE: u8 = 5;
 /// Only frames jobs answer this.
 const STATUS_UNSUPPORTED: u8 = 6;
+
+/// A picture on the wire: its time in ms, background tag (0/1/2), and its pixels.
+fn picture_record(size: Option<(u32, u32)>) -> usize {
+    8 + 1 + picture_bytes(picture_size(size))
+}
+
+fn picture_bytes((width, height): (u32, u32)) -> usize {
+    width as usize * height as usize * 3
+}
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_FRAME_BYTES: usize = 16;
@@ -1147,18 +1154,21 @@ async fn read_records<R: AsyncRead + Unpin>(
 }
 
 /// One picture record: timestamp, background tag, and pixels.
-async fn read_picture_record<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Picture> {
+async fn read_picture_record<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    size: Option<(u32, u32)>,
+) -> io::Result<Picture> {
     let mut header = [0u8; 9];
     reader.read_exact(&mut header).await?;
     let at_ms = u64::from_be_bytes(header[..8].try_into().unwrap());
     let background = Background::from_wire(header[8])
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid background"))?;
-    let mut rgb = vec![0; FRAME_BYTES];
+    let mut rgb = vec![0; picture_bytes(picture_size(size))];
     reader.read_exact(&mut rgb).await?;
     Ok(Picture {
         at_ms,
         background,
-        frame: Frame::new(rgb).ok_or(ErrorKind::InvalidData)?,
+        rgb,
     })
 }
 
@@ -1205,7 +1215,7 @@ async fn read_picture_records<R: AsyncRead + Unpin>(
         if collected.lock().unwrap_or_else(|e| e.into_inner()).len() >= max {
             return Err(MediaError::TooLarge);
         }
-        let picture = read_picture_record(&mut reader)
+        let picture = read_picture_record(&mut reader, size.get().copied())
             .await
             .map_err(|_| MediaError::Invalid)?;
         collected
@@ -1499,6 +1509,7 @@ impl FrameJob<'_> {
         since_start: &[u64],
         chosen: &[usize],
         stop_early: bool,
+        sides: (u32, u32),
         to: mpsc::Sender<(u64, Vec<u8>)>,
     ) -> Result<(), MediaError> {
         let input = self.input_arg()?;
@@ -1511,7 +1522,7 @@ impl FrameJob<'_> {
                 format!("between(t,{:.6},{:.6})", seconds(at - 2), seconds(at + 2))
             })
             .collect();
-        let filter = format!("select='{}',{}", any_of(&terms), scale_filter());
+        let filter = format!("select='{}',{}", any_of(&terms), scale_filter(sides));
         // `frames` allows one extra to catch two pictures answering one time; `pictures` stops
         // as soon as the last wanted picture has been decoded.
         let limit = if stop_early {
@@ -1523,20 +1534,21 @@ impl FrameJob<'_> {
         let threads = self.threads().to_string();
         let args = decode_args(self.format, &threads, input, &filter, &limit);
         let wanted = chosen.len();
+        let bytes = picture_bytes(sides);
         let found = self
             .run(&self.config.ffmpeg_bin, &args, |mut out| async move {
                 let mut found = 0;
                 loop {
-                    let mut rgb = Vec::with_capacity(FRAME_BYTES);
+                    let mut rgb = Vec::with_capacity(bytes);
                     (&mut out)
-                        .take(FRAME_BYTES as u64)
+                        .take(bytes as u64)
                         .read_to_end(&mut rgb)
                         .await
                         .map_err(|_| MediaError::Unavailable)?;
                     if rgb.is_empty() {
                         return Ok(found);
                     }
-                    if rgb.len() != FRAME_BYTES || found == wanted {
+                    if rgb.len() != bytes || found == wanted {
                         return Err(MediaError::Invalid);
                     }
                     send_frame(&to, since_start[chosen[found]] / 1000, rgb).await?;
@@ -1562,7 +1574,8 @@ impl FrameJob<'_> {
     ) -> Result<(), MediaError> {
         let (pictures, since_start) = self.prepare().await?;
         let chosen = self.choose_pictures(&pictures, sampling).await?;
-        self.decode_chosen(&pictures, &since_start, &chosen, false, to)
+        let square = (FRAME_SIDE as u32, FRAME_SIDE as u32);
+        self.decode_chosen(&pictures, &since_start, &chosen, false, square, to)
             .await
     }
 
@@ -1570,11 +1583,13 @@ impl FrameJob<'_> {
     async fn run_pick(
         &self,
         pick: &Pick,
+        size: Option<(u32, u32)>,
         to: mpsc::Sender<(u64, Vec<u8>)>,
     ) -> Result<(), MediaError> {
         let (pictures, since_start) = self.prepare().await?;
         let chosen = self.pick_indices(&pictures, &since_start, pick).await?;
-        self.decode_chosen(&pictures, &since_start, &chosen, true, to)
+        let sides = picture_size(size);
+        self.decode_chosen(&pictures, &since_start, &chosen, true, sides, to)
             .await
     }
 }
@@ -1591,8 +1606,8 @@ async fn send_frame(
 }
 
 /// Bilinear over the whole source area, as the model's own preprocessing shrinks.
-fn scale_filter() -> String {
-    format!("scale={FRAME_SIDE}:{FRAME_SIDE}:flags=bilinear+accurate_rnd+full_chroma_int")
+fn scale_filter((width, height): (u32, u32)) -> String {
+    format!("scale={width}:{height}:flags=bilinear+accurate_rnd+full_chroma_int")
 }
 
 /// How both ffprobe and ffmpeg read a video for frames: no index and, unless `edits` are
@@ -1871,17 +1886,15 @@ pub(super) async fn video_pictures(
     let collect = async {
         let mut frames = Vec::new();
         while let Some((at_ms, rgb)) = from.recv().await {
-            let frame = Frame::new(rgb).ok_or(MediaError::Unavailable)?;
             frames.push(Picture {
                 at_ms,
                 background: None,
-                frame,
+                rgb,
             });
         }
-        Ok::<_, MediaError>(frames)
+        frames
     };
-    let (done, collected) = tokio::join!(job.run_pick(&pick, to), collect);
-    let frames = collected?;
+    let (done, frames) = tokio::join!(job.run_pick(&pick, size, to), collect);
     match done {
         Ok(()) => Ok(Pictures {
             frames,
@@ -2612,8 +2625,10 @@ async fn sidecar_pictures(
                         .map_err(|_| MediaError::SandboxUnavailable)?;
                     shown = Some(decode_size(header));
                 }
-                (STATUS_OK, PICTURE_RECORD) if frames.len() < max_records => {
-                    let picture = read_picture_record(&mut stream)
+                (STATUS_OK, length)
+                    if length == picture_record(shown) && frames.len() < max_records =>
+                {
+                    let picture = read_picture_record(&mut stream, shown)
                         .await
                         .map_err(|_| MediaError::SandboxUnavailable)?;
                     frames.push(picture);
@@ -2770,15 +2785,11 @@ async fn answer_stream_job(
     let cutoff = deadline + io_timeout;
     let client = stream.as_raw_fd();
     let out = &mut *stream;
-    let record_len = if with_bg {
-        PICTURE_RECORD
-    } else {
-        FRAME_RECORD
-    };
     // A failed write drops the receiver, which ends the job at its next frame.
     let write = async move {
         while let Some((at_ms, rgb)) = from.recv().await {
-            write_reply_header(out, STATUS_OK, record_len).await?;
+            let length = 8 + usize::from(with_bg) + rgb.len();
+            write_reply_header(out, STATUS_OK, length).await?;
             out.write_all(&at_ms.to_be_bytes()).await?;
             if with_bg {
                 out.write_all(&[0u8]).await?;
@@ -2840,7 +2851,7 @@ async fn answer_pictures(
         job.deadline,
         job.config.timeout,
         true,
-        job.run_pick(pick, to),
+        job.run_pick(pick, size, to),
         from,
     )
     .await
