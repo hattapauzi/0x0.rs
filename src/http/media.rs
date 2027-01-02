@@ -18,6 +18,7 @@ use super::{
     errors::{PublicError, Surface},
     files,
     headers::{self, RangeError},
+    types,
 };
 
 const RAW_CSP: &str = "default-src 'none'; img-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -140,7 +141,7 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
         Err(err) => return files::map_catalog_error(err, accept, Surface::Poster, is_head),
     };
 
-    if !media::is_validated_video(&resolved) {
+    if !media::has_poster(&resolved) {
         return files::error_response(PublicError::NotFound, accept, Surface::Poster, is_head);
     }
 
@@ -172,6 +173,15 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
             ) && let Err(auth_err) = state.catalog.verify_resolved(&resolved).await
             {
                 return files::map_catalog_error(auth_err, accept, Surface::Poster, is_head);
+            }
+            // The chat preview of a PDF names this address whether or not its page can be shown.
+            if media::is_pdf(&resolved)
+                && !matches!(
+                    err,
+                    MediaError::Restricted | MediaError::NotFound | MediaError::Integrity
+                )
+            {
+                return types::instead_of_page(is_head);
             }
             let public_err = match err {
                 MediaError::RateLimited(retry_after) => {
@@ -225,7 +235,7 @@ pub async fn serve_poster(state: &PublicState, raw_path: &str, head: Parts) -> R
         .expect("valid poster response")
 }
 
-fn inline_disposition(filename: &str) -> HeaderValue {
+pub(crate) fn inline_disposition(filename: &str) -> HeaderValue {
     let att = headers::content_disposition(filename);
     let text = att.to_str().unwrap_or("attachment");
     let inline = text

@@ -12,10 +12,11 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use image::{
     AnimationDecoder, DynamicImage, Frames, ImageDecoder, ImageFormat, ImageReader,
-    Limits as ImageLimits, RgbaImage,
-    codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
+    Limits as ImageLimits, Rgb, RgbImage, RgbaImage,
+    codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngDecoder, webp::WebPDecoder},
     imageops::{self, FilterType},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
@@ -27,7 +28,9 @@ use zune_jpeg::{
 
 use crate::{
     catalog::{
-        ByteClass, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved, Staged,
+        ByteClass, ByteKind, Catalog, Error as CatalogError, FileFacts, MediaFacts, Resolved,
+        Staged,
+        nsfw::{Mode, Policy},
         purge::DERIVATIVE_TTL,
     },
     limits::{Class, LimitError, Limiter, RateKey},
@@ -46,6 +49,8 @@ pub const MAX_MEDIA_DIMENSION: u32 = 16_384;
 const MAX_RASTER_AXIS: u32 = 65_535;
 /// Maximum byte length for extracted JPEG poster frames (2 MiB).
 pub const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+/// Longest side of a picture for chats, of an image or a PDF's first page.
+pub const THUMBNAIL_SIDE: u32 = 1024;
 /// Maximum byte length for ffprobe JSON output (64 KiB).
 pub const MAX_PROBE_BYTES: usize = 64 * 1024;
 /// Wall-clock deadline for raster validation.
@@ -191,9 +196,34 @@ pub fn validated_raw_mime(file: &Resolved) -> Option<&'static str> {
     }
 }
 
-/// Returns `true` only when `file` passes the triple check as a validated video.
-pub fn is_validated_video(file: &Resolved) -> bool {
-    matches!(validated_raw_mime(file), Some("video/mp4" | "video/webm"))
+/// A PDF by its bytes and its name, which browsers may open in their own viewer.
+pub fn is_pdf(file: &Resolved) -> bool {
+    matches!(&file.facts.class, ByteClass::Format(token) if token == "pdf")
+        && !file.facts.is_legacy()
+        && final_extension(&file.link.extension).eq_ignore_ascii_case(".pdf")
+}
+
+/// What `/thumb/` draws of a file.
+enum Drawn<'a> {
+    Video(VideoFormat),
+    Image(&'a str),
+    FirstPage,
+}
+
+fn drawn(file: &Resolved) -> Option<Drawn<'_>> {
+    if is_pdf(file) {
+        return Some(Drawn::FirstPage);
+    }
+    validated_raw_mime(file)?;
+    let ByteClass::Format(token) = &file.facts.class else {
+        return None;
+    };
+    Some(VideoFormat::from_token(token).map_or(Drawn::Image(token), Drawn::Video))
+}
+
+/// Whether [`poster`] can have a picture of this file.
+pub fn has_poster(file: &Resolved) -> bool {
+    drawn(file).is_some()
 }
 
 /// Whether content of these facts, published under `extension`, is worth validating: only
@@ -560,6 +590,37 @@ pub fn run_decode_raster(format_token: &str, input_path: &Path, sampling: Option
         }),
     };
     raster_exit_code(done)
+}
+
+/// Entrypoint for `0x0 decode-raster --thumbnail`, writing a JPEG of the picture on white.
+pub fn run_decode_raster_thumbnail(format_token: &str, input_path: &Path) -> u8 {
+    let Some(format) = raster_format(format_token) else {
+        return 12;
+    };
+    raster_exit_code(write_thumbnail(format, input_path))
+}
+
+fn write_thumbnail(format: ImageFormat, input_path: &Path) -> Result<(), MediaError> {
+    raster_dimensions(format, input_path)?;
+    let mut decoder = still_decoder(format, input_path)?;
+    let orientation = decoder.orientation().map_err(map_image_error)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
+    if image.width().max(image.height()) > THUMBNAIL_SIDE {
+        image = image.thumbnail(THUMBNAIL_SIDE, THUMBNAIL_SIDE);
+    }
+    image.apply_orientation(orientation);
+    let mut rgb = RgbImage::from_pixel(image.width(), image.height(), Rgb([255; 3]));
+    for (to, from) in rgb.pixels_mut().zip(image.into_rgba8().pixels()) {
+        let alpha = u32::from(from[3]);
+        for (to, &from) in to.0.iter_mut().zip(&from.0) {
+            *to = ((u32::from(from) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+    }
+    let mut out = io::stdout().lock();
+    JpegEncoder::new_with_quality(&mut out, 80)
+        .encode_image(&rgb)
+        .map_err(|_| MediaError::Unavailable)?;
+    out.flush().map_err(|_| MediaError::Unavailable)
 }
 
 /// Entrypoint for `0x0 decode-raster --pictures`, writing picture records (with background byte).
@@ -1069,7 +1130,7 @@ fn default_poster_cache() -> &'static PosterCache {
     CACHE.get_or_init(PosterCache::default)
 }
 
-/// Extract or return a cached JPEG poster for a validated video using defaults.
+/// Draw or return the cached JPEG of a validated video, an image or a PDF, using defaults.
 pub async fn poster(file: &Resolved, catalog: &Catalog) -> Result<Bytes, MediaError> {
     poster_with(
         file,
@@ -1081,7 +1142,7 @@ pub async fn poster(file: &Resolved, catalog: &Catalog) -> Result<Bytes, MediaEr
     .await
 }
 
-/// Extract or return a cached JPEG poster for a validated video using explicit
+/// Draw or return the cached JPEG of a validated video, an image or a PDF, using explicit
 /// sandbox config, bounded cache, and scratch directory.
 pub async fn poster_with(
     file: &Resolved,
@@ -1093,7 +1154,10 @@ pub async fn poster_with(
     poster_with_limiter(file, catalog, config, cache, scratch_root, None).await
 }
 
-/// Extract or return a cached JPEG poster, gating only cache misses with `admission`.
+/// Draw or return the cached JPEG, gating only cache misses with `admission`.
+///
+/// While the NSFW mode is `reject`, a PDF's first page is scored too, as nothing else scores
+/// a PDF: over the threshold, or without a score, there is no picture. The PDF stays public.
 pub async fn poster_with_limiter(
     file: &Resolved,
     catalog: &Catalog,
@@ -1102,14 +1166,23 @@ pub async fn poster_with_limiter(
     scratch_root: &Path,
     admission: Option<(&Limiter, RateKey)>,
 ) -> Result<Bytes, MediaError> {
-    if !is_validated_video(file) {
-        return Err(MediaError::Unsupported);
-    }
-    let ByteClass::Format(token) = &file.facts.class else {
-        return Err(MediaError::Unsupported);
+    let drawn = drawn(file).ok_or(MediaError::Unsupported)?;
+    let judge = match drawn {
+        Drawn::FirstPage => catalog
+            .nsfw_policy()
+            .await?
+            .filter(|policy| policy.mode == Mode::Reject),
+        _ => None,
     };
-    let format = VideoFormat::from_token(token).ok_or(MediaError::Unsupported)?;
-    let key: CacheKey = (file.generation(), file.facts.revision);
+    // A picture that another policy let through is drawn and judged again.
+    let revision = match &judge {
+        Some(policy) => u32::try_from(policy.revision).ok(),
+        None => file
+            .facts
+            .revision
+            .filter(|_| !matches!(drawn, Drawn::FirstPage)),
+    };
+    let key: CacheKey = (file.generation(), revision);
 
     // Check cache FIRST, then re-verify authorization + backing object existence on EVERY hit.
     // Cache hits never write rate rows.
@@ -1120,6 +1193,8 @@ pub async fn poster_with_limiter(
         .get(&key);
     if let Some(bytes) = cached {
         match catalog.verify_resolved(file).await {
+            // Empty stands for a page over the threshold.
+            Ok(()) if bytes.is_empty() => return Err(MediaError::Invalid),
             Ok(()) => return Ok(bytes),
             Err(err) => {
                 cache
@@ -1132,6 +1207,9 @@ pub async fn poster_with_limiter(
         }
     }
 
+    if file.size > config.max_input_bytes {
+        return Err(MediaError::TooLarge);
+    }
     let work_permit = if let Some((limiter, rate_key)) = admission {
         Some(
             limiter
@@ -1151,7 +1229,7 @@ pub async fn poster_with_limiter(
         None
     };
 
-    let result = extract_poster_uncached(file, catalog, config, cache, scratch_root, format).await;
+    let result = draw_uncached(file, catalog, config, cache, scratch_root, drawn, judge).await;
     if let Some(permit) = work_permit {
         let _ = permit.release().await;
     }
@@ -1166,16 +1244,21 @@ pub async fn poster_with_limiter(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, jpeg.clone(), Instant::now() + DERIVATIVE_TTL);
+    if jpeg.is_empty() {
+        return Err(MediaError::Invalid);
+    }
     Ok(jpeg)
 }
 
-async fn extract_poster_uncached(
+/// Empty for a page that is over the threshold of `judge`.
+async fn draw_uncached(
     file: &Resolved,
     catalog: &Catalog,
     config: &SandboxConfig,
     cache: &PosterCache,
     scratch_root: &Path,
-    format: VideoFormat,
+    drawn: Drawn<'_>,
+    judge: Option<Policy>,
 ) -> Result<Bytes, MediaError> {
     // Acquire bounded poster slot without queuing; busy returns 503 + Retry-After: 1.
     let _permit = Arc::clone(&cache.slots)
@@ -1197,7 +1280,54 @@ async fn extract_poster_uncached(
     .await
     .map_err(|_| MediaError::Unavailable)??;
 
-    sandbox::extract_poster(&mut scratch, format, config).await
+    let page = match drawn {
+        Drawn::Video(format) => return sandbox::extract_poster(&mut scratch, format, config).await,
+        Drawn::Image(token) => {
+            let _permit = Arc::clone(raster_slots())
+                .try_acquire_owned()
+                .map_err(|_| MediaError::Busy)?;
+            return sandbox::run_raster_thumbnail(&mut scratch, token, config).await;
+        }
+        Drawn::FirstPage => sandbox::first_page(&mut scratch, config).await?,
+    };
+    drop(scratch);
+    catalog.save_pages(&file.link, page.pages).await?;
+    if let Some(policy) = judge
+        && score_page(&page.jpeg, catalog, &policy, scratch_root).await? > policy.threshold
+    {
+        return Ok(Bytes::new());
+    }
+    Ok(page.jpeg)
+}
+
+async fn score_page(
+    jpeg: &Bytes,
+    catalog: &Catalog,
+    policy: &Policy,
+    scratch_root: &Path,
+) -> Result<f32, MediaError> {
+    let (scorer, config) = catalog.scoring().ok_or(MediaError::Unavailable)?;
+    let stream = futures_util::stream::iter([Ok(jpeg.clone())]).boxed();
+    let mut copy = Scratch::materialize(scratch_root, stream, MAX_POSTER_BYTES as u64)
+        .await
+        .map_err(|_| MediaError::Unavailable)?;
+    let facts = FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("jpeg".into()),
+        revision: Some(1),
+        media: None,
+    };
+    let taken: Vec<Frame> = frames(&mut copy, &facts, policy.sampling, config)
+        .await?
+        .into_iter()
+        .map(|sampled| sampled.frame)
+        .collect();
+    let scores = scorer.score(&taken).await;
+    scores
+        .map_err(|_| MediaError::Unavailable)?
+        .into_iter()
+        .reduce(f32::max)
+        .ok_or(MediaError::Unavailable)
 }
 
 #[cfg(test)]
@@ -1236,7 +1366,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Mark generation_facts as a validated mp4 video so is_validated_video passes.
+        // Mark generation_facts as a validated mp4 video so that it has a poster.
         sqlx::query(
             "INSERT INTO fhost.generation_facts
              (generation, revision, byte_kind, byte_class, media_kind, media_width, media_height, media_duration_ms)

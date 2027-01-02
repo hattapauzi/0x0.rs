@@ -63,7 +63,11 @@ fn main() -> ExitCode {
             max_frames,
             pictures,
             at,
+            thumbnail,
         } => {
+            if thumbnail {
+                return ExitCode::from(media::run_decode_raster_thumbnail(&format, &input));
+            }
             let sampling =
                 frame_seconds
                     .zip(max_frames)

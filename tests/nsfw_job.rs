@@ -25,9 +25,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zero_host::{
-    catalog::{ByteKind, CanonicalName, Catalog, Limits, Link, nsfw, scan},
+    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, Limits, Link, nsfw, scan},
     jobs::{self, JobKind, Maintenance, Ran},
-    media::{Sampling, sandbox::SandboxConfig},
+    media::{self, MediaError, PosterCache, Sampling, sandbox::SandboxConfig},
     nsfw::{Scorer, scorer::serve},
     retention::Retention,
 };
@@ -1400,4 +1400,44 @@ async fn an_upload_of_media_queues_the_job(pool: PgPool) {
     })
     .await
     .unwrap();
+}
+
+/// Nothing else scores a PDF, so its first page is judged when it is drawn.
+#[sqlx::test]
+async fn a_first_page_is_judged_only_in_reject(pool: PgPool) {
+    let library = library(&pool).await;
+    let scratch = library.fake.dir.path();
+    let config = SandboxConfig {
+        scratch_dir: scratch.to_path_buf(),
+        ..SandboxConfig::default()
+    };
+    let cache = PosterCache::default();
+    let red = publish(&library.catalog, &support::pdf(2, [250, 90, 90]), ".pdf").await;
+    let dark = publish(&library.catalog, &support::pdf(2, [30, 90, 90]), ".pdf").await;
+    let draw = async |link: &Link| {
+        let path = format!("{}.pdf", link.id);
+        let mut file = library.catalog.resolve(&path).await.unwrap();
+        file.facts.class = ByteClass::Format("pdf".into());
+        file.facts.revision = Some(1);
+        media::poster_with(&file, &library.catalog, &config, &cache, scratch)
+            .await
+            .map(drop)
+    };
+    detect(&pool).await;
+    assert_eq!(draw(&red).await, Ok(()));
+    assert_eq!(library.fake.seen().len(), 0);
+
+    reject(&pool).await;
+    assert_eq!(draw(&dark).await, Ok(()));
+    assert_eq!(draw(&red).await, Err(MediaError::Invalid));
+    // Remembered, also that there is none.
+    assert_eq!(draw(&red).await, Err(MediaError::Invalid));
+    assert_eq!(library.fake.seen().len(), 2);
+    policy(&pool, rule(nsfw::Mode::Reject, 0.99)).await;
+    assert_eq!(draw(&red).await, Ok(()));
+
+    // No answer is no picture, and not the last word.
+    let odd = publish(&library.catalog, &support::pdf(2, [0, 1, 0]), ".pdf").await;
+    std::fs::remove_file(&library.fake.socket).unwrap();
+    assert_eq!(draw(&odd).await, Err(MediaError::Unavailable));
 }

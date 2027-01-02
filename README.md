@@ -29,7 +29,16 @@ Successful uploads return `200 OK` with:
 
 An upload answers with a short link such as `https://files.example/mp4/4uhD_5ct-8x`: the file type in lower case, then 11 random letters, digits, `-` and `_`. That is about 2^66 codes, so finding any of 10,000 links at 1,000 guesses a second takes over 200,000 years on average. The length is not a setting. A code under the wrong type answers `404`.
 
-- **Browsers and chat applications** get a small page with the name, size and, for pictures and videos, a picture of the file. It sends people on to the long link, `/<id><ext>`, at once.
+- **Browsers and chat applications** get a small page with the name, a picture and details of the file. It sends people on to the long link, `/<id><ext>`, at once.
+
+  | File | In the chat |
+  | --- | --- |
+  | Picture | The picture, at most 1024 pixels a side (a GIF as it is), its type, size and dimensions |
+  | Video | A still, the size, length and dimensions |
+  | PDF | The first page, the size and the number of pages |
+  | Anything else, such as Word, Excel, ZIP and text | An icon for that kind of file, its type and size |
+
+  A PDF has the PDF icon instead while its page cannot be drawn: it is damaged, has a password, is over `MEDIA_MAX_INPUT_BYTES`, or takes too long. In the NSFW mode [`reject`](#nsfw-check) the first page must also have a score within the threshold; the PDF itself is not checked and stays available. An upload waits up to 10 seconds for its picture, as applications ask for it at once.
 - **`curl` and `wget`** get a `302` to the long link. Add `-L` to follow it. For pictures, videos and text the long link is a page too; to get the file itself, put `/download` before the path of the long link:
 
   ```bash
@@ -39,7 +48,9 @@ An upload answers with a short link such as `https://files.example/mp4/4uhD_5ct-
 
 A short link expires and is blocked together with its long link, and uploading the same file under the same name gives the same one. Long links keep working. Links from before v0.10 and imported links have no short link until the same file is uploaded again.
 
-Downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-cache`). Raw media (`/raw/<id><ext>`) is only served when extension, byte inspection, and decoder-validated media metadata all agree; otherwise clients receive `404` and fall back to attachment download.
+The long link of a **PDF** opens in the browser's own viewer, when the file is a PDF by its name and its bytes. `/download/<id><ext>` still saves it.
+
+Other downloads are **attachment-by-default** (`Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, `Cache-Control: no-cache`). Raw media (`/raw/<id><ext>`) is only served when extension, byte inspection, and decoder-validated media metadata all agree; otherwise clients receive `404` and fall back to attachment download.
 
 ### Status Codes
 
@@ -95,7 +106,7 @@ Set these in `.env` (or the shell), then run `docker compose up -d`. Leave one u
 | Setting | Default | What it limits |
 | --- | --- | --- |
 | `SCRATCH_SIZE` | `1400m` | Temporary space, in memory, of `app` and of `worker` (each has its own). It holds whole copies of files being inspected (ZIP archives and videos, up to `PUBLIC_MAX_BYTES` each), NSFW-checked or [previewed by staff](#previews), so it must grow with that setting; see [scratch space](#settings-and-limits). |
-| `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video that `media` probes or makes a poster from. |
+| `MEDIA_MAX_INPUT_BYTES` | `100663296` (96 MiB) | Largest video or PDF that `media` makes a picture from, and largest video that it checks. |
 | `MEDIA_TMP` | `128m` | Temporary space of `media`, in memory. Must be more than `MEDIA_MAX_INPUT_BYTES` plus 16 MiB, or `media` does not start. |
 | `MEDIA_MEMORY` | `512m` | Memory limit of `media`, which includes that temporary space. |
 | `MEDIA_PIDS` | `64` | Process and thread limit of `media`. |
@@ -632,6 +643,9 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
   git show v0.10.0:packaging/deploy/update > /tmp/update-v0.10
   ZERO_APP_DIR=$PWD bash /tmp/update-v0.10 0.10.0
   ```
+- **The long link of a PDF opens in the browser** instead of saving the file. Use `/download/` to save it.
+- **Natively, install `poppler-utils`** beside `ffmpeg` and `bubblewrap` for the first pages of PDFs, and `fonts-liberation` for PDFs that do not hold their fonts. Without Poppler they have an icon. With Compose, `media` has both.
+- **Rebuild or update `media` together with `app`.** An older `media` does not draw PDFs.
 
 ### Upgrading from v0.8
 
@@ -1054,8 +1068,11 @@ After `attribution_days` (default 7) an upload's client address is no longer dis
 
 Deleting rows cannot reach database backups, WAL archives or proxy access logs: give those their own retention no longer than you are willing to keep addresses, and keep upload addresses and paths out of long-lived logs.
 
-### v0.9 limits
+### v0.10 limits
 
+- Word, Excel, PowerPoint and OpenDocument files have an icon in chats, not a picture of their content.
+- PDFs that name a font without holding it are drawn with a similar one, or with gaps for scripts that `media` has no font for, such as Chinese or Arabic.
+- Each chat application decides how it shows a link. The previews were tried with WhatsApp and Discord.
 - A server scans 4 uploads at a time, and one client can fill all of them within its upload budget. Other uploads wait, and answer `503` after 5 minutes.
 - In [`reject`](#nsfw-check) it also scores `SCAN_NSFW_UPLOADS` uploads (4) at a time, and one client can fill those too.
 - A purge takes at least 15 minutes to complete. The `purges` job moves it forward; `purge status` and `purge retry` do too. Downloads are refused from the moment it is applied.
@@ -1249,9 +1266,9 @@ Not run on ARM64, only because these scripts are wired into the x86-64 jobs alon
 
   With no row, the server writes a new marker on the new storage, so a worker still on the old place is refused. **If you skip the `DELETE`**, the copied marker stays valid in both places and a worker left on the old one is still trusted.
 - **"storage marker was missing; wrote a new one":** The server did not find its marker and marked the storage it has now. If you did not move storage, stop the worker and check the server's storage path or mount.
-- **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. When the media sandbox is missing or stopped, new video uploads fail closed to attachment-only (`404` on `/raw/` and `/thumb/`). For previously validated videos, `/raw/` and playback remain available and already-cached posters continue to work (after reauthorization), while uncached `/thumb/.../poster.jpg` requests return `503` with `Retry-After`. A poster that takes too long to make gets the same answer.
+- **Media isolation:** Host/native runs execute `ffprobe`/`ffmpeg` and Poppler (`pdfinfo`/`pdftoppm`) inside `bubblewrap` (`bwrap --unshare-all --clearenv`, minimal read-only binds, `RLIMIT_CPU`/`FSIZE`/`NOFILE`/`AS`, closed extra FDs). Under default Docker security policies (`apparmor=docker-default`, `seccomp=builtin`), `bwrap` cannot create namespaces inside containers, so Compose runs a dedicated `media` sidecar (`0x0 media-sandbox --socket /run/0x0-media/sandbox.sock`) that is read-only, networkless, secretless, `cap_drop: [ALL]`, `no-new-privileges:true`, and without DB or storage access. When the media sandbox is missing or stopped, new video uploads fail closed to attachment-only (`404` on `/raw/` and `/thumb/`). For previously validated videos, `/raw/` and playback remain available and already-cached posters continue to work (after reauthorization), while uncached `/thumb/.../poster.jpg` requests return `503` with `Retry-After`. A poster that takes too long to make gets the same answer. For a PDF, `/thumb/.../poster.jpg` answers with the PDF icon instead.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`bubblewrap` distribution notes.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for verification commands, provenance rules, and Debian `ffmpeg`/`poppler-utils`/`bubblewrap` distribution notes.
 
 ## Roadmap
 

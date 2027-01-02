@@ -269,6 +269,9 @@ pub enum Command {
         /// Specific timestamps in milliseconds to extract (1 to 12, ascending, distinct).
         #[arg(long, conflicts_with_all = ["frame_seconds", "max_frames"])]
         at: Vec<u64>,
+        /// Write a small JPEG instead.
+        #[arg(long, conflicts_with_all = ["frame_seconds", "max_frames", "pictures", "at"])]
+        thumbnail: bool,
     },
     /// Internal diagnostic probe verifying per-job Landlock ruleset enforcement.
     #[command(hide = true)]

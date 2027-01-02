@@ -31,7 +31,8 @@ use tokio::{
 
 use super::{
     Background, MAX_MEDIA_DIMENSION, MAX_PICTURES_AT, MAX_POSTER_BYTES, MAX_PROBE_BYTES,
-    MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, choose, mp4, random,
+    MediaError, Pick, Picture, Pictures, RASTER_DEADLINE, Sampled, Sampling, THUMBNAIL_SIDE,
+    choose, mp4, random,
 };
 use crate::{
     nsfw::{FRAME_BYTES, FRAME_SIDE, Frame},
@@ -45,6 +46,8 @@ const OP_PROBE: u8 = 1;
 const OP_POSTER: u8 = 2;
 const OP_FRAMES: u8 = 3;
 const OP_PICTURES: u8 = 4;
+/// The format byte of this one is not looked at.
+const OP_PDF: u8 = 5;
 /// A frame on the wire: its time in ms, big-endian, and its pixels.
 const FRAME_RECORD: usize = 8 + FRAME_BYTES;
 /// A picture on the wire: its time in ms, background tag (0/1/2), and its pixels.
@@ -282,7 +285,16 @@ pub fn build_job_ruleset(
 
     let ro_dir_access =
         LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    for dir in ["/usr", "/lib", "/lib64", "/bin", "/proc/self"] {
+    // Poppler looks up fonts that a PDF names but does not hold.
+    for dir in [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/bin",
+        "/proc/self",
+        "/etc/fonts",
+        "/var/cache/fontconfig",
+    ] {
         landlock_allow_optional(rfd, Path::new(dir), ro_dir_access)?;
     }
 
@@ -513,6 +525,8 @@ pub struct SandboxConfig {
     pub bwrap_bin: PathBuf,
     pub ffprobe_bin: PathBuf,
     pub ffmpeg_bin: PathBuf,
+    pub pdfinfo_bin: PathBuf,
+    pub pdftoppm_bin: PathBuf,
     pub timeout: Duration,
     pub max_input_bytes: u64,
     /// Scratch directory for native `bwrap` and raster worker staging (wired from `STORAGE_SCRATCH`).
@@ -539,6 +553,8 @@ impl Default for SandboxConfig {
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
             ffprobe_bin: PathBuf::from("/usr/bin/ffprobe"),
             ffmpeg_bin: PathBuf::from("/usr/bin/ffmpeg"),
+            pdfinfo_bin: PathBuf::from("/usr/bin/pdfinfo"),
+            pdftoppm_bin: PathBuf::from("/usr/bin/pdftoppm"),
             timeout: JOB_TIMEOUT,
             max_input_bytes: SIDECAR_DEFAULT_MAX_INPUT,
             scratch_dir: env::temp_dir(),
@@ -800,6 +816,88 @@ pub async fn extract_poster(
     };
     validate_poster_jpeg(&jpeg)?;
     Ok(jpeg)
+}
+
+/// A picture of a PDF's first page, and how many pages it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstPage {
+    pub pages: u32,
+    pub jpeg: Bytes,
+}
+
+pub async fn first_page(
+    input: &mut Scratch,
+    config: &SandboxConfig,
+) -> Result<FirstPage, MediaError> {
+    let answer = if let Some(socket) = &config.socket {
+        let max = 4 + MAX_POSTER_BYTES;
+        call_sidecar(socket, OP_PDF, VideoFormat::Mp4, input, config, max).await?
+    } else {
+        let (_dir, input_path, out_dir) =
+            copy_to_job_paths(input, &config.scratch_dir, config.max_input_bytes).await?;
+        let job = FrameJob {
+            config,
+            input: &input_path,
+            out_dir: &out_dir,
+            bwrap: true,
+            format: VideoFormat::Mp4,
+            deadline: Instant::now() + config.timeout,
+        };
+        job.first_page().await?.into()
+    };
+    let (pages, jpeg) = answer
+        .split_first_chunk::<4>()
+        .ok_or(MediaError::SandboxUnavailable)?;
+    validate_poster_jpeg(jpeg)?;
+    Ok(FirstPage {
+        pages: u32::from_be_bytes(*pages),
+        jpeg: answer.slice(4..),
+    })
+}
+
+/// From the `Pages:` line of `pdfinfo`. The lines before it hold the document's own text, each
+/// on one line, so the last one that fits is meant.
+fn parse_page_count(info: &[u8]) -> Option<u32> {
+    String::from_utf8_lossy(info)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("Pages:")?.trim().parse().ok())
+        .filter(|&pages| pages > 0)
+}
+
+/// The raster worker's thumbnail mode: a JPEG no larger than [`THUMBNAIL_SIDE`] a side.
+pub(super) async fn run_raster_thumbnail(
+    input: &mut Scratch,
+    format_token: &str,
+    config: &SandboxConfig,
+) -> Result<Bytes, MediaError> {
+    let decode_bin = match &config.decode_bin {
+        Some(path) => path.clone(),
+        None => env::current_exe().map_err(|_| MediaError::SandboxUnavailable)?,
+    };
+    let (_dir, input_path) =
+        copy_to_job_input(input, &config.scratch_dir, config.max_input_bytes).await?;
+    let ruleset = build_job_ruleset(&input_path, None, Some(&decode_bin))
+        .map_err(|_| MediaError::SandboxUnavailable)?;
+    let mut cmd = Command::new(&decode_bin);
+    cmd.arg("decode-raster")
+        .arg("--format")
+        .arg(format_token)
+        .arg("--input")
+        .arg(&input_path)
+        .arg("--thumbnail");
+    let output = spawn_and_collect_inner(
+        cmd,
+        |out| read_bounded(out, MAX_POSTER_BYTES),
+        config.raster_timeout,
+        SpawnLimits::raster(),
+        false,
+        Some(ruleset),
+    )
+    .await
+    .map_err(raster_error)?;
+    validate_poster_jpeg(&output.stdout)?;
+    Ok(output.stdout.into())
 }
 
 enum SpawnError {
@@ -1114,7 +1212,7 @@ async fn read_picture_records<R: AsyncRead + Unpin>(
     }
 }
 
-/// One frames job on a video, in whichever sandbox this process uses.
+/// One job on a video or PDF, in whichever sandbox this process uses.
 struct FrameJob<'a> {
     config: &'a SandboxConfig,
     input: &'a Path,
@@ -1179,6 +1277,39 @@ impl FrameJob<'_> {
         } else {
             self.input.to_str().ok_or(MediaError::Unavailable)
         }
+    }
+
+    /// For a PDF, whatever `format` says: its big-endian page count, then a JPEG of page 1.
+    async fn first_page(&self) -> Result<Vec<u8>, MediaError> {
+        let input = self.input_arg()?;
+        let info = self
+            .run(&self.config.pdfinfo_bin, &[input], |out| {
+                read_bounded(out, MAX_PROBE_BYTES)
+            })
+            .await?;
+        let pages = parse_page_count(&info).ok_or(MediaError::Invalid)?;
+        let side = THUMBNAIL_SIDE.to_string();
+        let args = [
+            "-q",
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-singlefile",
+            "-scale-to",
+            &side,
+            "-jpeg",
+            "-jpegopt",
+            "quality=80",
+            input,
+        ];
+        let jpeg = self
+            .run(&self.config.pdftoppm_bin, &args, |out| {
+                read_bounded(out, MAX_POSTER_BYTES)
+            })
+            .await?;
+        validate_poster_jpeg(&jpeg)?;
+        Ok([&pages.to_be_bytes()[..], &jpeg].concat())
     }
 
     /// The size the video is shown at. Read here, not from the stored facts: v0.6.1 stored
@@ -2041,6 +2172,12 @@ fn bwrap_command(
         .arg("--ro-bind-try")
         .arg("/etc/ld.so.cache")
         .arg("/etc/ld.so.cache")
+        .arg("--ro-bind-try")
+        .arg("/etc/fonts")
+        .arg("/etc/fonts")
+        .arg("--ro-bind-try")
+        .arg("/var/cache/fontconfig")
+        .arg("/var/cache/fontconfig")
         .arg("--dev")
         .arg("/dev")
         .arg("--proc")
@@ -2975,7 +3112,7 @@ async fn handle_sidecar_conn(
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let op = hdr[5];
-    if !matches!(op, OP_PROBE | OP_POSTER | OP_FRAMES | OP_PICTURES) {
+    if !matches!(op, OP_PROBE | OP_POSTER | OP_FRAMES | OP_PICTURES | OP_PDF) {
         return write_sidecar_response(&mut stream, STATUS_INVALID, &[]).await;
     }
     let Some(format) = VideoFormat::from_u8(hdr[6]) else {
@@ -3031,7 +3168,7 @@ async fn handle_sidecar_conn(
                 () = hung_up(client) => return Ok(()),
             }
         }
-        _ if op != OP_PROBE => match job_lock.try_lock_owned() {
+        _ if !matches!(op, OP_PROBE | OP_PDF) => match job_lock.try_lock_owned() {
             Ok(guard) => guard,
             Err(_) => return write_sidecar_response(&mut stream, STATUS_BUSY, &[]).await,
         },
@@ -3132,6 +3269,21 @@ async fn handle_sidecar_conn(
         Some(s) => s,
         None => return write_sidecar_response(&mut stream, STATUS_UNAVAILABLE, &[]).await,
     };
+
+    if op == OP_PDF {
+        let job = FrameJob {
+            config: &config,
+            input: &input_path,
+            out_dir: &out_dir,
+            bwrap: false,
+            format,
+            deadline: Instant::now() + config.timeout,
+        };
+        return match job.first_page().await {
+            Ok(answer) => write_sidecar_response(&mut stream, STATUS_OK, &answer).await,
+            Err(err) => write_sidecar_response(&mut stream, error_status(err), &[]).await,
+        };
+    }
 
     let result = if op == OP_PROBE {
         let deadline = Instant::now() + config.timeout;

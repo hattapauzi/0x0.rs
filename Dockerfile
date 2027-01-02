@@ -79,7 +79,7 @@ CMD ["nsfw-scorer", "--socket", "/run/0x0-nsfw/scorer.sock", "--model", "/models
 FROM debian:bookworm-slim AS media
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-liberation poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 10001 -g 10001 /run/0x0-media
 

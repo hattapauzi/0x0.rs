@@ -44,8 +44,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client tmux
-          command -v bwrap ffmpeg ffprobe psql curl python3 openssl tmux
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg poppler-utils postgresql-client tmux
+          command -v bwrap ffmpeg ffprobe pdftoppm psql curl python3 openssl tmux
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -168,8 +168,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
-          command -v bwrap ffmpeg ffprobe psql openssl
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg poppler-utils postgresql-client
+          command -v bwrap ffmpeg ffprobe pdftoppm psql openssl
 
       # Before the pages are built: a release build must not pass without them.
       - name: Set up Node.js
@@ -394,8 +394,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg postgresql-client
-          command -v bwrap ffmpeg ffprobe psql curl python3 openssl
+          sudo apt-get install -y --no-install-recommends bubblewrap ffmpeg poppler-utils postgresql-client
+          command -v bwrap ffmpeg ffprobe pdftoppm psql curl python3 openssl
 
       - name: Check formatting
         run: cargo fmt --all -- --check

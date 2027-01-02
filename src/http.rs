@@ -11,6 +11,7 @@ mod media;
 mod multipart;
 mod short;
 mod staff;
+mod types;
 mod upload;
 #[cfg(test)]
 mod upload_tests;
@@ -257,6 +258,7 @@ pub fn public(state: PublicState) -> Router {
             get(files::diagram::mermaid_js),
         )
         .route("/assets/grid.js", get(grid_js))
+        .route("/assets/types/{file}", get(types::serve))
         .fallback(public_dispatch)
         .layer(axum::middleware::from_fn(enforce_uri_length))
         .with_state(state)
