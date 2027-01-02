@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { spawnServer, type SpawnedServer } from './server';
+import { longLink, spawnServer, type SpawnedServer } from './server';
 
 let server: SpawnedServer;
 let fixtureDir: string;
@@ -65,7 +65,7 @@ async function uploadFile(
     },
   });
   expect(response.status(), `upload ${name} failed`).toBe(200);
-  return (await response.text()).trim();
+  return await longLink((await response.text()).trim());
 }
 
 async function installNetworkFence(
