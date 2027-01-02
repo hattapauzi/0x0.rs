@@ -1,12 +1,83 @@
-//! Picture scaling and terminal cell rendering in TrueColor, 256-color and NO_COLOR modes.
+//! Pictures in the terminal: real ones where it can show them, else cells in TrueColor, 256-color
+//! and NO_COLOR modes.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, sync::Arc};
 
 use image::{
-    Rgb, RgbImage,
+    DynamicImage, Rgb, RgbImage,
     imageops::{FilterType, resize},
 };
-use ratatui::style::Color;
+use ratatui::{
+    Frame,
+    layout::{Rect, Size},
+    style::Color,
+};
+use ratatui_image::{
+    Image, Resize,
+    picker::{Picker, ProtocolType, cap_parser::QueryStdioOptions},
+    protocol::Protocol,
+};
+
+/// Real pictures, in the protocol that the terminal has for them.
+pub struct Pixels {
+    picker: Picker,
+    drawn: RefCell<Option<Drawn>>,
+}
+
+/// The picture on the screen, encoded for its area.
+struct Drawn {
+    of: Arc<RgbImage>,
+    /// Of the terminal, as a change of it clears the screen, and of the area.
+    sizes: (Size, Size),
+    protocol: Protocol,
+}
+
+impl Pixels {
+    /// Asks the terminal, which writes to the screen and reads the answer from the input.
+    pub fn detect(colours: Colours) -> Option<Self> {
+        if colours == Colours::None {
+            return None;
+        }
+        let options = QueryStdioOptions {
+            kitty_compression: true, // for SSH
+            ..QueryStdioOptions::default()
+        };
+        let picker = Picker::from_query_stdio_with_options(options).ok()?;
+        (picker.protocol_type() != ProtocolType::Halfblocks).then(|| Self::new(picker))
+    }
+
+    pub fn new(picker: Picker) -> Self {
+        Self {
+            picker,
+            drawn: RefCell::default(),
+        }
+    }
+
+    /// Whether it drew the picture.
+    pub fn draw(&self, rgb: &Arc<RgbImage>, area: Rect, frame: &mut Frame) -> bool {
+        let sizes = (frame.area().as_size(), area.as_size());
+        let mut drawn = self.drawn.borrow_mut();
+        if !drawn
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(&last.of, rgb) && last.sizes == sizes)
+        {
+            let picture = DynamicImage::ImageRgb8(RgbImage::clone(rgb));
+            let fit = Resize::Fit(Some(FilterType::Triangle));
+            *drawn = self
+                .picker
+                .new_protocol(picture, area.as_size(), fit)
+                .ok()
+                .map(|protocol| Drawn {
+                    of: Arc::clone(rgb),
+                    sizes,
+                    protocol,
+                });
+        }
+        let Some(drawn) = &*drawn else { return false };
+        frame.render_widget(Image::new(&drawn.protocol), area);
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Colours {

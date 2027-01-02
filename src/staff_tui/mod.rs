@@ -173,6 +173,9 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
 
     let api = Arc::new(Mutex::new(api));
     let mut guard = TerminalGuard::enter()?;
+    app.pixels = picture::Pixels::detect(app.colours);
+    // A terminal that does not know the question may have printed it.
+    let _ = guard.terminal.clear();
     if let Ok(area) = guard.terminal.size() {
         app.size = (area.width, area.height);
     }
@@ -627,11 +630,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_gets_640s_and_8mib_limits() {
+    fn preview_gets_640s_and_32mib_limits() {
         let subject = Uuid::new_v4();
         let (timeout, max_bytes) = request_limits(&RequestKind::Preview { subject });
         assert_eq!(timeout, Duration::from_secs(640));
-        assert_eq!(max_bytes, 8 * 1024 * 1024);
+        assert_eq!(max_bytes, 32 * 1024 * 1024);
 
         let (std_timeout, std_max) = request_limits(&RequestKind::Status);
         assert_eq!(std_timeout, Duration::from_secs(120));

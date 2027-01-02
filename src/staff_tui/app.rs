@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
+    sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -23,7 +24,7 @@ use super::{
     dialog::{Dialog, Lost, Op, Paged},
     draw,
     networks::{self, Networks},
-    picture::Colours,
+    picture::{Colours, Pixels},
     safe::{self, Safe},
     status::StatusView,
     tokens::TokenRow,
@@ -319,7 +320,7 @@ pub struct PreviewFrame {
     pub background: Option<Safe>,
     pub width: u32,
     pub height: u32,
-    pub rgb: RgbImage,
+    pub rgb: Arc<RgbImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -471,6 +472,8 @@ pub struct App {
     pub fatal_error: Option<&'static str>,
     pub size: (u16, u16),
     pub colours: Colours,
+    /// `None` where pictures are drawn in cells.
+    pub pixels: Option<Pixels>,
     next_id: u64,
     pub(super) screen_epoch: u64,
     in_flight: HashMap<u64, u64>,
@@ -509,6 +512,7 @@ impl App {
             fatal_error: None,
             size: (80, 24),
             colours: Colours::detect(),
+            pixels: None,
             next_id: 1,
             screen_epoch: 1,
             in_flight: HashMap::new(),
@@ -2341,7 +2345,7 @@ fn parse_preview(v: &Value) -> PreviewState {
                         background,
                         width,
                         height,
-                        rgb: img.to_rgb8(),
+                        rgb: Arc::new(img.to_rgb8()),
                     });
                 }
             }

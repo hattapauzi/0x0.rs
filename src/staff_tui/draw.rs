@@ -349,7 +349,11 @@ fn draw_file(app: &App, area: Rect, frame: &mut Frame) {
             .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
             .split(area);
         draw_file_details(file_state, panes[0], frame);
-        draw_preview_pane(file_state, app.colours, panes[1], frame);
+        // Not under a window: Sixel and iTerm2 pictures would keep its remains.
+        let covered =
+            app.show_help || app.action.is_some() || app.dialog.is_some() || app.reauth.is_some();
+        let pixels = app.pixels.as_ref().filter(|_| !covered);
+        draw_preview_pane(file_state, app.colours, pixels, panes[1], frame);
     } else {
         draw_file_details(file_state, area, frame);
     }
@@ -521,6 +525,7 @@ pub(super) fn file_lines(state: &FileViewState) -> FileLines {
 fn draw_preview_pane(
     state: &FileViewState,
     colours: picture::Colours,
+    pixels: Option<&picture::Pixels>,
     area: Rect,
     frame: &mut Frame,
 ) {
@@ -569,7 +574,12 @@ fn draw_preview_pane(
             frame.render_widget(Paragraph::new(header), header_area);
 
             let pic_rows = inner.height.saturating_sub(1);
-            if pic_rows > 0 {
+            let pic_area = Rect {
+                y: inner.y + 1,
+                height: pic_rows,
+                ..inner
+            };
+            if pic_rows > 0 && !pixels.is_some_and(|p| p.draw(&pic.rgb, pic_area, frame)) {
                 let grid = picture::cells(&pic.rgb, inner.width, pic_rows, colours);
                 let buf = frame.buffer_mut();
                 for (dy, row) in grid.iter().enumerate() {
@@ -1314,7 +1324,11 @@ mod tests {
                     background: None,
                     width: 4,
                     height: 4,
-                    rgb: image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])),
+                    rgb: std::sync::Arc::new(image::RgbImage::from_pixel(
+                        4,
+                        4,
+                        image::Rgb([255, 0, 0]),
+                    )),
                 }],
                 index: 0,
             };
@@ -1336,6 +1350,53 @@ mod tests {
             restored_preview.contains("incomplete"),
             "{restored_preview}"
         );
+    }
+
+    #[test]
+    fn a_real_picture_is_sent_once_and_gives_way_to_cells_under_a_window() {
+        let (mut app, _) = App::new(admin_me());
+        app.colours = picture::Colours::True;
+        #[allow(deprecated)] // the only way to a picker without a terminal
+        let mut picker = ratatui_image::picker::Picker::from_fontsize((10, 20).into());
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        app.pixels = Some(picture::Pixels::new(picker));
+        let mut file = FileViewState::new(Uuid::new_v4());
+        let frame = |colour| crate::staff_tui::app::PreviewFrame {
+            at_ms: 0,
+            background: None,
+            width: 400,
+            height: 200,
+            rgb: std::sync::Arc::new(image::RgbImage::from_pixel(400, 200, image::Rgb(colour))),
+        };
+        file.preview = PreviewState::Pictures {
+            complete: true,
+            frames: vec![frame([255, 0, 0]), frame([0, 0, 255])],
+            index: 0,
+        };
+        app.file = Some(file);
+        app.screen = Screen::File;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut shown = |app: &App| {
+            terminal.draw(|f| draw(app, f)).unwrap();
+            let text = buffer_text(terminal.backend());
+            let count = |part: &str| text.matches(part).count();
+            (count("\u{10EEEE}"), count("_Gq=2,i="), count("▀"))
+        };
+        // 400 x 200 pixels in cells of 10 x 20, sent with the first of them.
+        assert_eq!(shown(&app), (400, 1, 0));
+        assert_eq!(shown(&app), (400, 0, 0));
+        app.show_help = true;
+        let (real, sent, cells) = shown(&app);
+        assert!(real == 0 && sent == 0 && cells > 0);
+        app.show_help = false;
+        assert_eq!(shown(&app), (400, 0, 0));
+        if let Some(PreviewState::Pictures { index, .. }) =
+            app.file.as_mut().map(|file| &mut file.preview)
+        {
+            *index = 1;
+        }
+        assert_eq!(shown(&app), (400, 1, 0));
     }
 
     #[test]
@@ -1486,7 +1547,7 @@ mod tests {
         let shown = |file: &FileViewState| {
             let mut terminal = Terminal::new(TestBackend::new(40, 100)).unwrap();
             terminal
-                .draw(|f| draw_preview_pane(file, picture::Colours::detect(), f.area(), f))
+                .draw(|f| draw_preview_pane(file, picture::Colours::detect(), None, f.area(), f))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             buffer
