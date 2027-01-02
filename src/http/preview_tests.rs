@@ -1975,9 +1975,9 @@ async fn pdfs_open_in_the_browser_and_have_a_picture_either_way(pool: PgPool) {
     );
     // A PDF by its bytes alone stays a download.
     let other = publish_with_facts(&catalog, bytes, "Plan.bin", ".bin", facts()).await;
-    let other = get(format!("/{}.bin", other.id), header::ACCEPT, "*/*").await;
+    let plain = get(format!("/{}.bin", other.id), header::ACCEPT, "*/*").await;
     assert_eq!(
-        other.headers()[header::CONTENT_TYPE],
+        plain.headers()[header::CONTENT_TYPE],
         "application/octet-stream"
     );
 
@@ -2007,6 +2007,14 @@ async fn pdfs_open_in_the_browser_and_have_a_picture_either_way(pool: PgPool) {
             assert!(page.contains(&tag), "{tag}: {page}");
         }
     }
+
+    let (_, response) = ask(&app, Method::GET, &format!("/{}", other.short_name()), "x").await;
+    let page = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+    let page = String::from_utf8(page.to_vec()).unwrap();
+    assert!(
+        page.contains(r#"og:description" content="BIN · 15 B""#),
+        "{page}"
+    );
 
     for (name, status) in [
         ("pdf.png", StatusCode::OK),

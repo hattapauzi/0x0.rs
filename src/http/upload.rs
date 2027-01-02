@@ -558,7 +558,10 @@ async fn run_file_upload(
 /// for it at once and do not wait long. What fails here is tried again when it is asked for.
 async fn draw_picture(state: &PublicState, link: &Link) {
     let path = format!("{}{}", link.id, link.extension);
-    if let Ok(file) = state.catalog.resolve(&path).await {
+    if let Ok(file) = state.catalog.resolve(&path).await
+        // Chats get a GIF itself.
+        && media::validated_raw_mime(&file) != Some("image/gif")
+    {
         let (config, cache) = (&state.media_config, &state.poster_cache);
         let scratch = state.settings.scratch_dir();
         while let Err(MediaError::Busy) =
@@ -683,7 +686,10 @@ async fn finish_staged_upload(
     if media {
         state.catalog.queue_scoring();
     }
-    let _ = tokio::time::timeout(PICTURE_WAIT, draw_picture(state, &link)).await;
+    // This process's pictures end with it.
+    if !state.shutdown.is_stopping() {
+        let _ = tokio::time::timeout(PICTURE_WAIT, draw_picture(state, &link)).await;
+    }
 
     let body = format!("{}/{}\n", state.settings.origin, link.short_name());
     let mut response = (

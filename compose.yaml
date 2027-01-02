@@ -285,6 +285,8 @@ services:
       STORAGE_ROOT: /var/lib/0x0/data
       STORAGE_SCRATCH: /var/lib/0x0/scratch
       MEDIA_SANDBOX_SOCKET: /run/0x0-media/sandbox.sock
+      # As for `media`; 96 MiB when unset.
+      MEDIA_MAX_INPUT_BYTES:
       SCAN_CLAMD_SOCKET: /run/clamav/clamd.sock
       # 512 MiB when unset. Keep it equal to the sizes in packaging/clamav/clamd.conf.
       SCAN_MAX_BYTES:

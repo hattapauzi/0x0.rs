@@ -931,6 +931,7 @@ async fn exhaustive_settings_classification(pool: PgPool) {
         "SCAN_NSFW_SCORE_SECONDS",
         "SCAN_NSFW_DECODE_SECONDS",
         "SCAN_NSFW_DECODERS",
+        "MEDIA_MAX_INPUT_BYTES",
         "SCAN_NSFW_UPLOADS",
         "SCAN_VIRUS",
         "SCAN_RESCAN_DAYS",

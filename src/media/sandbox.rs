@@ -529,6 +529,8 @@ pub struct SandboxConfig {
     pub pdftoppm_bin: PathBuf,
     pub timeout: Duration,
     pub max_input_bytes: u64,
+    /// The largest file that a picture for `/thumb/` is made from.
+    pub picture_max_bytes: u64,
     /// Scratch directory for native `bwrap` and raster worker staging (wired from `STORAGE_SCRATCH`).
     pub scratch_dir: PathBuf,
     /// Optional override for the raster worker executable (defaults to `std::env::current_exe()`).
@@ -543,8 +545,8 @@ pub struct SandboxConfig {
 
 /// Default wall-clock deadline for one isolated probe or poster job.
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(10);
-/// For a PDF's first page. Less than a probe waits for its turn, so that no PDF costs the video
-/// of another upload its preview.
+/// For a PDF's first page, and in the sidecar for its arrival too. Less than a probe waits for
+/// its turn, so that no PDF costs the video of another upload its preview.
 const PDF_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default wall-clock deadline for the frames of one file.
 pub const FRAMES_TIMEOUT: Duration = Duration::from_secs(120);
@@ -560,6 +562,7 @@ impl Default for SandboxConfig {
             pdftoppm_bin: PathBuf::from("/usr/bin/pdftoppm"),
             timeout: JOB_TIMEOUT,
             max_input_bytes: SIDECAR_DEFAULT_MAX_INPUT,
+            picture_max_bytes: SIDECAR_DEFAULT_MAX_INPUT,
             scratch_dir: env::temp_dir(),
             decode_bin: None,
             raster_timeout: RASTER_DEADLINE,
@@ -582,6 +585,7 @@ impl SandboxConfig {
         Self {
             socket,
             max_input_bytes,
+            picture_max_bytes: max_input_bytes,
             scratch_dir,
             ..Self::default()
         }
@@ -852,8 +856,12 @@ pub async fn first_page(
         .split_first_chunk::<4>()
         .ok_or(MediaError::SandboxUnavailable)?;
     validate_poster_jpeg(jpeg)?;
+    let pages = u32::from_be_bytes(*pages);
+    if pages == 0 || i32::try_from(pages).is_err() {
+        return Err(MediaError::SandboxUnavailable);
+    }
     Ok(FirstPage {
-        pages: u32::from_be_bytes(*pages),
+        pages,
         jpeg: answer.slice(4..),
     })
 }
@@ -3236,14 +3244,18 @@ async fn handle_sidecar_conn(
         fs::set_permissions(&input_path, fs::Permissions::from_mode(0o400))?;
         Ok::<_, io::Error>(())
     };
-    match timeout(config.timeout, receive).await {
+    let limit = match op {
+        OP_PDF => config.timeout.min(PDF_TIMEOUT),
+        _ => config.timeout,
+    };
+    match timeout(limit, receive).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) if err.raw_os_error() == Some(libc::ENOSPC) => {
             return write_sidecar_response(&mut stream, STATUS_TOO_LARGE, &[]).await;
         }
         _ => {
             // A video that does not arrive says nothing about the file, only about this job.
-            let status = if stream_job.is_some() {
+            let status = if stream_job.is_some() || op == OP_PDF {
                 STATUS_UNAVAILABLE
             } else {
                 STATUS_INVALID
@@ -3287,9 +3299,13 @@ async fn handle_sidecar_conn(
             out_dir: &out_dir,
             bwrap: false,
             format,
-            deadline: Instant::now() + config.timeout.min(PDF_TIMEOUT),
+            deadline: asked_at + limit,
         };
-        return match job.first_page().await {
+        let page = tokio::select! {
+            page = job.first_page() => page,
+            () = hung_up(stream.as_raw_fd()) => return Ok(()),
+        };
+        return match page {
             Ok(answer) => write_sidecar_response(&mut stream, STATUS_OK, &answer).await,
             Err(err) => write_sidecar_response(&mut stream, error_status(err), &[]).await,
         };
