@@ -966,7 +966,9 @@ async fn cached_csv_skips_admission_while_miss_gates_expensive_work(pool: PgPool
             .to_vec(),
     )
     .unwrap();
-    let csv_name = url.trim().rsplit('/').next().unwrap();
+    let (_, code) = url.trim().rsplit_once("/csv/").unwrap();
+    let csv_name = state.catalog.resolve_short("csv", code).await.unwrap().link;
+    let csv_name = format!("{}{}", csv_name.id, csv_name.extension);
 
     // First tile request warms CsvCache (cache miss -> uses ExpensiveWork, releases).
     let app = public_for_test(state.clone());
@@ -1584,7 +1586,10 @@ async fn url_upload_enforces_same_gates_and_token_revocation(pool: PgPool) {
     assert!(ok.headers().contains_key("x-expires"));
     let ok_body =
         String::from_utf8(to_bytes(ok.into_body(), 1024).await.unwrap().to_vec()).unwrap();
-    assert!(ok_body.trim().ends_with(".txt"), "{ok_body}");
+    assert!(
+        ok_body.starts_with("https://") && ok_body.contains("/txt/"),
+        "{ok_body}"
+    );
 
     // Same gates: EICAR (451), blocked digest (451), NSFW reject (451), prohibited .exe (415).
     assert_eq!(

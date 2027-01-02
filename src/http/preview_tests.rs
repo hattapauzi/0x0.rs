@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use zero_host::{
-    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link},
+    catalog::{ByteClass, ByteKind, CanonicalName, Catalog, FileFacts, Limits, Link, MediaFacts},
     retention::Retention,
     storage::Store,
 };
@@ -1744,4 +1744,178 @@ async fn denial_matrix_preview_fallback_and_shells(pool: PgPool) {
     assert!(resp.headers().get(header::ETAG).is_none());
 
     s3_server.abort();
+}
+
+async fn ask(app: &Router, method: Method, uri: &str, agent: &str) -> (StatusCode, Response) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::USER_AGENT, agent)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    (response.status(), response)
+}
+
+#[sqlx::test]
+async fn short_links_carry_a_preview_and_lead_to_the_long_link(pool: PgPool) {
+    const CHAT: &str = "WhatsApp/2.23.20.0";
+    let (_dir, catalog, settings) = setup_catalog(&pool).await;
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
+    let text = |bytes: &str, name: &str, ext: &str| {
+        let (catalog, bytes) = (catalog.clone(), bytes.as_bytes().to_vec());
+        let (name, ext) = (name.to_owned(), ext.to_owned());
+        async move { publish_with_facts(&catalog, bytes, &name, &ext, verified_text_facts()).await }
+    };
+    let html = async |link: &Link| {
+        let (status, response) =
+            ask(&app, Method::GET, &format!("/{}", link.short_name()), CHAT).await;
+        assert_eq!(status, StatusCode::OK);
+        for (name, value) in [
+            ("cache-control", "no-store"),
+            ("vary", "User-Agent"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("x-robots-tag", "noindex"),
+            ("content-type", "text/html; charset=utf-8"),
+        ] {
+            assert_eq!(response.headers()[name], value);
+        }
+        let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+
+    // The type is lower case whatever the name says, and `csv` is no data route here.
+    for (name, ext, kind) in [
+        ("Note.TXT", ".TXT", "txt"),
+        ("t.csv", ".csv", "csv"),
+        ("x.raw", ".raw", "raw"),
+        ("x.api", ".api", "api"),
+        ("x.tar.gz", ".tar.gz", "tar.gz"),
+    ] {
+        let link = text("a,b\n1,2\n", name, ext).await;
+        let code = link.short_code.clone().unwrap();
+        assert_eq!(link.short_name(), format!("{kind}/{code}"));
+        let long = format!("/{}{ext}", link.id);
+        let page = html(&link).await;
+        assert!(page.contains(&format!(r#"http-equiv="refresh" content="0;url={long}""#)));
+        assert!(
+            page.contains(&format!(r#"og:title" content="{name}""#)),
+            "{page}"
+        );
+        let about = format!(r#"og:description" content="{} · 8 B""#, kind.to_uppercase());
+        assert!(page.contains(&about), "{page}");
+        // Chats ask for no picture, and nothing says which long link it is but the way there.
+        assert!(!page.contains("og:image") && !page.contains("og:url"));
+        for agent in ["curl/8.24.0", "Wget/1.25", "Wget2/2.2"] {
+            for method in [Method::GET, Method::HEAD] {
+                let (status, response) = ask(&app, method, &format!("/{kind}/{code}"), agent).await;
+                assert_eq!(status, StatusCode::FOUND);
+                assert_eq!(response.headers()[header::LOCATION], long.as_str());
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+        // Only the right type, spelled as it was given out.
+        for wrong in [
+            format!("/bin/{code}"),
+            format!("/{}/{code}", kind.to_uppercase()),
+        ] {
+            assert_eq!(
+                ask(&app, Method::GET, &wrong, CHAT).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            ask(&app, Method::POST, &format!("/{kind}/{code}"), CHAT)
+                .await
+                .0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+    assert_eq!(
+        ask(&app, Method::GET, "/txt/AAAAAAAAAAA", CHAT).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A name cannot leave its attribute.
+    let hostile = text("x", r#"a"><script>x</script>.txt"#, ".txt").await;
+    let page = html(&hostile).await;
+    assert!(
+        !page.contains("<script") && !page.contains(r#"a"><"#),
+        "{page}"
+    );
+
+    let mut facts = verified_text_facts();
+    facts.kind = ByteKind::Binary;
+    facts.class = ByteClass::Format("mp4".into());
+    facts.media = Some(MediaFacts::Video {
+        width: 1080,
+        height: 1920,
+        duration_ms: Some(69_000),
+    });
+    let video = publish_with_facts(&catalog, b"\0video".to_vec(), "v.mp4", ".mp4", facts).await;
+    let page = html(&video).await;
+    for tag in [
+        r#"og:description" content="6 B · 1:09 · 1080×1920""#.to_owned(),
+        format!(
+            r#"og:video" content="http://127.0.0.1:8080/raw/{}.mp4""#,
+            video.id
+        ),
+        format!(
+            r#"og:image" content="http://127.0.0.1:8080/thumb/{}.mp4/poster.jpg""#,
+            video.id
+        ),
+    ] {
+        assert!(page.contains(&tag), "{tag}: {page}");
+    }
+
+    // The same file keeps its code, and an older link gets one when it is uploaded again.
+    let first = text("same", "same.txt", ".txt").await;
+    let same = text("same", "same.txt", ".txt").await;
+    assert_eq!(
+        (same.id, &same.short_code),
+        (first.id.clone(), &first.short_code)
+    );
+    assert_ne!(
+        text("same", "other.txt", ".txt").await.short_code,
+        first.short_code
+    );
+    sqlx::query("UPDATE fhost.links SET short_code = NULL WHERE id = $1")
+        .bind(&first.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let old = catalog.resolve(&format!("{}.txt", first.id)).await.unwrap();
+    assert_eq!(old.link.short_name(), format!("{}.txt", first.id));
+    let again = text("same", "same.txt", ".txt").await;
+    assert_eq!(again.id, first.id);
+    assert!(again.short_code.is_some());
+
+    // It ends with its long link, and a block outlasts the expiry.
+    for (change, expected) in [
+        (
+            "expires_at = clock_timestamp() - interval '1 second'",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "restricted = true",
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+        ),
+    ] {
+        sqlx::query(&format!("UPDATE fhost.links SET {change} WHERE id = $1"))
+            .bind(&again.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for agent in [CHAT, "curl/8"] {
+            let (status, _) = ask(
+                &app,
+                Method::GET,
+                &format!("/{}", again.short_name()),
+                agent,
+            )
+            .await;
+            assert_eq!(status, expected, "{change}");
+        }
+    }
 }

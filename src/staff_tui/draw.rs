@@ -442,6 +442,9 @@ pub(super) fn file_lines(state: &FileViewState) -> FileLines {
                     "   - {}{} ({}, {}, {})",
                     l.id, l.extension, l.canonical_name, l.state, exp
                 )));
+                if let Some(short) = &l.short {
+                    lines.push(Line::raw(format!("     short: /{short}")));
+                }
                 if let Some(attr) = &l.attribution {
                     lines.push(Line::raw(format!(
                         "     uploader: {} (until {})",
@@ -666,7 +669,7 @@ fn draw_help(role: Role, area: Rect, frame: &mut Frame) {
         Line::raw("Enter    Open selected file"),
         Line::raw("v        Load safe preview of file"),
         Line::raw("Left/Right Next/previous preview picture"),
-        Line::raw("/        Find file by public link or <id><ext>"),
+        Line::raw("/        Find file by its public link, short or long"),
         Line::raw("r        Reload current screen"),
         Line::raw("Esc      Back / close"),
         Line::raw(if admin {

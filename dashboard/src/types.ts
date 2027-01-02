@@ -69,11 +69,13 @@ export interface Alias {
   state: string;
   restricted: boolean;
   expires_at: string | null;
+  /** `<type>/<code>`; older and imported links have none. */
+  short: string | null;
 }
 
 export interface NetworkLinks {
   network_id: string;
-  links: (Alias & { created_at: string })[];
+  links: (Omit<Alias, 'short'> & { created_at: string })[];
 }
 
 export interface Unchecked {

@@ -36,6 +36,16 @@ test('anything else is refused', () => {
   }
 });
 
+test('a short link is a type and a code', () => {
+  for (const short of ['mp4/4uhD_5ct-8x', 'tar.gz/a-_______-9']) {
+    expect(parseLink(short)).toBe(short);
+    expect(parseLink(`https://public.invalid/${short}`)).toBe(short);
+  }
+  for (const bad of ['mp4/4uhD_5ct-8', 'mp4/-uhD_5ct-8x', 'mp4/4uhD_5ct-8_', '/4uhD_5ct-8x', 'a/mp4/4uhD_5ct-8x']) {
+    expect(parseLink(bad), bad).toBeNull();
+  }
+});
+
 test('an imported extension may have _ and -', () => {
   const id = 'f'.repeat(64);
   expect(parseLink(`${id}._abcdefg`)).toBe(`${id}._abcdefg`);

@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { spawnServer, type SpawnedServer } from './server';
+import { longLink, spawnServer, type SpawnedServer } from './server';
 
 let server: SpawnedServer;
 
@@ -27,7 +27,7 @@ async function uploadCsv(
     },
   });
   expect(response.status(), `upload ${name} failed`).toBe(200);
-  const url = (await response.text()).trim();
+  const url = await longLink((await response.text()).trim());
   expect(url.startsWith(`${baseURL}/`)).toBe(true);
   return url;
 }

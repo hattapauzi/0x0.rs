@@ -464,7 +464,7 @@ pub enum FileCommand {
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Find a link's subjects from its public URL or `<id><ext>`; the URL is never fetched.
+    /// Find a link's subjects from its public URL, `<id><ext>` or `<type>/<code>`; the URL is never fetched.
     Find { link: String },
     Inspect {
         subject: Uuid,

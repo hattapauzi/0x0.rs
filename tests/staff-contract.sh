@@ -219,7 +219,11 @@ echo "== uploads, proxy trust and attribution"
 upload() { # content, name; prints the link path
     printf '%s\n' "$1" >"$tmp/$2.txt"
     local url
+    # Found again by its short link below.
     url=$(curl -q -fsS --noproxy '*' -H "X-Forwarded-For: $spoofed" -F "file=@$tmp/$2.txt" "$public/")
+    echo "$url" >"$tmp/$2.short"
+    # The long link that it leads to.
+    url=$(curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$url")
     echo "${url#"$public"}"
 }
 quarantined=$(upload "quarantine me" q)
@@ -230,6 +234,8 @@ link_subject() { # link path -> link subject, found from its public URL
     json 'd["subject"]'
 }
 q_subject=$(link_subject "$quarantined")
+admin file find "$(<"$tmp/q.short")"
+[[ $(json 'd["subject"]') == "$q_subject" ]] || fail "a short link did not find its file"
 admin file inspect "$q_subject"
 [[ $(json 'd["links"][0]["attribution"]["client_ip"]') == "$client_ip" ]] ||
     fail "attribution did not take the address the trusted proxy appended"

@@ -219,8 +219,12 @@ dc exec -T media sh -ec '
         --deny /run/0x0-media/sandbox.sock
 '
 
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
+
 # Real upload -> probe (including single-frame decode) via sidecar -> /raw/ + /thumb/.../poster.jpg!
 url=$(curl -fsS -F "file=@$tmp/sample.mp4;type=video/mp4" "http://127.0.0.1:$PUBLIC_PORT/")
+url=$(long_of "$url")
 path=${url#"http://127.0.0.1:$PUBLIC_PORT"}
 test -n "$path"
 curl -fsS -o "$tmp/dl.mp4" -D "$tmp/raw.hdr" "http://127.0.0.1:$PUBLIC_PORT/raw$path"
@@ -232,6 +236,7 @@ python3 -c "import sys; d=open(sys.argv[1],'rb').read(); assert d[:3]==b'\xff\xd
 
 # Corrupt mdat upload while media sidecar is UP must be rejected by single-frame decode.
 bad_url=$(curl -fsS -F "file=@$tmp/corrupt.mp4;type=video/mp4" "http://127.0.0.1:$PUBLIC_PORT/")
+bad_url=$(long_of "$bad_url")
 bad_path=${bad_url#"http://127.0.0.1:$PUBLIC_PORT"}
 bad_raw_code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PUBLIC_PORT/raw$bad_path")
 [[ "$bad_raw_code" == 404 ]]
@@ -281,6 +286,7 @@ dc stop media
 ffmpeg -v error -y -f lavfi -i testsrc=duration=1:size=80x60:rate=10 \
     -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$tmp/sample2.mp4"
 url2=$(curl -fsS -F "file=@$tmp/sample2.mp4;type=video/mp4" "http://127.0.0.1:$PUBLIC_PORT/")
+url2=$(long_of "$url2")
 path2=${url2#"http://127.0.0.1:$PUBLIC_PORT"}
 raw2_code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PUBLIC_PORT/raw$path2")
 [[ "$raw2_code" == 404 ]]

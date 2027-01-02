@@ -15,7 +15,7 @@ use super::{
     nsfw, scan,
 };
 use crate::{
-    names::is_prohibited_extension,
+    names::{SHORT_CODE_LENGTH, is_prohibited_extension, is_short_code, short_kind},
     retention::{Retention, later},
     storage::StoreError,
 };
@@ -65,6 +65,18 @@ pub struct Link {
     pub id: String,
     pub extension: String,
     pub expires_ms: Option<i64>,
+    /// Absent from older and imported links, until the same file is uploaded again.
+    pub short_code: Option<String>,
+}
+
+impl Link {
+    /// `<type>/<code>`, or `<id><ext>` of a link without a code.
+    pub fn short_name(&self) -> String {
+        match &self.short_code {
+            Some(code) => format!("{}/{code}", short_kind(&self.extension)),
+            None => format!("{}{}", self.id, self.extension),
+        }
+    }
 }
 
 const ATTEMPTS: usize = 8;
@@ -480,6 +492,10 @@ impl Catalog {
             }
             (id, deadline)
         };
+        let short_code = match target {
+            Target::New(_) => Some(short_code_tx(&mut tx, &id).await?),
+            Target::Import(_) => None,
+        };
         let imported = match target {
             Target::Import(link) => {
                 insert_aliases_tx(&mut tx, &id, &name.extension, &link.aliases).await?;
@@ -502,6 +518,7 @@ impl Catalog {
             id,
             extension: name.extension.clone(),
             expires_ms,
+            short_code,
         };
         Ok((link, imported))
     }
@@ -581,6 +598,18 @@ impl Catalog {
     }
 }
 
+/// The short code of the link `id`, which gets one if it has none.
+async fn short_code_tx(tx: &mut Transaction<'_, Postgres>, id: &str) -> Result<String, Error> {
+    Ok(sqlx::query_scalar(
+        "UPDATE fhost.links SET short_code = COALESCE(short_code, $2) WHERE id = $1
+         RETURNING short_code",
+    )
+    .bind(id)
+    .bind(random_short_code()?)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn is_alias_tx(
     tx: &mut Transaction<'_, Postgres>,
     alias: &str,
@@ -615,6 +644,7 @@ fn unwritten(link: &ImportLink, name: &CanonicalName) -> Link {
         id: link.id.clone(),
         extension: name.extension.clone(),
         expires_ms: None,
+        short_code: None,
     }
 }
 
@@ -637,6 +667,22 @@ async fn mark_deleting(
 fn timestamp(ms: Option<i64>) -> Result<Option<DateTime<Utc>>, Error> {
     ms.map(|ms| DateTime::from_timestamp_millis(ms).ok_or(Error::InvalidPolicy))
         .transpose()
+}
+
+fn random_short_code() -> Result<String, Error> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    loop {
+        let mut bytes = [0u8; SHORT_CODE_LENGTH];
+        getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+        let code: String = bytes
+            .iter()
+            .map(|b| ALPHABET[(b & 63) as usize] as char)
+            .collect();
+        // Drawn again rather than mended, so that every code is as likely.
+        if is_short_code(&code) {
+            return Ok(code);
+        }
+    }
 }
 
 fn random_id() -> Result<String, Error> {

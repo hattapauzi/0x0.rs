@@ -220,11 +220,6 @@ async fn upload_multipart(
     String::from_utf8(resp.body).unwrap().trim().to_owned()
 }
 
-fn path_of(url: &str) -> String {
-    let after_scheme = url.split_once("://").unwrap().1;
-    after_scheme[after_scheme.find('/').unwrap()..].to_owned()
-}
-
 fn make_raster_bytes(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
     let img = RgbaImage::from_fn(width, height, |x, y| {
         Rgba([(x * 13) as u8, (y * 17) as u8, 128, 255])
@@ -357,7 +352,7 @@ async fn raw_matrix(pool: PgPool) {
 
     for (name, req_mime, bytes, expected_mime, is_video) in valid_cases {
         let url = upload_multipart(server.addr, name, req_mime, bytes).await;
-        let path = path_of(&url);
+        let path = support::replica::long_path(server.addr, &url).await;
 
         // /raw/ serves exact MIME with range support and ETag.
         let raw = send_raw(
@@ -542,7 +537,7 @@ async fn raw_matrix(pool: PgPool) {
 
     for (name, mime, bytes) in denied_cases {
         let url = upload_multipart(server.addr, name, mime, &bytes).await;
-        let path = path_of(&url);
+        let path = support::replica::long_path(server.addr, &url).await;
         let raw = send_raw(
             server.addr,
             format!("GET /raw{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -934,7 +929,7 @@ async fn sidecar_socket_unavailable_fails_closed_on_upload(pool: PgPool) {
 
     let mp4 = make_video_bytes("mp4");
     let url = upload_multipart(server.addr, "clip.mp4", "video/mp4", &mp4).await;
-    let path = path_of(&url);
+    let path = support::replica::long_path(server.addr, &url).await;
 
     // Must fail closed to attachment-only, NEVER fall back to local bwrap or unsandboxed ffmpeg.
     let raw = send_raw(
@@ -1731,7 +1726,7 @@ async fn deduplicated_upload_restores_the_media_preview(pool: PgPool) {
         for name in names {
             let url = upload_multipart(server.addr, name, "image/png", &png).await;
             if name.ends_with(".png") {
-                png_path = path_of(&url);
+                png_path = support::replica::long_path(server.addr, &url).await;
             }
         }
         let raw = send_raw(

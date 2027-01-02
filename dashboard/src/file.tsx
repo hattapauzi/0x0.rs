@@ -292,6 +292,7 @@ function LinkEntry({ link, block }: { link: Link; block(address: string): void }
   const creator = link.attribution;
   return (
     <li>
+      {link.short && <bdi>/{visible(link.short)}</bdi>}
       <bdi>/{visible(link.id + link.extension)}</bdi>
       <Name name={link.canonical_name} />
       <span>

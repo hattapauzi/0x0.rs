@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Request } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { longLink } from './server';
 import { test } from './dashboard-test';
 
 let server: StaffServer;
@@ -43,7 +44,7 @@ function upload(ip: string, name: string) {
 async function uploaded(ip: string, name: string) {
   const response = await upload(ip, name);
   expect(response.status, name).toBe(200);
-  const link = (await response.text()).trim();
+  const link = await longLink((await response.text()).trim());
   const id = new URL(link).pathname.slice(1).split('.')[0]!;
   const subject = server.sql(
     `SELECT p.subject_id FROM fhost.links l JOIN fhost.payloads p USING (digest) WHERE l.id = '${id}'`,

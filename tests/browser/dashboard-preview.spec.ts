@@ -6,6 +6,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page } from '@playwright/test';
 import { spawnStaff, type StaffServer } from './staff-server';
 import { test } from './dashboard-test';
+import { longLink } from './server';
 
 let server: StaffServer;
 
@@ -19,7 +20,7 @@ async function upload(key: string, extension: string, content: Buffer | string) 
   form.set('file', new Blob([typeof content === 'string' ? content : new Uint8Array(content)]), `${key}.${extension}`);
   const response = await fetch(`${server.publicOrigin}/`, { method: 'POST', body: form });
   expect(response.status, key).toBe(200);
-  const id = new URL((await response.text()).trim()).pathname.slice(1).split('.')[0]!;
+  const id = new URL(await longLink((await response.text()).trim())).pathname.slice(1).split('.')[0]!;
   files[key] = server.sql(
     `SELECT p.subject_id FROM fhost.links l JOIN fhost.payloads p USING (digest) WHERE l.id = '${id}'`,
   );

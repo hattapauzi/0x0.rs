@@ -1,4 +1,4 @@
-/** The link name in a public URL or bare `<id><ext>`, read as `link_name` in src/staff_client.rs does. */
+/** The link name in a public URL, or bare as `<id><ext>` or `<type>/<code>`, read as `link_name` in src/staff_client.rs does. */
 export function parseLink(text: string): string | null {
   const given = text.trim();
   // `new URL` cannot tell a bare `?` or `#` from none.
@@ -14,5 +14,7 @@ export function parseLink(text: string): string | null {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     name = url.pathname.slice(1);
   }
-  return /^[0-9a-f]{64}(\.[0-9A-Za-z._-]{0,8})?$/.test(name) ? name : null;
+  const long = /^[0-9a-f]{64}(\.[0-9A-Za-z._-]{0,8})?$/;
+  const short = /^[^/]+\/[0-9A-Za-z][0-9A-Za-z_-]{9}[0-9A-Za-z]$/;
+  return long.test(name) || short.test(name) ? name : null;
 }

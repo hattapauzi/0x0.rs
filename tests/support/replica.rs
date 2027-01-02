@@ -312,6 +312,25 @@ pub async fn raw(
     (status, body)
 }
 
+/// The `/<id><ext>` that the short link answering an upload leads `curl` to.
+pub async fn long_path(addr: SocketAddr, short: &str) -> String {
+    let (_, rest) = short.trim().split_once("://").unwrap();
+    let path = &rest[rest.find('/').unwrap()..];
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: internal\r\nUser-Agent: curl/8\r\nConnection: close\r\n\r\n"
+    );
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(WAIT, stream.read_to_string(&mut response))
+        .await
+        .expect("http read timed out")
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 302"), "{path}: {response}");
+    let (_, location) = response.split_once("location: ").unwrap();
+    location.lines().next().unwrap().to_owned()
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub cookie: String,

@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page } from '@playwright/test';
 import { spawnStaff, type Account, type StaffServer } from './staff-server';
+import { longLink } from './server';
 import { test, toList } from './dashboard-test';
 
 let server: StaffServer;
@@ -26,7 +27,7 @@ async function upload(key: string, name = `${key}.txt`) {
   form.set('file', new Blob([`harmless ${key}`], { type: 'text/plain' }), name);
   const response = await fetch(`${server.publicOrigin}/`, { method: 'POST', body: form });
   expect(response.status, key).toBe(200);
-  const link = (await response.text()).trim();
+  const link = await longLink((await response.text()).trim());
   const id = new URL(link).pathname.slice(1).split('.')[0]!;
   const [subject, digest] = server
     .sql(

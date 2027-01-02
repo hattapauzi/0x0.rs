@@ -296,7 +296,8 @@ async fn wire_upload(pool: PgPool) {
     assert!(resp.header("x-expires").unwrap().parse::<i64>().is_ok());
     let text = std::str::from_utf8(&resp.body).unwrap();
     assert!(text.starts_with(&format!("{origin}/")), "got {text:?}");
-    assert!(text.ends_with(".txt\n"), "got {text:?}");
+    let name = text.trim_end().strip_prefix(&format!("{origin}/")).unwrap();
+    assert_eq!(zero_host::names::short_link(name).unwrap().0, "txt");
     assert!(!text.contains('#'), "must not include fragment: {text:?}");
     assert!(!text.contains("evil.invalid"), "must ignore Host: {text:?}");
     assert_eq!(
@@ -336,8 +337,10 @@ async fn wire_upload(pool: PgPool) {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.ends_with("\n1.1"), "expected HTTP/1.1: {stdout:?}");
     assert!(stdout.starts_with("HTTP/1.1 200"), "stdout={stdout:?}");
-    assert!(stdout.contains(&format!("{origin}/")), "stdout={stdout:?}");
-    assert!(stdout.contains(".txt\n"), "stdout={stdout:?}");
+    assert!(
+        stdout.contains(&format!("{origin}/txt/")),
+        "stdout={stdout:?}"
+    );
 
     // 3. Real `printf abc | curl --http2-prior-knowledge -F 'file=@-'` over HTTP/2 DATA (no Content-Length).
     let output = Command::new("curl")
@@ -370,8 +373,10 @@ async fn wire_upload(pool: PgPool) {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.ends_with("\n2"), "expected HTTP/2: {stdout:?}");
     assert!(stdout.starts_with("HTTP/2 200"), "stdout={stdout:?}");
-    assert!(stdout.contains(&format!("{origin}/")), "stdout={stdout:?}");
-    assert!(stdout.contains(".txt\n"), "stdout={stdout:?}");
+    assert!(
+        stdout.contains(&format!("{origin}/txt/")),
+        "stdout={stdout:?}"
+    );
     assert!(stdout.to_ascii_lowercase().contains("x-expires:"));
 
     // 4. Permanent retention omits X-Expires.
@@ -656,8 +661,8 @@ async fn wire_attribution_and_network_ban(pool: PgPool) {
     let resp = send_raw_request(server.public_addr, &req).await;
     assert_eq!(resp.status, 200);
     let url = std::str::from_utf8(&resp.body).unwrap().trim();
-    let path = url.strip_prefix(origin).unwrap().trim_start_matches('/');
-    let link_id = path.strip_suffix(".txt").unwrap();
+    let path = support::replica::long_path(server.public_addr, url).await;
+    let link_id = path[1..].strip_suffix(".txt").unwrap();
 
     let attr_ip: String =
         sqlx::query_scalar("SELECT host(client_ip) FROM fhost.link_attribution WHERE link_id = $1")
@@ -689,12 +694,8 @@ async fn wire_attribution_and_network_ban(pool: PgPool) {
     let zresp = send_raw_request(zero_server.public_addr, &zreq).await;
     assert_eq!(zresp.status, 200);
     let zurl = std::str::from_utf8(&zresp.body).unwrap().trim();
-    let zlink_id = zurl
-        .strip_prefix(origin)
-        .unwrap()
-        .trim_start_matches('/')
-        .strip_suffix(".txt")
-        .unwrap();
+    let zpath = support::replica::long_path(zero_server.public_addr, zurl).await;
+    let zlink_id = zpath[1..].strip_suffix(".txt").unwrap();
     let zcount: i64 =
         sqlx::query_scalar("SELECT count(*) FROM fhost.link_attribution WHERE link_id = $1")
             .bind(zlink_id)

@@ -1592,7 +1592,8 @@ async fn outage_is_503_and_downloads_work(pool: PgPool) {
     let healthy = server(&site, &daemon).await;
     let (status, response) = upload(healthy.public, "file.txt", b"kept").await;
     assert_eq!(status, 200, "{response}");
-    let path = response.rsplit_once("127.0.0.1:8080").unwrap().1.trim();
+    let short = response.rsplit_once("\r\n\r\n").unwrap().1;
+    let path = support::replica::long_path(healthy.public, short).await;
 
     daemon.stop();
     // Neither server has an answer to remember.
@@ -2210,8 +2211,8 @@ async fn infection_blocks_every_alias_at_once(pool: PgPool) {
     for (name, bytes) in &files {
         let (status, response) = upload(one.public, name, bytes).await;
         assert_eq!(status, 200, "{response}");
-        let path = response.rsplit_once("127.0.0.1:8080").unwrap().1.trim();
-        paths.push(path.to_owned());
+        let short = response.rsplit_once("\r\n\r\n").unwrap().1;
+        paths.push(support::replica::long_path(one.public, short).await);
     }
     let get = async |replica: &Replica, path: String| {
         support::replica::raw(replica.public, "GET", &path, &[], "")

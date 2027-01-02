@@ -152,12 +152,14 @@ policy() { # mode, threshold
 jobs_idle() { [[ $(sql "SELECT count(*) FROM fhost.jobs WHERE kind='nsfw' AND state IN ('pending','running')") == 0 ]]; }
 
 marker="private-name-$(openssl rand -hex 6)"
+# The long link that a short one leads `curl` to.
+long_of() { curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$1"; }
 # upload FILE NAME: sets `code` and `path`. The name is a marker that no log may hold.
 upload() {
     code=$(curl -q -s --noproxy '*' --max-time 180 -D "$tmp/headers" -o "$tmp/answer" -w '%{http_code}' \
         -F "file=@$1;filename=$marker-$2" "$public/") || fail "upload of $2 did not finish"
     path=""
-    [[ $code != 200 ]] || { path=$(<"$tmp/answer"); path=${path#"$public"}; }
+    [[ $code != 200 ]] || { path=$(long_of "$(<"$tmp/answer")"); path=${path#"$public"}; }
     sha256sum "$1" | cut -d' ' -f1 >>"$tmp/digests"
 }
 expect() { [[ $code == "$1" ]] || fail "$2: answered $code, not $1"; }

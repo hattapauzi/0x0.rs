@@ -133,6 +133,8 @@ upload() {
     local url
     url=$(curl -q -fsS --noproxy '*' -H "X-Forwarded-For: $client" \
         -F "file=@$tmp/$backend/body;filename=$marker-$1.txt" "$origin/")
+    # The long link that it leads to.
+    url=$(curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$url")
     path=${url#"$origin"}
 }
 id_of() { local id=${1#/}; echo "${id%.*}"; }

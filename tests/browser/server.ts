@@ -163,3 +163,10 @@ export async function spawnServer(extraEnv: Record<string, string> = {}): Promis
     },
   };
 }
+
+/** The long link that the page of a short one leads to. */
+export async function longLink(short: string): Promise<string> {
+  const target = (await (await fetch(short)).text()).match(/http-equiv="refresh" content="0;url=([^"]+)"/);
+  if (!target) throw new Error(`no page for ${short}`);
+  return new URL(target[1]!, short).href;
+}

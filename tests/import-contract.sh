@@ -533,6 +533,8 @@ main_import() {
     local url
     url=$(curl -q -fsS --noproxy '*' \
         -F "file=@$dir/export/plain/g;filename=$marker-g.txt" "$origin/")
+    # The long link that it leads to.
+    url=$(curl -q -fsS --noproxy '*' -o /dev/null -w '%{redirect_url}' "$url")
     python3 -I - "$dir/export/expect.json" "${url#"$origin/"}" <<'PY'
 import json, sys
 expect = json.load(open(sys.argv[1]))

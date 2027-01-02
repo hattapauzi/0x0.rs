@@ -87,7 +87,7 @@ function Review({ route }: { route: Route }) {
   return <Browse key={kind} kind={kind} subject={subject} />;
 }
 
-// A pasted public link or `<id><ext>` leads to its file.
+// A pasted public link, `<id><ext>` or `<type>/<code>` leads to its file.
 function Find() {
   const [text, setText] = useState('');
   const [problem, setProblem] = useState<string>();
