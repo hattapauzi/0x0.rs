@@ -2,7 +2,7 @@
 
 Independent MIT-licensed Rust file host implementing public uploads, exact-path downloads, attachment-by-default serving, isolated previews (plain text, sanitized Markdown, sandboxed Mermaid diagrams, seekable CSV grids), validated inline media with sandboxed video probing/posters, ClamAV malware scanning, a local [NSFW check](#nsfw-check), a [staff dashboard](#dashboard) and [terminal interface](#terminal-interface), private admin health checks (`/healthz`, `/readyz`), and local disk or private S3-compatible storage.
 
-> **Warning — NOT production-ready (v0.9.3).** Do **not** deploy v0.9.3 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.9 limits](#v09-limits).
+> **Warning — NOT production-ready (v0.10.0).** Do **not** deploy v0.10.0 to the public internet yet: the v1.0 release gates are not met. Neither a clean [malware scan](#malware-scanning) nor a low [NSFW score](#nsfw-check) is a guarantee that a file is harmless. Run only on loopback or trusted private test networks. See [v0.10 limits](#v010-limits).
 
 ## Uploading and Downloading (`curl`)
 
@@ -854,7 +854,7 @@ A file's page shows its preview, score against the threshold, reasons, restricti
 
 **Signing out and tabs.** **Sign out** ends the session on the server, and says so if that failed. **Closing a tab or the browser does not sign out**: the session lasts until it expires, at most 8 hours, so sign out on a shared computer. The tabs of one browser share the session. Signing out, or signing in as someone else, in one tab clears the others at their next request or when they become visible; a disabled account is noticed the same way. The page keeps nothing in the browser's storage, apart from the session cookie, which its code cannot read. It clears itself when the session ends. After an upgrade, an open page says that it is older than the server and offers to reload.
 
-Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.9 limits](#v09-limits).
+Not in the dashboard: changing settings, search by file name or uploader address, live updates (except Status), notifications, offline use, translations, and the commands that need the server itself (bootstrap, `policy`, `maintenance` and `prune`). How it was tested is under [v0.10 limits](#v010-limits).
 
 ### Terminal interface
 
