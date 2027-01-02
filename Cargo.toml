@@ -29,6 +29,7 @@ object_store = { version = "0.14.3", features = ["aws"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

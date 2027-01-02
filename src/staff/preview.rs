@@ -1,11 +1,11 @@
 //! Safe staff previews for stored files.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, io::Cursor, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::TryStreamExt;
 use image::{
-    ColorType, ImageBuffer, ImageEncoder, Rgb,
+    ColorType, ImageBuffer, ImageEncoder, ImageFormat, ImageReader, Limits, Rgb,
     codecs::jpeg::JpegEncoder,
     imageops::{self, FilterType},
 };
@@ -30,14 +30,17 @@ use crate::{
     },
     media::{
         self, Background, MediaError, POSTER_SOURCE_DEADLINE, Pick, Pictures, Sampling,
-        sandbox::SandboxConfig,
+        THUMBNAIL_SIDE,
+        sandbox::{self, SandboxConfig},
     },
-    nsfw::FRAME_SIDE,
     storage::{Scratch, StoreError},
 };
 
 const TEXT_READ_DEADLINE: Duration = Duration::from_secs(30);
-const JPEG_QUALITY: u8 = 85;
+/// Tried in turn, until a picture is no larger than `PICTURE_BYTES`.
+const JPEG_QUALITIES: [u8; 4] = [85, 60, 35, 10];
+/// The terminal interface takes answers of 32 MiB, and there can be 26 pictures in Base64.
+const PICTURE_BYTES: usize = 700_000;
 
 /// Bounded, isolated preview generator for one server process.
 #[derive(Clone)]
@@ -99,7 +102,7 @@ impl Previews {
             .prepare_and_audit(catalog.pool(), principal, subject)
             .await?;
 
-        match target.kind {
+        match &target.kind {
             PreviewKind::Text => {
                 let take = target.size.min(self.text_bytes as u64);
                 let truncated = target.size > take;
@@ -143,28 +146,35 @@ impl Previews {
                 let text = String::from_utf8_lossy(slice).into_owned();
                 Ok(Preview::Text { truncated, text })
             }
+            PreviewKind::FirstPage => {
+                let mut scratch = self.copy(catalog, &target).await?;
+                let page = sandbox::first_page(&mut scratch, &self.sandbox).await;
+                drop(scratch);
+                recheck_gate_tx(catalog.pool(), principal, &target.digest, target.generation)
+                    .await?;
+                let pictures = match page {
+                    Err(MediaError::Timeout) => Vec::new(),
+                    page => {
+                        let jpeg = page.map_err(map_media_error)?.jpeg;
+                        let page = tokio::task::spawn_blocking(move || encode_page(&jpeg))
+                            .await
+                            .map_err(|_| PreviewError::Unavailable(1))??;
+                        vec![page]
+                    }
+                };
+                Ok(Preview::Pictures {
+                    complete: !pictures.is_empty(),
+                    pictures,
+                })
+            }
             PreviewKind::Media {
                 facts,
                 dimensions,
                 pick,
             } => {
-                let stream = catalog
-                    .open_generation(target.generation, 0..target.size)
-                    .await
-                    .map_err(|_| PreviewError::Unavailable(1))?;
-                let mut scratch = timeout(
-                    POSTER_SOURCE_DEADLINE,
-                    Scratch::materialize(&self.sandbox.scratch_dir, stream, target.size),
-                )
-                .await
-                .map_err(|_| PreviewError::Unavailable(1))?
-                .map_err(map_store_error)?;
-
-                if !verify_digest(&mut scratch, target.size, &target.digest).await {
-                    return Err(PreviewError::Unavailable(1));
-                }
-
-                let decoded = media::pictures(&mut scratch, &facts, pick, &self.sandbox).await;
+                let mut scratch = self.copy(catalog, &target).await?;
+                let decoded =
+                    media::pictures(&mut scratch, facts, pick.clone(), &self.sandbox).await;
                 drop(scratch);
 
                 // Always re-verify malware/purge/generation before acting on decoded pictures.
@@ -180,15 +190,13 @@ impl Previews {
                     },
                     decoded => decoded.map_err(map_media_error)?,
                 };
-                let (width, height) = match pictures.size.or(dimensions) {
-                    Some((w, h)) if w > 0 && h > 0 => preview_dimensions(w, h),
-                    _ => (FRAME_SIDE as u32, FRAME_SIDE as u32),
-                };
+                let sides = media::picture_size(pictures.size);
+                let (width, height) = media::picture_size(pictures.size.or(*dimensions));
 
                 let encoded = tokio::task::spawn_blocking(move || {
                     let mut encoded = Vec::with_capacity(pictures.frames.len());
                     for picture in pictures.frames {
-                        let jpeg = encode_picture_jpeg(picture.frame.rgb(), width, height)?;
+                        let jpeg = encode_picture_jpeg(&picture.rgb, sides, (width, height))?;
                         encoded.push(PreviewPicture {
                             at_ms: picture.at_ms,
                             background: picture.background,
@@ -208,6 +216,29 @@ impl Previews {
                 })
             }
         }
+    }
+
+    /// A copy of the stored bytes, checked to be those of the file.
+    async fn copy(
+        &self,
+        catalog: &Catalog,
+        target: &PreviewTarget,
+    ) -> Result<Scratch, PreviewError> {
+        let stream = catalog
+            .open_generation(target.generation, 0..target.size)
+            .await
+            .map_err(|_| PreviewError::Unavailable(1))?;
+        let mut scratch = timeout(
+            POSTER_SOURCE_DEADLINE,
+            Scratch::materialize(&self.sandbox.scratch_dir, stream, target.size),
+        )
+        .await
+        .map_err(|_| PreviewError::Unavailable(1))?
+        .map_err(map_store_error)?;
+        if !verify_digest(&mut scratch, target.size, &target.digest).await {
+            return Err(PreviewError::Unavailable(1));
+        }
+        Ok(scratch)
     }
 
     async fn prepare_and_audit(
@@ -359,6 +390,8 @@ struct PreviewTarget {
 
 enum PreviewKind {
     Text,
+    /// Of a PDF.
+    FirstPage,
     Media {
         facts: FileFacts,
         dimensions: Option<(u32, u32)>,
@@ -494,6 +527,12 @@ fn classify_preview(
         ByteClass::Format(token) if matches!(token.as_str(), "html" | "svg" | "xml") => {
             Ok(PreviewKind::Text)
         }
+        ByteClass::Format(token) if token.as_str() == "pdf" => {
+            if size > max_bytes {
+                return Err(PreviewError::NoPreview(NoPreviewReason::TooLarge));
+            }
+            Ok(PreviewKind::FirstPage)
+        }
         ByteClass::Format(token) if matches!(token.as_str(), "jpeg" | "png" | "gif" | "webp") => {
             if size > max_bytes {
                 return Err(PreviewError::NoPreview(NoPreviewReason::TooLarge));
@@ -572,29 +611,47 @@ fn spread_moments(moments: &[u64], limit: usize) -> Vec<u64> {
         .collect()
 }
 
-fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let max = u64::from(width.max(height).max(1));
-    let side = FRAME_SIDE as u64;
-    let w = ((u64::from(width) * side + max / 2) / max).max(1) as u32;
-    let h = ((u64::from(height) * side + max / 2) / max).max(1) as u32;
-    (w, h)
+/// The sidecar's own JPEG goes no further than this.
+fn encode_page(jpeg: &[u8]) -> Result<PreviewPicture, PreviewError> {
+    let mut reader = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(THUMBNAIL_SIDE);
+    limits.max_image_height = Some(THUMBNAIL_SIDE);
+    reader.limits(limits);
+    let page = reader
+        .decode()
+        .map_err(|_| PreviewError::Unavailable(1))?
+        .into_rgb8();
+    let sides = page.dimensions();
+    let jpeg = encode_picture_jpeg(page.as_raw(), sides, sides)?;
+    Ok(PreviewPicture {
+        at_ms: 0,
+        background: None,
+        width: sides.0,
+        height: sides.1,
+        jpeg: BASE64.encode(&jpeg),
+    })
 }
 
-fn encode_picture_jpeg(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PreviewError> {
-    let side = FRAME_SIDE as u32;
+fn encode_picture_jpeg(
+    rgb: &[u8],
+    sides: (u32, u32),
+    (width, height): (u32, u32),
+) -> Result<Vec<u8>, PreviewError> {
     let buf: ImageBuffer<Rgb<u8>, &[u8]> =
-        ImageBuffer::from_raw(side, side, rgb).ok_or(PreviewError::Unavailable(1))?;
+        ImageBuffer::from_raw(sides.0, sides.1, rgb).ok_or(PreviewError::Unavailable(1))?;
+    let resized = ((width, height) != sides)
+        .then(|| imageops::resize(&buf, width, height, FilterType::Triangle));
+    let pixels = resized.as_ref().map_or(rgb, |image| image.as_raw());
     let mut out = Vec::new();
-    let encoder = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
-    if (width, height) == (side, side) {
-        encoder
-            .write_image(buf.as_raw(), side, side, ColorType::Rgb8.into())
+    for quality in JPEG_QUALITIES {
+        out.clear();
+        JpegEncoder::new_with_quality(&mut out, quality)
+            .write_image(pixels, width, height, ColorType::Rgb8.into())
             .map_err(|_| PreviewError::Unavailable(1))?;
-    } else {
-        let resized = imageops::resize(&buf, width, height, FilterType::Triangle);
-        encoder
-            .write_image(resized.as_raw(), width, height, ColorType::Rgb8.into())
-            .map_err(|_| PreviewError::Unavailable(1))?;
+        if out.len() <= PICTURE_BYTES {
+            break;
+        }
     }
     Ok(out)
 }
@@ -706,11 +763,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dimensions_preserve_aspect_ratio() {
-        assert_eq!(preview_dimensions(1000, 250), (384, 96));
-        assert_eq!(preview_dimensions(250, 1000), (96, 384));
-        assert_eq!(preview_dimensions(1920, 1080), (384, 216));
-        assert_eq!(preview_dimensions(10_000, 1), (384, 1));
+    fn jpegs_fit_the_answer_and_a_page_from_the_sidecar_is_checked() {
+        let mut seed = 1u32;
+        let noise = image::RgbImage::from_fn(THUMBNAIL_SIDE, THUMBNAIL_SIDE, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [_, r, g, b] = seed.to_le_bytes();
+            Rgb([r, g, b])
+        });
+        let sides = noise.dimensions();
+        let jpeg = encode_picture_jpeg(noise.as_raw(), sides, sides).unwrap();
+        assert!(jpeg.len() <= PICTURE_BYTES, "{}", jpeg.len());
+
+        let page = encode_page(&jpeg).unwrap();
+        assert_eq!((page.width, page.height), sides);
+        let wide = vec![0; (THUMBNAIL_SIDE as usize + 1) * 3];
+        let sides = (THUMBNAIL_SIDE + 1, 1);
+        let wide = encode_picture_jpeg(&wide, sides, sides).unwrap();
+        for bad in [&wide[..], b"\xff\xd8\xff\xe0"] {
+            assert_eq!(encode_page(bad), Err(PreviewError::Unavailable(1)));
+        }
     }
 
     #[test]

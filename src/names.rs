@@ -150,6 +150,66 @@ pub fn inferred_extension(facts: &FileFacts) -> &'static str {
     }
 }
 
+/// What content of the class `content` is, when `extension` names another format: a file called
+/// `.jpg` that is a ZIP archive, for example. `None` also where either says too little to tell.
+/// `content` is a `byte_class` as the database keeps it.
+pub fn contradiction(extension: &str, content: &str) -> Option<&'static str> {
+    let last = extension.rsplit('.').next().unwrap_or_default();
+    // What content of this name may be taken for, and whether it is always recognised.
+    let (expected, always): (&[&str], bool) = match last.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "jpe" | "jfif" => (&["jpeg"], true),
+        "png" | "apng" => (&["png"], true),
+        "gif" => (&["gif"], true),
+        "webp" => (&["webp"], true),
+        "pdf" => (&["pdf"], true),
+        "zip" => (&["zip"], true),
+        "bmp" => (&["bmp"], false),
+        "ico" | "cur" => (&["ico"], false),
+        "tif" | "tiff" => (&["tiff"], false),
+        "jxl" => (&["jxl"], false),
+        "mp4" | "m4v" | "m4a" | "m4b" | "mov" | "3gp" | "3g2" | "f4v" | "heic" | "heif"
+        | "avif" => (&["mp4", "ftyp"], false),
+        "webm" | "mkv" | "mka" => (&["webm", "ebml"], false),
+        // Office files with a password are no ZIP archives.
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "ppsx" | "odt"
+        | "ods" | "odp" | "odg" | "epub" | "apk" | "cbz" | "kmz" | "3mf" => (&["zip"], false),
+        "html" | "htm" | "xhtml" | "svg" | "xml" | "txt" | "md" | "markdown" | "csv" | "tsv"
+        | "log" | "json" | "yaml" | "yml" | "toml" | "ini" | "conf" | "css" | "js" | "ts"
+        | "py" | "rs" | "c" | "h" | "cpp" | "go" | "sh" | "sql" => {
+            (&["text", "html", "svg", "xml"], false)
+        }
+        "mp3" | "ogg" | "oga" | "ogv" | "opus" | "flac" | "wav" | "aac" | "avi" | "rar" | "7z"
+        | "gz" | "tgz" | "bz2" | "xz" | "zst" | "tar" | "iso" | "doc" | "xls" | "ppt" | "psd" => {
+            (&[], false)
+        }
+        _ => return None,
+    };
+    if expected.contains(&content) || (content == "binary" && !always) {
+        return None;
+    }
+    Some(match content {
+        "binary" => "unknown",
+        "text" => "text",
+        "jpeg" => "jpg",
+        "png" => "png",
+        "gif" => "gif",
+        "webp" => "webp",
+        "mp4" | "ftyp" => "mp4",
+        "webm" => "webm",
+        "ebml" => "mkv",
+        "pdf" => "pdf",
+        "zip" => "zip",
+        "bmp" => "bmp",
+        "ico" => "ico",
+        "tiff" => "tiff",
+        "jxl" => "jxl",
+        "html" => "html",
+        "svg" => "svg",
+        "xml" => "xml",
+        _ => return None,
+    })
+}
+
 /// NFC, refusing what no basename may be.
 fn normalize(component: &str) -> Result<String, NameError> {
     let normalized: String = component.nfc().collect();
@@ -280,6 +340,35 @@ pub fn canonicalize(raw: Option<&[u8]>, facts: &FileFacts) -> Result<CanonicalNa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_contradicted_only_by_what_is_sure() {
+        for (extension, content, really) in [
+            (".jpg", "zip", Some("zip")),
+            (".JPG", "jpeg", None),
+            (".png", "jpeg", Some("jpg")),
+            (".pdf", "binary", Some("unknown")),
+            (".txt", "pdf", Some("pdf")),
+            (".txt", "html", None),
+            // Text in an older encoding.
+            (".txt", "binary", None),
+            (".docx", "zip", None),
+            (".docx", "binary", None),
+            (".docx", "text", Some("text")),
+            (".tar.gz", "binary", None),
+            (".mp3", "zip", Some("zip")),
+            (".mov", "ftyp", None),
+            (".mkv", "ebml", None),
+            (".dat", "zip", None),
+            ("", "zip", None),
+        ] {
+            assert_eq!(
+                contradiction(extension, content),
+                really,
+                "{extension} {content}"
+            );
+        }
+    }
 
     fn link() -> String {
         "a".repeat(64)

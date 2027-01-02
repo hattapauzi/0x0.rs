@@ -28,7 +28,10 @@ use crossterm::{
     cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste, EventStream},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use futures_util::StreamExt;
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -51,7 +54,7 @@ use app::{App, Failure, ListFilter, Me, Request, RequestKind};
 
 /// Previews can decode long videos in the sidecar and return up to 1 MiB of text + JSON.
 pub(crate) const PREVIEW_TIMEOUT: Duration = Duration::from_secs(640);
-pub(crate) const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const PREVIEW_MAX_BYTES: usize = 32 * 1024 * 1024;
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn restore_terminal() {
@@ -173,6 +176,9 @@ pub async fn run(endpoint: StaffEndpoint) -> Result<(), CliError> {
 
     let api = Arc::new(Mutex::new(api));
     let mut guard = TerminalGuard::enter()?;
+    app.pixels = picture::Pixels::detect(app.colours);
+    // A terminal that does not know the question may have printed it.
+    let _ = execute!(io::stdout(), Clear(ClearType::All));
     if let Ok(area) = guard.terminal.size() {
         app.size = (area.width, area.height);
     }
@@ -429,6 +435,11 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
         RequestKind::FindLink { link_name } => {
             (Method::GET, format!("/files?link={link_name}"), None)
         }
+        RequestKind::Search { text } => (
+            Method::POST,
+            "/files/search".to_owned(),
+            Some(json!({ "text": text }).to_string().into_bytes()),
+        ),
         RequestKind::Preview { subject } => (
             Method::POST,
             format!("/files/{subject}/preview"),
@@ -477,11 +488,16 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
     };
 
     let (timeout, max_bytes) = request_limits(kind);
-    let is_get = method == Method::GET;
+    // These two change nothing either.
+    let reads = method == Method::GET
+        || matches!(
+            kind,
+            RequestKind::Search { .. } | RequestKind::Preview { .. }
+        );
     let (status, headers, bytes) = client
         .exchange_raw(method, &path, body, timeout, max_bytes)
         .await
-        .map_err(|err| map_exchange_error(err, is_get))?;
+        .map_err(|err| map_exchange_error(err, reads))?;
     // An issued token is in these bytes.
     let bytes = Zeroizing::new(bytes);
     match kind {
@@ -513,8 +529,8 @@ fn map_change_response(
     }
 }
 
-fn map_exchange_error(err: ExchangeError, is_get: bool) -> Failure {
-    match (err, is_get) {
+fn map_exchange_error(err: ExchangeError, reads: bool) -> Failure {
+    match (err, reads) {
         (ExchangeError::Connect, _) => Failure::Offline,
         (ExchangeError::Timeout, true) => Failure::Other("request timed out".to_owned()),
         (ExchangeError::TooLarge, true) => Failure::Other("response is too large".to_owned()),
@@ -622,11 +638,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_gets_640s_and_8mib_limits() {
+    fn preview_gets_640s_and_32mib_limits() {
         let subject = Uuid::new_v4();
         let (timeout, max_bytes) = request_limits(&RequestKind::Preview { subject });
         assert_eq!(timeout, Duration::from_secs(640));
-        assert_eq!(max_bytes, 8 * 1024 * 1024);
+        assert_eq!(max_bytes, 32 * 1024 * 1024);
 
         let (std_timeout, std_max) = request_limits(&RequestKind::Status);
         assert_eq!(std_timeout, Duration::from_secs(120));

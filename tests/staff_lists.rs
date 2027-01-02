@@ -1261,3 +1261,128 @@ async fn file_answer_tells_when_the_content_last_scanned_clean(pool: PgPool) {
     assert_eq!(infected["clean_at"], clean["clean_at"]);
     assert_eq!(infected["malware"]["detection"], "Test.Signature");
 }
+
+#[sqlx::test]
+async fn search_finds_names_and_lists_tell_types(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let replica = site.replica().await;
+    let addr = replica.admin;
+    let admin = login(addr, "admin").await;
+    create_moderator(addr, &admin, "mod1").await;
+    let moderator = login(addr, "mod1").await;
+    let found = async |text: &str| {
+        let (status, body) = send(
+            addr,
+            &moderator,
+            "POST",
+            "/api/v1/files/search",
+            &json!({ "text": text }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let names: Vec<String> = body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap().to_owned())
+            .collect();
+        (names, body)
+    };
+
+    let report = site
+        .publish_ext(b"s-1", "Quarterly report 2027", ".pdf")
+        .await;
+    let old = site.publish_ext(b"s-2", "old-report", ".txt").await;
+    site.publish_ext(b"s-3", "airport", ".txt").await;
+    site.publish_ext(b"s-4", "re_a_port", ".txt").await;
+    site.publish_ext(b"s-5", "\u{dc}bersicht 100%", ".txt")
+        .await;
+    // One content under two names, of which the newer is not the one looked for.
+    site.publish_ext(b"s-6", "zebra", ".txt").await;
+    site.publish_ext(b"s-6", "aardvark", ".txt").await;
+
+    // Shorter names first, then its letters in order, then what is spelled alike.
+    let (names, body) = found("REPORT").await;
+    assert_eq!(
+        names,
+        [
+            "old-report",
+            "Quarterly report 2027",
+            "re_a_port",
+            "airport"
+        ]
+    );
+    assert_eq!(body["more"], false);
+    assert_eq!(
+        found("2027 quart").await.0,
+        ["Quarterly report 2027"],
+        "in any order"
+    );
+    assert_eq!(found("qrtrprt").await.0, ["Quarterly report 2027"]);
+    assert!(found("reprot").await.0.contains(&"old-report".to_owned()));
+    assert_eq!(found("\u{fc}bersicht").await.0, ["\u{dc}bersicht 100%"]);
+    // Nothing stands for anything else.
+    assert_eq!(found("%").await.0, ["\u{dc}bersicht 100%"]);
+    assert_eq!(found("_").await.0, ["re_a_port"]);
+    assert_eq!(found("zzzz").await.0, [""; 0]);
+    assert_eq!(found(r"\'(.*").await.0, [""; 0]);
+    assert_eq!(found("zebra").await.0, ["zebra"]);
+    assert_eq!(found("aardvark").await.0, ["aardvark"]);
+
+    // Whatever became of them.
+    sqlx::query(
+        "UPDATE fhost.links SET expires_at = clock_timestamp() - interval '1 day' WHERE id = $1",
+    )
+    .bind(&old.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let action = json!({ "type": "quarantine", "subjects": [site.content_subject(&report).await] });
+    let imp = previewed(addr, &moderator, &action).await;
+    let (status, body) = apply(addr, &moderator, &action, "abuse", &imp, false).await;
+    assert_eq!(status, 200, "{body}");
+    let (names, body) = found("report").await;
+    assert_eq!(names.len(), 4);
+    assert_eq!(body["files"][1]["blocked"], true);
+
+    // The type is that of the name, and says so when the content is something else.
+    assert_eq!(body["files"][1]["type"], "pdf");
+    assert_eq!(body["files"][1]["really"], Value::Null, "nobody looked");
+    sqlx::query(
+        "INSERT INTO fhost.generation_facts (generation, revision, byte_kind, byte_class)
+         SELECT generation, 1, 'binary', 'zip' FROM fhost.payloads p JOIN fhost.links l USING (digest)
+         WHERE l.id = $1",
+    )
+    .bind(&old.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, body) = found("old-report").await;
+    assert_eq!(body["files"][0]["type"], "txt");
+    assert_eq!(body["files"][0]["really"], "zip");
+
+    let (_, body) = found(&"x".repeat(1000)).await;
+    assert_eq!(body["files"], json!([]));
+    for bad in ["", "  ", "a\u{0}b"] {
+        let text = json!({ "text": bad });
+        let (status, _) = send(addr, &moderator, "POST", "/api/v1/files/search", &text).await;
+        assert_eq!(status, 400, "{bad:?}");
+    }
+    let headers = [
+        ("Host", HOST),
+        ("Origin", ORIGIN),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, _) = raw(
+        addr,
+        "POST",
+        "/api/v1/files/search",
+        &headers,
+        r#"{"text":"a"}"#,
+    )
+    .await;
+    assert_eq!(status, 401);
+    // Only the quarantine above is on record.
+    let (_, log) = get(addr, &admin, "/api/v1/audit?limit=100").await;
+    assert!(!log.to_string().contains("search"), "{log}");
+}

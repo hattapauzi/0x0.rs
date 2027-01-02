@@ -8,10 +8,11 @@
 use std::{collections::HashMap, fmt};
 
 use sqlx::{
-    PgPool, Postgres, Row, Transaction,
+    PgPool, Postgres, QueryBuilder, Row, Transaction,
     postgres::PgRow,
     types::chrono::{DateTime, Utc},
 };
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use super::{
@@ -1133,6 +1134,10 @@ pub struct FileSummary {
     pub stored_since: Option<DateTime<Utc>>,
     pub size: Option<i64>,
     pub kind: Option<String>,
+    /// Of the name, in lower case and without its dot.
+    pub extension: Option<String>,
+    /// What the content is, when the extension says something else.
+    pub really: Option<&'static str>,
     pub blocked: bool,
     /// An ordinary generation is present.
     pub stored: bool,
@@ -1154,6 +1159,8 @@ impl fmt::Debug for FileSummary {
             .field("stored_since", &self.stored_since)
             .field("size", &self.size)
             .field("kind", &self.kind)
+            .field("extension", &self.extension)
+            .field("really", &self.really)
             .field("blocked", &self.blocked)
             .field("stored", &self.stored)
             .field("hold_until", &self.hold_until)
@@ -1364,13 +1371,12 @@ macro_rules! summary_columns {
         concat!(
             "p.subject_id, p.size, p.kind, p.blocked, g.generation IS NOT NULL AS stored,
              g.hold_until, g.lease_until AS stored_since,
-             (SELECT l.canonical_name FROM fhost.links l
-              WHERE l.digest = p.digest
-              ORDER BY (l.state = 'active'
-                  AND (l.expires_at IS NULL OR l.expires_at > clock_timestamp())) DESC,
-                  l.expires_at DESC NULLS FIRST,
-                  l.id
-              LIMIT 1) AS name,
+             shown.canonical_name AS name, shown.extension,
+             (SELECT f.byte_class FROM fhost.generations c
+              JOIN fhost.generation_facts f ON f.generation = c.generation
+              WHERE c.digest = p.digest
+              ORDER BY c.generation = p.generation DESC NULLS LAST, c.generation DESC
+              LIMIT 1) AS content,
              (SELECT count(*) FROM fhost.links l WHERE l.digest = p.digest) AS link_count,
              (SELECT count(*) FROM fhost.restrictions r
                WHERE r.digest = p.digest AND r.lifted_at IS NULL) AS restriction_count,
@@ -1391,9 +1397,11 @@ macro_rules! summary_columns {
     };
 }
 
+/// `$first` puts one of the links before the others, to show its name.
 macro_rules! summary_joins {
-    () => {
-        "LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
+    ($first:literal) => {
+        concat!(
+            "LEFT JOIN fhost.generations g ON g.digest = p.digest AND g.generation = p.generation
              AND g.state = 'present' AND g.zone = 'ordinary'
          LEFT JOIN fhost.scans sc ON sc.digest = p.digest
          LEFT JOIN fhost.media_scores ms ON ms.digest = p.digest
@@ -1406,7 +1414,19 @@ macro_rules! summary_joins {
                AND r.lifted_at IS NULL
              ORDER BY r.created_at DESC, r.id DESC
              LIMIT 1
-         ) blk ON true"
+         ) blk ON true
+         LEFT JOIN LATERAL (
+             SELECT l.canonical_name, l.extension FROM fhost.links l
+             WHERE l.digest = p.digest
+             ORDER BY ",
+            $first,
+            "(l.state = 'active'
+                 AND (l.expires_at IS NULL OR l.expires_at > clock_timestamp())) DESC,
+                 l.expires_at DESC NULLS FIRST,
+                 l.id
+             LIMIT 1
+         ) shown ON true"
+        )
     };
 }
 
@@ -1414,14 +1434,25 @@ const SUMMARY_SQL: &str = concat!(
     "SELECT ",
     summary_columns!(),
     " FROM fhost.payloads p ",
-    summary_joins!(),
+    summary_joins!(""),
 );
 
 const SUMMARY_PAGE_SQL: &str = concat!(
     "SELECT ",
     summary_columns!(),
     " FROM page JOIN fhost.payloads p ON p.digest = page.digest ",
-    summary_joins!(),
+    summary_joins!(""),
+);
+
+/// Of the links in `page`, in its order.
+const SEARCH_SQL: &str = concat!(
+    "WITH page AS (
+         SELECT * FROM unnest($1::bytea[], $2::text[]) WITH ORDINALITY AS u (digest, link, place)
+     ) SELECT ",
+    summary_columns!(),
+    " FROM page JOIN fhost.payloads p ON p.digest = page.digest ",
+    summary_joins!("l.id = page.link DESC, "),
+    " ORDER BY page.place",
 );
 
 fn summary(row: &PgRow) -> FileSummary {
@@ -1462,9 +1493,16 @@ fn summary(row: &PgRow) -> FileSummary {
         source: row.get("block_source"),
         created_at: row.get("block_created_at"),
     });
+    let extension: Option<String> = row.get("extension");
+    let content: Option<String> = row.get("content");
     FileSummary {
         subject: row.get("subject_id"),
         name: row.get("name"),
+        really: extension
+            .as_deref()
+            .zip(content.as_deref())
+            .and_then(|(extension, content)| names::contradiction(extension, content)),
+        extension: extension.map(|extension| names::short_kind(&extension)),
         stored_since: row.get("stored_since"),
         size: row.get("size"),
         kind: row.get("kind"),
@@ -1753,6 +1791,153 @@ pub async fn list_files(
     let files: Vec<FileSummary> = rows.iter().take(limit as usize).map(summary).collect();
     let next_after = files.last().filter(|_| has_more).map(|f| f.subject);
     Ok(FilePage { files, next_after })
+}
+
+/// Files whose names match, best first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub files: Vec<FileSummary>,
+    /// There are more than these.
+    pub more: bool,
+}
+
+/// How a name may match, from the closest to the loosest.
+#[derive(Clone, Copy, PartialEq)]
+enum Match {
+    /// Every word is in the name.
+    Words,
+    /// The letters of every word are in the name, in order.
+    Letters,
+    /// The name has something like the text.
+    Alike,
+}
+
+/// Puts a backslash before what `LIKE` or a regular expression would take for a command.
+fn literal(c: char) -> String {
+    match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' => c.to_string(),
+        _ if c.is_ascii() => format!("\\{c}"),
+        _ => c.to_string(),
+    }
+}
+
+const NAME: &str = r#"(l.canonical_name COLLATE "default")"#;
+
+/// The query for links that match, the best link of each content. `seen` is left out.
+fn search_query<'a>(how: Match, text: &'a str, seen: &'a [Vec<u8>]) -> QueryBuilder<'a, Postgres> {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect();
+    let spelled = |word: &str, between: &str| {
+        let letters: Vec<String> = word.chars().map(literal).collect();
+        letters.join(between)
+    };
+    let mut query = QueryBuilder::new(
+        "SELECT digest, id FROM (SELECT DISTINCT ON (l.digest) l.digest, l.id, l.canonical_name, ",
+    );
+    // Smaller is better.
+    match how {
+        Match::Words => {
+            query.push(format!("({NAME} !~* "));
+            query.push_bind(format!("(^|[^[:alnum:]]){}", spelled(&words[0], "")));
+            query.push(")::integer::real");
+        }
+        Match::Letters => {
+            for (at, word) in words.iter().enumerate() {
+                query.push(if at == 0 { "(" } else { " + " });
+                query.push(format!("coalesce(length(substring(lower({NAME}) FROM "));
+                query.push_bind(spelled(word, ".*?"));
+                query.push(")), 255)");
+            }
+            query.push(")::real");
+        }
+        Match::Alike => {
+            query.push("(1 - word_similarity(");
+            query.push_bind(text);
+            query.push(format!(", {NAME}))"));
+        }
+    }
+    query.push(" AS distance FROM fhost.links l WHERE l.digest <> ALL (");
+    query.push_bind(seen);
+    query.push(")");
+    if how == Match::Alike {
+        query.push(" AND ");
+        query.push_bind(text);
+        query.push(format!(" <% {NAME}"));
+    } else {
+        let between = if how == Match::Words { "" } else { "%" };
+        for word in &words {
+            query.push(format!(" AND {NAME} ILIKE "));
+            query.push_bind(format!("%{}%", spelled(word, between)));
+        }
+    }
+    query.push(
+        " ORDER BY l.digest, distance, length(l.canonical_name), l.id) best
+         ORDER BY distance, length(canonical_name), canonical_name, id LIMIT ",
+    );
+    query.push_bind(i64::from(MAX_FILE_PAGE_LIMIT) + 1 - seen.len() as i64);
+    query
+}
+
+/// Finds files by a part of a name, whatever became of them: first names with every word of
+/// `text`, then those with its letters in order, then those spelled alike.
+pub async fn search_files(
+    pool: &PgPool,
+    principal: &Principal,
+    text: &str,
+) -> Result<Found, StaffError> {
+    let text: String = text.trim().nfc().collect();
+    if text.is_empty() || text.contains(char::is_control) {
+        return Err(StaffError::InvalidInput);
+    }
+    let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
+    // Longer than any name.
+    if text.len() > names::MAX_BASENAME_BYTES {
+        return Ok(Found {
+            files: Vec::new(),
+            more: false,
+        });
+    }
+    // Somebody who types on does not wait for it.
+    sqlx::query(
+        "SELECT set_config('statement_timeout', '10s', true),
+                set_config('pg_trgm.word_similarity_threshold', '0.3', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    let limit = MAX_FILE_PAGE_LIMIT as usize;
+    let (mut digests, mut links) = (Vec::new(), Vec::new());
+    for how in [Match::Words, Match::Letters, Match::Alike] {
+        // Three letters are like too much.
+        if digests.len() > limit || (how == Match::Alike && text.chars().count() < 4) {
+            break;
+        }
+        let found: Vec<(Vec<u8>, String)> = search_query(how, &text, &digests)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        for (digest, link) in found {
+            digests.push(digest);
+            links.push(link);
+        }
+    }
+    let more = digests.len() > limit;
+    digests.truncate(limit);
+    links.truncate(limit);
+    let rows = sqlx::query(SEARCH_SQL)
+        .bind(&digests)
+        .bind(&links)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+    tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    Ok(Found {
+        files: rows.iter().map(summary).collect(),
+        more,
+    })
 }
 
 /// Finds one link by its exact `<id><ext>` or `<type>/<code>`, whatever its state. Discloses no attribution.

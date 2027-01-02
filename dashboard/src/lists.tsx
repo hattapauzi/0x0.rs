@@ -6,9 +6,9 @@ import { api } from './api';
 import { FilePage } from './file';
 import { size } from './format';
 import { Load, useLoad } from './load';
-import { listReason, nameParts, visible, zoned } from './names';
+import { listReason, nameParts, typeLine, visible, zoned } from './names';
 import { follow, go, path, plain, type List, type Route } from './route';
-import type { ApplyResult, FileList, FileSummary, Status } from './types';
+import type { ApplyResult, FileList, FileSummary, FoundFiles, Status } from './types';
 import './lists.css';
 
 const SELECTABLE = 100;
@@ -18,9 +18,25 @@ const tabs: [List, string][] = [
   ['blocked', 'Blocked'],
 ];
 
-export function useList(kind: ListKind) {
+/** With `search`, what it finds instead of the list. It is in no address: those are kept in logs. */
+export function useList(kind: ListKind, search = '') {
   const query = `/files?${kind}=true`;
-  const load = useLoad<FileList>((signal) => api.get<FileList>(query, signal), kind);
+  const load = useLoad<FileList & { more?: boolean }>(async (signal) => {
+    if (!search) return api.get<FileList>(query, signal);
+    const found = await api.ask<FoundFiles>('POST', '/files/search', { text: search }, signal);
+    return { ...found, next_after: null };
+  }, kind);
+  const asked = useRef(search);
+  const { reload } = load;
+  // Not a new key: the files found before stay until the next ones are there.
+  useEffect(() => {
+    if (asked.current === search) return;
+    const timer = setTimeout(() => {
+      asked.current = search;
+      void reload();
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [search, reload]);
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const rows = load.data?.files ?? [];
   // Only what is on the list counts: a reload may have dropped a ticked row.
@@ -32,6 +48,7 @@ export function useList(kind: ListKind) {
     rows,
     selected,
     hasMore: next !== null,
+    others: load.data?.more ?? false,
     reload: load.reload,
     more: () =>
       load.more(async (signal) => {
@@ -69,8 +86,8 @@ export function Name({ name }: { name: string | null }) {
 }
 
 /** Keyed by `kind`: another list starts afresh, another file of this list does not. */
-export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) {
-  const list = useList(kind);
+export function Browse({ kind, subject, search }: { kind: ListKind; subject?: string; search?: string }) {
+  const list = useList(kind, search);
   // Counts come from /status by themselves: the list never waits for them.
   const status = useLoad<Status | null>(
     async (signal) => (kind === 'newest' ? null : api.get<Status>('/status', signal)),
@@ -163,6 +180,12 @@ export function Browse({ kind, subject }: { kind: ListKind; subject?: string }) 
           Reload
         </button>
         {done && done.file === undefined && <p role="status">{done.said}</p>}
+        {search && (
+          <p role="status">
+            Names like “<bdi>{visible(search)}</bdi>”
+            {list.others && `: the best ${list.rows.length} of more`}
+          </p>
+        )}
         <Load of={list.load}>
           {list.rows.length === 0 && (
             <p>{list.hasMore ? 'Nothing on this page. There are more pages.' : 'Nothing on this list.'}</p>
@@ -275,7 +298,7 @@ function Row(props: {
 }) {
   const { row, kind } = props;
   const facts = [
-    row.kind === null ? null : visible(row.kind),
+    row.really === null ? typeLine(row) : null,
     row.size === null ? null : size(row.size),
     row.link_count === 1 ? '1 link' : `${row.link_count} links`,
   ];
@@ -298,6 +321,7 @@ function Row(props: {
         <Name name={row.name} />
         {props.marked && <b>Next</b>}
         <span>{listReason(kind, row)}</span>
+        {row.really !== null && <b className="warn">{typeLine(row)}</b>}
         <span className="soft">{facts.filter(Boolean).join(', ')}</span>
       </a>
     </li>

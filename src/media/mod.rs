@@ -443,12 +443,26 @@ impl Background {
     }
 }
 
+/// The sides of what [`pictures`] makes of a picture that is shown at `size`: its own, with the
+/// longer one between 384 and 1024. A square where the size could not be read.
+pub fn picture_size(size: Option<(u32, u32)>) -> (u32, u32) {
+    let (width, height) = size.unwrap_or_default();
+    if width == 0 || height == 0 {
+        return (FRAME_SIDE as u32, FRAME_SIDE as u32);
+    }
+    let longer = u64::from(width.max(height));
+    let wanted = longer.clamp(FRAME_SIDE as u64, u64::from(THUMBNAIL_SIDE));
+    let side = |side: u32| ((u64::from(side) * wanted + longer / 2) / longer).max(1) as u32;
+    (side(width), side(height))
+}
+
 /// A decoded picture with its timestamp and optional transparency backdrop.
 #[derive(Clone)]
 pub struct Picture {
     pub at_ms: u64,
     pub background: Option<Background>,
-    pub frame: Frame,
+    /// Three bytes a pixel, of the [`picture_size`] of [`Pictures::size`].
+    pub rgb: Vec<u8>,
 }
 
 impl fmt::Debug for Picture {
@@ -738,6 +752,17 @@ enum DecodeMode {
     Pictures(Pick),
 }
 
+impl DecodeMode {
+    /// Of each record, for a picture of `size`.
+    fn sides(&self, size: (u32, u32)) -> (u32, u32) {
+        match self {
+            // The model's input: stretched to the square.
+            Self::Frames(_) => (FRAME_SIDE as u32, FRAME_SIDE as u32),
+            Self::Pictures(_) => picture_size(Some(size)),
+        }
+    }
+}
+
 fn write_raster(
     format: ImageFormat,
     input_path: &Path,
@@ -753,7 +778,7 @@ fn write_raster(
         if pictures {
             write_size(&mut out, canvas)?;
         }
-        write_animation(&mut out, frames, format, input_path, mode)?;
+        write_animation(&mut out, frames, format, input_path, mode, canvas)?;
     } else {
         if let DecodeMode::Pictures(Pick::At(ref times)) = mode
             && times.as_slice() != [0]
@@ -767,15 +792,22 @@ fn write_raster(
         let orientation = decoder.orientation().map_err(map_image_error)?;
         let mut image = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
         image.apply_orientation(orientation);
+        let size = (image.width(), image.height());
         if pictures {
-            write_size(&mut out, (image.width(), image.height()))?;
+            write_size(&mut out, size)?;
         }
-        write_squares(&mut out, 0, &square_frames(image.into_rgba8()), pictures)?;
+        let sides = mode.sides(size);
+        write_squares(
+            &mut out,
+            0,
+            &flat_frames(image.into_rgba8(), sides),
+            pictures,
+        )?;
     }
     out.flush().map_err(|_| MediaError::Unavailable)
 }
 
-/// What precedes the picture records: the size they had before they were squared.
+/// What precedes the picture records: the size that is made smaller in them.
 fn write_size(out: &mut impl Write, (width, height): (u32, u32)) -> Result<(), MediaError> {
     out.write_all(&width.to_be_bytes())
         .and_then(|()| out.write_all(&height.to_be_bytes()))
@@ -881,7 +913,9 @@ fn write_animation(
     format: ImageFormat,
     input_path: &Path,
     mode: DecodeMode,
+    canvas: (u32, u32),
 ) -> Result<(), MediaError> {
+    let sides = mode.sides(canvas);
     // The first pass lists when each frame appears.
     let mut times = Vec::new();
     let mut at = 0u64;
@@ -892,7 +926,7 @@ fn write_animation(
         let delay = delay_ms(&frame);
         alpha = alpha || frame.buffer().pixels().any(|pixel| pixel[3] < 255);
         if times.is_empty() && format == ImageFormat::Png {
-            first = Some(square_frames(frame.into_buffer()));
+            first = Some(flat_frames(frame.into_buffer(), sides));
         }
         times.push(at);
         at = at.saturating_add(delay);
@@ -907,7 +941,7 @@ fn write_animation(
             .map(|first| {
                 let image = DynamicImage::from_decoder(still_decoder(format, input_path)?)
                     .map_err(map_image_error)?;
-                let hidden = square_frames(image.into_rgba8());
+                let hidden = flat_frames(image.into_rgba8(), sides);
                 Ok::<_, MediaError>((&hidden != first).then_some(hidden))
             })
             .transpose()
@@ -962,7 +996,7 @@ fn write_animation(
         let frame = frame.map_err(map_image_error)?;
         if chosen.next_if_eq(&index).is_some() {
             let at = *times.get(index).ok_or(MediaError::Invalid)?;
-            write_squares(out, at, &square_frames(frame.into_buffer()), with_bg)?;
+            write_squares(out, at, &flat_frames(frame.into_buffer(), sides), with_bg)?;
         }
     }
     if chosen.peek().is_some() {
@@ -971,9 +1005,12 @@ fn write_animation(
     Ok(())
 }
 
-/// The model's input: stretched to the square, bilinear, and blended on white. A picture
-/// with alpha is blended on black as well, as what it shows depends on what is behind it.
-fn square_frames(mut image: RgbaImage) -> Vec<(Option<Background>, Vec<u8>)> {
+/// Made `width` by `height`, bilinear, and blended on white. A picture with alpha is blended on
+/// black as well, as what it shows depends on what is behind it.
+fn flat_frames(
+    mut image: RgbaImage,
+    (width, height): (u32, u32),
+) -> Vec<(Option<Background>, Vec<u8>)> {
     let mut clear = false;
     // On black first: the other follows from it and the alpha.
     for pixel in image.pixels_mut() {
@@ -983,8 +1020,7 @@ fn square_frames(mut image: RgbaImage) -> Vec<(Option<Background>, Vec<u8>)> {
             *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
         }
     }
-    let side = FRAME_SIDE as u32;
-    let square = imageops::resize(&image, side, side, FilterType::Triangle);
+    let square = imageops::resize(&image, width, height, FilterType::Triangle);
     let on_black: Vec<u8> = square.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
     if !clear {
         return vec![(None, on_black)];
@@ -1361,6 +1397,20 @@ mod tests {
         retention::Retention,
         storage::Store,
     };
+
+    #[test]
+    fn pictures_keep_their_shape_between_384_and_1024() {
+        for (size, sides) in [
+            ((1000, 250), (1000, 250)),
+            ((250, 4000), (64, 1024)),
+            ((1920, 1080), (1024, 576)),
+            ((16, 8), (384, 192)),
+            ((10_000, 1), (1024, 1)),
+        ] {
+            assert_eq!(picture_size(Some(size)), sides);
+        }
+        assert_eq!(picture_size(None), (384, 384));
+    }
 
     #[sqlx::test]
     async fn poster_cache_hit_skips_limiter_and_miss_gates_on_expensive_work(pool: PgPool) {

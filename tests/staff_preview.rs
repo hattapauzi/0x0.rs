@@ -270,7 +270,7 @@ fn multi_second_mp4(dir: &Path, name: &str, total_secs: usize, red_secs: &[usize
     std::fs::read(&out).unwrap()
 }
 
-/// Fake sidecar implementing OP_PICTURES (4) and OP_FRAMES (3), optionally pausing on a barrier.
+/// Fake sidecar implementing OP_PICTURES (6) and OP_FRAMES (3), optionally pausing on a barrier.
 struct FakeMediaSidecar {
     _dir: TempDir,
     socket: PathBuf,
@@ -331,7 +331,7 @@ impl FakeMediaSidecar {
                         if stream.read_exact(&mut p).await.is_err() {
                             return;
                         }
-                    } else if op == 4 {
+                    } else if op == 6 {
                         let mut p = [0u8; 16];
                         if stream.read_exact(&mut p).await.is_err() {
                             return;
@@ -394,7 +394,7 @@ impl FakeMediaSidecar {
                             rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
                             let _ = stream.write_all(&rh).await;
                             let _ = stream.write_all(&rec).await;
-                        } else if op == 4 {
+                        } else if op == 6 {
                             let mut rec = Vec::with_capacity(9 + pixels.len());
                             rec.extend_from_slice(&0u64.to_be_bytes());
                             rec.push(0); // background None
@@ -716,10 +716,10 @@ async fn preview_gate_restricted_unscanned_malware_and_purging(pool: PgPool) {
     );
 
     // 6. Unsupported binary -> 409 unsupported
-    let pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
-    let lpdf = inspect_and_publish(&site.catalog, pdf, "doc", ".pdf", &sandbox).await;
-    let spdf = site.content_subject(&lpdf).await;
-    let (st, body) = post_preview(replica.admin, &admin, &spdf).await;
+    let zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let lzip = inspect_and_publish(&site.catalog, zip, "box", ".zip", &sandbox).await;
+    let szip = site.content_subject(&lzip).await;
+    let (st, body) = post_preview(replica.admin, &admin, &szip).await;
     assert_eq!(st, 409);
     assert_eq!(
         body,
@@ -1028,8 +1028,8 @@ async fn preview_content_metadata_strip_proportions_rotation_alpha_moments_and_t
     let admin = login(replica.admin, "admin").await;
     let workdir = tempfile::tempdir().unwrap();
 
-    // 1. JPEG 1000x250 with comment and GPS tag -> JPEG without both, dimensions 384x96.
-    let jpg = jpeg_with_comment_and_gps(1000, 250);
+    // 1. JPEG 2000x500 with comment and GPS tag -> JPEG without both, dimensions 1024x256.
+    let jpg = jpeg_with_comment_and_gps(2000, 500);
     let ljpg = inspect_and_publish(&site.catalog, &jpg, "wide", ".jpg", &sandbox).await;
     let sjpg = site.content_subject(&ljpg).await;
     let (st, body) = post_preview(replica.admin, &admin, &sjpg).await;
@@ -1038,8 +1038,8 @@ async fn preview_content_metadata_strip_proportions_rotation_alpha_moments_and_t
     assert_eq!(body["complete"], true);
     let pics = body["pictures"].as_array().unwrap();
     assert_eq!(pics.len(), 1);
-    assert_eq!(pics[0]["width"], 384);
-    assert_eq!(pics[0]["height"], 96);
+    assert_eq!(pics[0]["width"], 1024);
+    assert_eq!(pics[0]["height"], 256);
     assert!(pics[0]["background"].is_null());
     let decoded_jpeg = BASE64.decode(pics[0]["jpeg"].as_str().unwrap()).unwrap();
     assert!(decoded_jpeg.starts_with(&[0xff, 0xd8, 0xff]));
@@ -1051,8 +1051,8 @@ async fn preview_content_metadata_strip_proportions_rotation_alpha_moments_and_t
     assert!(!decoded_jpeg.windows(14).any(|w| w == b"SECRET-UPLOADER"));
     assert!(!decoded_jpeg.windows(10).any(|w| w == b"GPS-SECRET"));
     let img_out = image::load_from_memory_with_format(&decoded_jpeg, ImageFormat::Jpeg).unwrap();
-    assert_eq!(img_out.width(), 384);
-    assert_eq!(img_out.height(), 96);
+    assert_eq!(img_out.width(), 1024);
+    assert_eq!(img_out.height(), 256);
 
     // 2. Too large media (> ACCESS_PREVIEW_MAX_BYTES = 2_000_000) -> 409 too_large
     let big_media = vec![0xFFu8; 2_000_001];
@@ -1744,7 +1744,7 @@ async fn preview_proportions_follow_the_picture_as_it_is_shown(pool: PgPool) {
         let subject = site.content_subject(&link).await;
         assert_eq!(
             preview_size(replica.admin, &admin, &subject).await,
-            (96, 384),
+            (100, 400),
             "Exif orientation {orientation}"
         );
     }
@@ -1796,6 +1796,41 @@ async fn preview_proportions_follow_the_picture_as_it_is_shown(pool: PgPool) {
             "video turned {turn}"
         );
     }
+}
+
+#[sqlx::test]
+async fn preview_of_a_pdf_is_its_first_page(pool: PgPool) {
+    let site = Site::new(&pool).await;
+    let scratch = site.dir.path().join("scratch");
+    let sandbox = test_sandbox(&scratch);
+    let replica = site.replica_with(&scratch, ORIGIN, &[]).await;
+    let admin = login(replica.admin, "admin").await;
+
+    let pdf = support::pdf(3, [255, 0, 0]);
+    let link = inspect_and_publish(&site.catalog, &pdf, "doc", ".pdf", &sandbox).await;
+    let subject = site.content_subject(&link).await;
+    let (status, body) = post_preview(replica.admin, &admin, &subject).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["complete"], true);
+    let pictures = body["pictures"].as_array().unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0]["width"], 1024);
+    assert_eq!(pictures[0]["height"], 1024);
+    let jpeg = BASE64
+        .decode(pictures[0]["jpeg"].as_str().unwrap())
+        .unwrap();
+    let page = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)
+        .unwrap()
+        .to_rgb8();
+    let middle = page.get_pixel(512, 512);
+    assert!(middle[0] > 200 && middle[1] < 50, "{middle:?}");
+
+    let broken = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+    let link = inspect_and_publish(&site.catalog, broken, "broken", ".pdf", &sandbox).await;
+    let subject = site.content_subject(&link).await;
+    let (status, body) = post_preview(replica.admin, &admin, &subject).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["reason"], "damaged");
 }
 
 #[sqlx::test]

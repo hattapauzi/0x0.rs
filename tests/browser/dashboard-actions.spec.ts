@@ -676,7 +676,7 @@ test('a pasted link that is answered late does not lead away from an open panel'
   const sought = await upload('sought');
   await open(page, file);
   const answer = await hold(page, '**/api/v1/files?link=*');
-  const field = page.getByLabel('Link to a file');
+  const field = page.getByLabel('Name of a file or link to it');
   await field.fill(sought.link);
   await field.press('Enter');
   await preview(page, 'Ban');

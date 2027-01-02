@@ -21,7 +21,7 @@ const titles = {
   tokens: 'Tokens',
 } as const;
 
-const pages: Record<keyof typeof titles, (props: { route: Route }) => ReactNode> = {
+const pages: Record<keyof typeof titles, (props: { route: Route; search: string }) => ReactNode> = {
   review: Review,
   files: Review,
   status: StatusPage,
@@ -35,13 +35,23 @@ export function Shell() {
   const { me, signOut } = useSession();
   const route = useRoute();
   const [more, setMore] = useState(false);
+  const [search, setSearch] = useState('');
   const admin = me.role === 'admin';
   const page = !admin && (route.page === 'accounts' || route.page === 'tokens') ? 'review' : route.page;
+
+  // A search belongs to the Files page.
+  useEffect(() => {
+    if (page !== 'files') setSearch('');
+  }, [page]);
 
   const link = (name: keyof typeof titles) => {
     const to: Route = name === 'review' ? { page: name, list: 'flagged' } : { page: name };
     return (
-      <a href={path(to)} onClick={(event) => follow(event, to) && setMore(false)} aria-current={page === name ? 'page' : undefined}>
+      <a href={path(to)} onClick={(event) => {
+          if (!follow(event, to)) return;
+          setMore(false);
+          setSearch('');
+        }} aria-current={page === name ? 'page' : undefined}>
         {titles[name]}
       </a>
     );
@@ -73,23 +83,25 @@ export function Shell() {
             </button>
           </div>
         </nav>
-        <Find />
+        <Find text={search} setText={setSearch} />
       </header>
-      <main className="page"><Page route={route} /></main>
+      <main className="page"><Page route={route} search={isLink(search) ? '' : search.trim()} /></main>
     </>
   );
 }
 
 // An account page asked for by a moderator falls back to Review's first list.
-function Review({ route }: { route: Route }) {
+function Review({ route, search }: { route: Route; search: string }) {
   const kind = route.page === 'files' ? 'newest' : route.page === 'review' ? route.list : 'flagged';
   const subject = route.page === 'files' || route.page === 'review' ? route.subject : undefined;
-  return <Browse key={kind} kind={kind} subject={subject} />;
+  return <Browse key={kind} kind={kind} subject={subject} search={kind === 'newest' ? search : ''} />;
 }
 
-// A pasted public link, `<id><ext>` or `<type>/<code>` leads to its file.
-function Find() {
-  const [text, setText] = useState('');
+const isLink = (text: string) => text.includes('://') || parseLink(text) !== null;
+
+// A part of a name lists the files as it is typed. A pasted public link, `<id><ext>` or
+// `<type>/<code>`, leads to its file.
+function Find({ text, setText }: { text: string; setText(text: string): void }) {
   const [problem, setProblem] = useState<string>();
   const running = useRef<AbortController>(null);
   const address = location.pathname;
@@ -101,6 +113,7 @@ function Find() {
     event.preventDefault();
     running.current?.abort();
     setProblem(undefined);
+    if (!isLink(text)) return;
     const name = parseLink(text);
     if (name === null) return setProblem('This is not a link to a file.');
     const mine = (running.current = new AbortController());
@@ -115,15 +128,24 @@ function Find() {
     }
   }
 
+  function type(typed: string) {
+    setProblem(undefined);
+    if (typed.trim() && !isLink(typed) && location.pathname !== '/files') go({ page: 'files' });
+    setText(typed);
+  }
+
   return (
     <form className="find" role="search" onSubmit={find}>
       <input
-        aria-label="Link to a file"
-        placeholder="Paste a file link"
+        type="search"
+        aria-label="Name of a file or link to it"
+        placeholder="Search names, or paste a link"
         autoComplete="off"
+        maxLength={2000}
         value={text}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => type(event.target.value)}
       />
+      {parseLink(text) !== null && !problem && <p role="status">Press Enter to open this link.</p>}
       {problem && <p role="alert">{problem}</p>}
     </form>
   );

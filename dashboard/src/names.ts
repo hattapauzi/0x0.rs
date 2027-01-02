@@ -43,6 +43,11 @@ function time(at: string, timeStyle: 'short' | 'long'): string {
   return new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle }).format(date);
 }
 
+/** The type a file's name gives it, and what it really is where that is something else. */
+export function typeLine({ type, really }: FileSummary): string {
+  return `${visible(type ?? 'no type')}${really === null ? '' : ` (really ${visible(really)})`}`;
+}
+
 const FAILURES: Record<string, string> = {
   'malware scanner': 'Malware scanner gave no answer',
   'malware limit': 'Over the malware scan limit',

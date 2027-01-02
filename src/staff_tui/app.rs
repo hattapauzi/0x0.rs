@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
+    sync::Arc,
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -23,7 +24,7 @@ use super::{
     dialog::{Dialog, Lost, Op, Paged},
     draw,
     networks::{self, Networks},
-    picture::Colours,
+    picture::{Colours, Pixels},
     safe::{self, Safe},
     status::StatusView,
     tokens::TokenRow,
@@ -136,6 +137,9 @@ pub enum RequestKind {
     FindLink {
         link_name: String,
     },
+    Search {
+        text: String,
+    },
     Preview {
         subject: Uuid,
     },
@@ -184,6 +188,7 @@ pub enum Screen {
     Accounts,
     Tokens,
     File,
+    Search,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +204,10 @@ pub struct FileRow {
     pub name: Option<Safe>,
     pub stored_since: Option<Safe>,
     pub size: Option<i64>,
+    /// Of the name; of the content from a server older than v0.11.
     pub kind: Option<Safe>,
+    /// What the content is, when the name says something else.
+    pub really: Option<Safe>,
     pub blocked: bool,
     pub stored: bool,
     pub hold_until: Option<Safe>,
@@ -312,7 +320,7 @@ pub struct PreviewFrame {
     pub background: Option<Safe>,
     pub width: u32,
     pub height: u32,
-    pub rgb: RgbImage,
+    pub rgb: Arc<RgbImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -381,11 +389,29 @@ impl FileViewState {
     }
 }
 
-#[derive(Debug, Clone)]
+/// The line that is typed into.
+#[derive(Debug, Clone, Default)]
 pub struct SearchState {
     pub input: String,
     pub error: Option<Safe>,
+    /// Looking for a pasted link, which ends the typing.
     pub searching: bool,
+}
+
+/// What a search by name found.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub text: String,
+    pub list: ListState,
+    pub more: bool,
+    /// The text whose answer is on its way. One at a time: what is typed meanwhile goes next.
+    asked: Option<String>,
+}
+
+impl Found {
+    pub fn failed(&self) -> bool {
+        !self.list.loaded && self.asked.is_none()
+    }
 }
 
 #[derive(Clone)]
@@ -432,6 +458,9 @@ pub struct App {
     pub counts: ListCounts,
     pub file: Option<FileViewState>,
     pub search: Option<SearchState>,
+    pub found: Found,
+    /// Where a search was begun, to go back to.
+    before_search: Screen,
     pub action: Option<action::Flow>,
     pub dialog: Option<Dialog>,
     pub networks: Networks,
@@ -449,6 +478,8 @@ pub struct App {
     pub fatal_error: Option<&'static str>,
     pub size: (u16, u16),
     pub colours: Colours,
+    /// `None` where pictures are drawn in cells.
+    pub pixels: Option<Pixels>,
     next_id: u64,
     pub(super) screen_epoch: u64,
     in_flight: HashMap<u64, u64>,
@@ -469,6 +500,8 @@ impl App {
             counts: ListCounts::default(),
             file: None,
             search: None,
+            found: Found::default(),
+            before_search: Screen::Review,
             action: None,
             dialog: None,
             networks: Networks::default(),
@@ -485,6 +518,7 @@ impl App {
             fatal_error: None,
             size: (80, 24),
             colours: Colours::detect(),
+            pixels: None,
             next_id: 1,
             screen_epoch: 1,
             in_flight: HashMap::new(),
@@ -564,6 +598,7 @@ impl App {
         self.unchecked.selected.clear();
         self.blocked.selected.clear();
         self.newest.selected.clear();
+        self.found.list.selected.clear();
     }
 
     pub fn active_list(&self) -> Option<&ListState> {
@@ -574,18 +609,21 @@ impl App {
                 ReviewTab::Blocked => &self.blocked,
             }),
             Screen::Files => Some(&self.newest),
+            Screen::Search => Some(&self.found.list),
             _ => None,
         }
     }
 
-    fn active_list_mut(&mut self) -> Option<(&mut ListState, ListFilter)> {
+    /// With what asks for its next page; a search has only one.
+    fn active_list_mut(&mut self) -> Option<(&mut ListState, Option<ListFilter>)> {
         match self.screen {
             Screen::Review => Some(match self.review_tab {
-                ReviewTab::Flagged => (&mut self.flagged, ListFilter::Flagged),
-                ReviewTab::Unchecked => (&mut self.unchecked, ListFilter::Unchecked),
-                ReviewTab::Blocked => (&mut self.blocked, ListFilter::Blocked),
+                ReviewTab::Flagged => (&mut self.flagged, Some(ListFilter::Flagged)),
+                ReviewTab::Unchecked => (&mut self.unchecked, Some(ListFilter::Unchecked)),
+                ReviewTab::Blocked => (&mut self.blocked, Some(ListFilter::Blocked)),
             }),
-            Screen::Files => Some((&mut self.newest, ListFilter::Newest)),
+            Screen::Files => Some((&mut self.newest, Some(ListFilter::Newest))),
+            Screen::Search => Some((&mut self.found.list, None)),
             _ => None,
         }
     }
@@ -643,6 +681,12 @@ impl App {
             Screen::Audit => vec![self.issue(RequestKind::Audit { before: None })],
             Screen::Accounts => vec![self.issue(RequestKind::Accounts { after: None })],
             Screen::Tokens => vec![self.issue(RequestKind::Tokens { after: None })],
+            Screen::Search if self.found.text.is_empty() => Vec::new(),
+            Screen::Search => {
+                let text = self.found.text.clone();
+                self.found.asked = Some(text.clone());
+                vec![self.issue(RequestKind::Search { text })]
+            }
         }
     }
 
@@ -650,6 +694,7 @@ impl App {
         match self.screen {
             Screen::Review => self.flagged.loaded && self.unchecked.loaded && self.blocked.loaded,
             Screen::Files => self.newest.loaded,
+            Screen::Search => self.found.list.loaded,
             Screen::Networks => match &self.networks.links {
                 Some(links) => links.rows.loaded,
                 None => self.networks.list.loaded,
@@ -699,6 +744,7 @@ impl App {
         self.unchecked.loading_more = false;
         self.blocked.loading_more = false;
         self.newest.loading_more = false;
+        self.found.asked = None;
         self.networks.list.loading_more = false;
         self.audit.loading_more = false;
         self.accounts.loading_more = false;
@@ -811,6 +857,7 @@ impl App {
                         search.input.push(c);
                     }
                     search.error = None;
+                    return self.search_as_typed();
                 }
                 Vec::new()
             }
@@ -893,27 +940,42 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.search = None;
+                    if self.screen == Screen::Search && self.found.text.is_empty() {
+                        return self.switch_screen(self.before_search);
+                    }
                 }
                 KeyCode::Char(c) if plain_char && !c.is_control() => {
                     search.input.push(c);
                     search.error = None;
+                    return self.search_as_typed();
                 }
                 KeyCode::Backspace => {
                     search.input.pop();
                     search.error = None;
+                    return self.search_as_typed();
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+                    if self.screen == Screen::Search =>
+                {
+                    return self.navigate_list(key.code);
                 }
                 KeyCode::Enter => {
-                    let raw = search.input.trim().to_owned();
-                    match link_name(&raw) {
-                        Ok(name) => {
-                            search.searching = true;
-                            search.error = None;
-                            return vec![self.issue(RequestKind::FindLink { link_name: name })];
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            let msg = msg.strip_prefix("staff: ").unwrap_or(&msg);
-                            search.error = Some(safe::line(msg));
+                    let given = search.input.trim();
+                    if let Ok(name) = link_name(given) {
+                        search.searching = true;
+                        search.error = None;
+                        return vec![self.issue(RequestKind::FindLink { link_name: name })];
+                    }
+                    if given.contains("://") {
+                        search.error = Some(safe::line("This is not a link to a file"));
+                        return Vec::new();
+                    }
+                    let list = &self.found.list;
+                    if self.screen == Screen::Search && given == self.found.text && list.loaded {
+                        let subject = list.rows.get(list.cursor).map(|row| row.subject);
+                        if let Some(subject) = subject {
+                            self.search = None;
+                            return self.open_file(subject);
                         }
                     }
                 }
@@ -950,10 +1012,13 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('/') => {
+                let input = match self.screen {
+                    Screen::Search => self.found.text.clone(),
+                    _ => String::new(),
+                };
                 self.search = Some(SearchState {
-                    input: String::new(),
-                    error: None,
-                    searching: false,
+                    input,
+                    ..SearchState::default()
                 });
                 Vec::new()
             }
@@ -992,7 +1057,9 @@ impl App {
                 };
                 Vec::new()
             }
-            KeyCode::Char(' ') if matches!(self.screen, Screen::Review | Screen::Files) => {
+            KeyCode::Char(' ')
+                if matches!(self.screen, Screen::Review | Screen::Files | Screen::Search) =>
+            {
                 let mut limit_hit = false;
                 if let Some((list, _)) = self.active_list_mut()
                     && let Some(row) = list.rows.get(list.cursor)
@@ -1015,7 +1082,9 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Char('a') if matches!(self.screen, Screen::Review | Screen::Files) => {
+            KeyCode::Char('a')
+                if matches!(self.screen, Screen::Review | Screen::Files | Screen::Search) =>
+            {
                 let subjects = self
                     .active_list()
                     .map(|list| {
@@ -1041,7 +1110,9 @@ impl App {
                 }
                 Vec::new()
             }
-            KeyCode::Enter if matches!(self.screen, Screen::Review | Screen::Files) => {
+            KeyCode::Enter
+                if matches!(self.screen, Screen::Review | Screen::Files | Screen::Search) =>
+            {
                 let subject = self
                     .active_list()
                     .and_then(|list| list.rows.get(list.cursor))
@@ -1083,9 +1154,12 @@ impl App {
             code if self.screen == Screen::Accounts => self.accounts_key(code),
             code if self.screen == Screen::Tokens => self.tokens_key(code),
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
-                if matches!(self.screen, Screen::Review | Screen::Files) =>
+                if matches!(self.screen, Screen::Review | Screen::Files | Screen::Search) =>
             {
                 self.navigate_list(key.code)
+            }
+            KeyCode::Esc | KeyCode::Backspace if self.screen == Screen::Search => {
+                self.switch_screen(self.before_search)
             }
             KeyCode::Esc | KeyCode::Backspace if self.screen == Screen::File => {
                 let back = if self.previous_screen == Screen::File {
@@ -1183,6 +1257,7 @@ impl App {
             && (was_at_end || at_end)
             && !list.loading_more
             && let Some(after) = list.next_after
+            && let Some(filter) = filter
         {
             list.loading_more = true;
             return vec![self.issue(RequestKind::ListFiles {
@@ -1191,6 +1266,53 @@ impl App {
             })];
         }
         Vec::new()
+    }
+
+    /// Searches for what the line says, unless it is a link, which Enter opens.
+    fn search_as_typed(&mut self) -> Vec<Request> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        let text = search.input.trim().to_owned();
+        if text.contains("://") || link_name(&text).is_ok() {
+            return Vec::new();
+        }
+        if self.screen != Screen::Search {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            self.before_search = match self.screen {
+                Screen::File if self.previous_screen != Screen::File => self.previous_screen,
+                Screen::File => Screen::Review,
+                other => other,
+            };
+            if self.before_search == Screen::Search {
+                self.before_search = Screen::Files;
+            }
+            self.screen_epoch += 1;
+            self.reset_list_loading();
+            self.clear_selections();
+            self.networks.links = None;
+            self.file = None;
+            self.found = Found::default();
+            self.screen = Screen::Search;
+        }
+        self.notice = None;
+        if text == self.found.text && self.found.asked.is_none() {
+            return Vec::new();
+        }
+        self.found.text = text;
+        // Its rows are still those of the text before.
+        self.found.list.loaded = false;
+        if self.found.text.is_empty() {
+            self.found = Found::default();
+            self.screen_epoch += 1;
+            return Vec::new();
+        }
+        if self.found.asked.is_some() {
+            return Vec::new();
+        }
+        self.load_current_screen()
     }
 
     pub fn answer(&mut self, request: Request, result: Result<Value, Failure>) -> Vec<Request> {
@@ -1281,6 +1403,7 @@ impl App {
                 | RequestKind::FileDetail { .. }
                 | RequestKind::FileHistory { .. }
                 | RequestKind::FindLink { .. }
+                | RequestKind::Search { .. }
                 | RequestKind::Preview { .. }
                 | RequestKind::Networks { .. }
                 | RequestKind::NetworkLinks { .. }
@@ -1333,6 +1456,10 @@ impl App {
         self.unchecked = ListState::default();
         self.blocked = ListState::default();
         self.newest = ListState::default();
+        self.found = Found::default();
+        if let Some(pixels) = &self.pixels {
+            pixels.forget();
+        }
         self.counts = ListCounts::default();
         self.file = None;
         self.action = None;
@@ -1342,6 +1469,9 @@ impl App {
             } else {
                 self.previous_screen
             };
+        }
+        if self.screen == Screen::Search {
+            self.screen = self.before_search;
         }
         self.search = None;
         self.show_help = false;
@@ -1459,6 +1589,28 @@ impl App {
                 }
                 Vec::new()
             }
+            RequestKind::Search { text } => {
+                self.found.asked = None;
+                let found = &mut self.found;
+                let same = found.list.loaded && text == found.text;
+                found.list = ListState {
+                    rows: parse_file_rows(&value["files"]),
+                    loaded: true,
+                    // Another text has another best file.
+                    cursor: if same { found.list.cursor } else { 0 },
+                    ..ListState::default()
+                };
+                found.list.cursor = found
+                    .list
+                    .cursor
+                    .min(found.list.rows.len().saturating_sub(1));
+                found.more = value["more"].as_bool().unwrap_or(false);
+                if text == found.text {
+                    return Vec::new();
+                }
+                found.list.loaded = false;
+                self.load_current_screen()
+            }
             RequestKind::FindLink { .. } => {
                 self.search = None;
                 if let Some(subject) = value["content_subject"]
@@ -1572,6 +1724,16 @@ impl App {
             // The block expired or a colleague removed it: asking again would not help.
             RequestKind::NetworkLinks { .. } if err == Failure::NotFound => {
                 self.networks.links = None;
+            }
+            RequestKind::Search { text } => {
+                self.found.asked = None;
+                if *text != self.found.text && err != Failure::Unauthenticated {
+                    return self.load_current_screen();
+                }
+                // Those of the text before.
+                if !self.found.list.loaded {
+                    self.found.list = ListState::default();
+                }
             }
             RequestKind::Networks { .. } => self.networks.list.loading_more = false,
             RequestKind::Audit { .. } => self.audit.loading_more = false,
@@ -1729,6 +1891,10 @@ impl App {
                     flow.apply_sent = false;
                     flow.error = Some(safe_msg.clone());
                     flow.state = action::State::Choose;
+                }
+                if let Some(search) = self.search.as_mut() {
+                    search.searching = false;
+                    search.error = Some(safe_msg.clone());
                 }
                 if let RequestKind::Preview { subject } = kind
                     && let Some(file) = self.file.as_mut()
@@ -1969,6 +2135,8 @@ impl App {
 
         let remove_newest = kind == ActionKind::Purge;
         update_list(&mut self.newest, remove_newest, kind);
+        // A purge takes the names away too.
+        update_list(&mut self.found.list, remove_newest, kind);
 
         let mut reqs = vec![self.request_status()];
         if self.screen == Screen::File {
@@ -2055,7 +2223,11 @@ fn parse_file_row(v: &Value) -> Option<FileRow> {
         name: v["name"].as_str().map(safe::line),
         stored_since: v["stored_since"].as_str().map(safe::line),
         size: v["size"].as_i64(),
-        kind: v["kind"].as_str().map(safe::line),
+        kind: v["type"]
+            .as_str()
+            .or_else(|| v["kind"].as_str())
+            .map(safe::line),
+        really: v["really"].as_str().map(safe::line),
         blocked: v["blocked"].as_bool().unwrap_or(false),
         stored: v["stored"].as_bool().unwrap_or(false),
         hold_until: v["hold_until"].as_str().map(safe::line),
@@ -2199,7 +2371,7 @@ fn parse_preview(v: &Value) -> PreviewState {
                         background,
                         width,
                         height,
-                        rgb: img.to_rgb8(),
+                        rgb: Arc::new(img.to_rgb8()),
                     });
                 }
             }
@@ -2436,18 +2608,7 @@ mod tests {
             "opening file must not request preview"
         );
 
-        // '/' opens search: full URL, bare <id><ext>, rubbish
-        let _ = app.event(key(KeyCode::Char('/')));
-        assert!(app.search.is_some());
-        for c in "rubbish".chars() {
-            assert!(app.event(key(KeyCode::Char(c))).is_empty());
-        }
-        let bad = app.event(key(KeyCode::Enter));
-        assert!(bad.is_empty());
-        assert!(app.search.as_ref().unwrap().error.is_some());
-
-        let _ = app.event(key(KeyCode::Esc));
-        assert!(app.search.is_none());
+        // '/' opens search: full URL, bare <id><ext>
 
         let valid_link = format!("{}.jpg", "a".repeat(64));
         let full_url = format!("https://files.example/{valid_link}");
@@ -2486,6 +2647,100 @@ mod tests {
                 link_name: valid_link
             }
         );
+    }
+
+    fn asked(reqs: &[Request]) -> Vec<&str> {
+        reqs.iter()
+            .filter_map(|req| match &req.kind {
+                RequestKind::Search { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_as_you_type_asks_once_at_a_time_and_goes_back() {
+        let (mut app, _) = App::new(admin_me());
+        let _ = app.event(key(KeyCode::Char('2')));
+        let (cat, dog) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let _ = app.event(key(KeyCode::Char('/')));
+        assert_eq!(app.screen, Screen::Files, "nothing typed yet");
+        let first = app.event(key(KeyCode::Char('c')));
+        assert_eq!(asked(&first), ["c"]);
+        assert_eq!(app.screen, Screen::Search);
+        assert!(app.event(key(KeyCode::Char('a'))).is_empty());
+        assert!(app.event(key(KeyCode::Char('t'))).is_empty());
+        let page = |rows: &[(Uuid, &str)]| {
+            let files: Vec<Value> = rows.iter().map(|(id, name)| file_json(*id, name)).collect();
+            Ok(json!({ "files": files, "more": false }))
+        };
+        let next = app.answer(first[0].clone(), page(&[(dog, "c.jpg")]));
+        assert_eq!(asked(&next), ["cat"]);
+        // Those rows are not what was asked for.
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        let rows = [(cat, "cat.jpg"), (dog, "cart.jpg")];
+        assert!(app.answer(next[0].clone(), page(&rows)).is_empty());
+
+        // The line keeps the letters and the list the arrows; Enter opens.
+        let _ = app.event(key(KeyCode::Down));
+        let _ = app.event(key(KeyCode::Enter));
+        assert_eq!(app.file.as_ref().unwrap().subject, dog);
+        assert!(app.search.is_none());
+        assert!(app.event(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.screen, Screen::Search);
+        assert_eq!(app.found.list.cursor, 1);
+
+        // `/` goes on with the same text, Esc leaves it for the keys of a list.
+        let _ = app.event(key(KeyCode::Char('/')));
+        assert_eq!(app.search.as_ref().unwrap().input, "cat");
+        let _ = app.event(key(KeyCode::Esc));
+        let _ = app.event(key(KeyCode::Char(' ')));
+        assert_eq!(app.found.list.selected.len(), 1);
+        let back = app.event(key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Files);
+        assert_eq!(back.len(), 1);
+
+        // A link is not searched for, and an answer for what was deleted comes too late.
+        let _ = app.event(key(KeyCode::Char('/')));
+        let late = app.event(key(KeyCode::Char('x')));
+        let _ = app.event(key(KeyCode::Backspace));
+        assert!(app.answer(late[0].clone(), page(&rows)).is_empty());
+        assert!(app.found.list.rows.is_empty());
+        let link = format!("https://files.example/{}.jpg", "a".repeat(64));
+        assert!(app.event(Event::Paste(link)).is_empty());
+        let _ = app.event(key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Files);
+    }
+
+    #[test]
+    fn a_failed_search_says_so_and_what_was_typed_meanwhile_is_still_asked() {
+        let (mut app, _) = App::new(admin_me());
+        let _ = app.event(key(KeyCode::Char('2')));
+        let _ = app.event(key(KeyCode::Char('/')));
+        let first = app.event(key(KeyCode::Char('c')));
+        let rows = json!({ "files": [file_json(Uuid::new_v4(), "c.jpg")], "more": false });
+        assert!(app.answer(first[0].clone(), Ok(rows)).is_empty());
+        let second = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Char('t')));
+        let busy = || Err(Failure::Wait("busy".to_owned(), Some(1), true));
+        let third = app.answer(second[0].clone(), busy());
+        assert_eq!(asked(&third), ["cat"]);
+        assert!(app.answer(third[0].clone(), busy()).is_empty());
+        assert!(app.found.failed());
+        let error = app.search.as_ref().unwrap().error.as_ref().unwrap();
+        assert!(error.to_string().contains("busy"), "{error}");
+        // Nothing of the text before is left to open.
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.screen, Screen::Search);
+
+        let _ = app.event(Event::Paste("://x".into()));
+        let _ = app.event(key(KeyCode::Enter));
+        assert!(app.search.as_ref().unwrap().error.is_some());
+
+        // The end of the session leaves no empty search behind.
+        app.clear_for_reauth();
+        assert_eq!(app.screen, Screen::Files);
     }
 
     #[test]

@@ -92,7 +92,7 @@ Identical uploads share one link today. The first three items therefore need lin
 - The staff dashboard is not tested in Safari, on real phones or with screen readers.
 - The upload page does not yet link its hints to its fields for screen readers.
 
-See also the limits in the [README](README.md#v010-limits).
+See also the limits in the [README](README.md#v011-limits).
 
 ## Out of scope for v1.0
 

@@ -138,12 +138,12 @@ function Picture({ picture, clear }: { picture: PreviewPicture; clear: boolean }
     image.current!.src = address;
     return () => URL.revokeObjectURL(address);
   }, [picture]);
-  // At most twice its size, and narrower where the screen is.
+  // Narrower where the screen is.
   return (
     <img
       ref={image}
-      width={2 * picture.width}
-      height={2 * picture.height}
+      width={picture.width}
+      height={picture.height}
       alt={`Preview picture${clear ? '' : ', blurred'}`}
       draggable={false}
       // Set here too: without the stylesheet the picture must not show clear under this label.
