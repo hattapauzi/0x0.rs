@@ -408,6 +408,12 @@ pub struct Found {
     asked: Option<String>,
 }
 
+impl Found {
+    pub fn failed(&self) -> bool {
+        !self.list.loaded && self.asked.is_none()
+    }
+}
+
 #[derive(Clone)]
 pub struct ReauthState {
     pub name: Safe,
@@ -960,6 +966,10 @@ impl App {
                         search.error = None;
                         return vec![self.issue(RequestKind::FindLink { link_name: name })];
                     }
+                    if given.contains("://") {
+                        search.error = Some(safe::line("This is not a link to a file"));
+                        return Vec::new();
+                    }
                     let list = &self.found.list;
                     if self.screen == Screen::Search && given == self.found.text && list.loaded {
                         let subject = list.rows.get(list.cursor).map(|row| row.subject);
@@ -1447,6 +1457,9 @@ impl App {
         self.blocked = ListState::default();
         self.newest = ListState::default();
         self.found = Found::default();
+        if let Some(pixels) = &self.pixels {
+            pixels.forget();
+        }
         self.counts = ListCounts::default();
         self.file = None;
         self.action = None;
@@ -1456,6 +1469,9 @@ impl App {
             } else {
                 self.previous_screen
             };
+        }
+        if self.screen == Screen::Search {
+            self.screen = self.before_search;
         }
         self.search = None;
         self.show_help = false;
@@ -1709,9 +1725,15 @@ impl App {
             RequestKind::NetworkLinks { .. } if err == Failure::NotFound => {
                 self.networks.links = None;
             }
-            RequestKind::Search { .. } => {
+            RequestKind::Search { text } => {
                 self.found.asked = None;
-                self.found.list.loaded = true;
+                if *text != self.found.text && err != Failure::Unauthenticated {
+                    return self.load_current_screen();
+                }
+                // Those of the text before.
+                if !self.found.list.loaded {
+                    self.found.list = ListState::default();
+                }
             }
             RequestKind::Networks { .. } => self.networks.list.loading_more = false,
             RequestKind::Audit { .. } => self.audit.loading_more = false,
@@ -1869,6 +1891,10 @@ impl App {
                     flow.apply_sent = false;
                     flow.error = Some(safe_msg.clone());
                     flow.state = action::State::Choose;
+                }
+                if let Some(search) = self.search.as_mut() {
+                    search.searching = false;
+                    search.error = Some(safe_msg.clone());
                 }
                 if let RequestKind::Preview { subject } = kind
                     && let Some(file) = self.file.as_mut()
@@ -2684,6 +2710,36 @@ mod tests {
         let link = format!("https://files.example/{}.jpg", "a".repeat(64));
         assert!(app.event(Event::Paste(link)).is_empty());
         let _ = app.event(key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Files);
+    }
+
+    #[test]
+    fn a_failed_search_says_so_and_what_was_typed_meanwhile_is_still_asked() {
+        let (mut app, _) = App::new(admin_me());
+        let _ = app.event(key(KeyCode::Char('2')));
+        let _ = app.event(key(KeyCode::Char('/')));
+        let first = app.event(key(KeyCode::Char('c')));
+        let rows = json!({ "files": [file_json(Uuid::new_v4(), "c.jpg")], "more": false });
+        assert!(app.answer(first[0].clone(), Ok(rows)).is_empty());
+        let second = app.event(key(KeyCode::Char('a')));
+        let _ = app.event(key(KeyCode::Char('t')));
+        let busy = || Err(Failure::Wait("busy".to_owned(), Some(1), true));
+        let third = app.answer(second[0].clone(), busy());
+        assert_eq!(asked(&third), ["cat"]);
+        assert!(app.answer(third[0].clone(), busy()).is_empty());
+        assert!(app.found.failed());
+        let error = app.search.as_ref().unwrap().error.as_ref().unwrap();
+        assert!(error.to_string().contains("busy"), "{error}");
+        // Nothing of the text before is left to open.
+        assert!(app.event(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.screen, Screen::Search);
+
+        let _ = app.event(Event::Paste("://x".into()));
+        let _ = app.event(key(KeyCode::Enter));
+        assert!(app.search.as_ref().unwrap().error.is_some());
+
+        // The end of the session leaves no empty search behind.
+        app.clear_for_reauth();
         assert_eq!(app.screen, Screen::Files);
     }
 

@@ -636,7 +636,7 @@ With systemd, set it in `/etc/0x0/maintenance.env`.
 **Back up the database before the upgrade**, as [from v0.5](#upgrading-from-v05); going back means restoring that backup. There is no new setting.
 
 - The migration adds the `pg_trgm` extension, which comes with PostgreSQL, and an index over the file names. Uploads wait while it is built. The database user must own the database or have `CREATE` on it; otherwise run `CREATE EXTENSION pg_trgm;` as an administrator first. Compose needs nothing.
-- **Rebuild or update the `previews` container together with `app`.** Until both are new, previews of videos and PDFs answer that they are unavailable.
+- **Rebuild or update the `previews` container together with `app`.** Until both are new, previews of videos answer that they are unavailable.
 - **Natively, previews of PDFs need `poppler-utils`** on the server.
 
 ### Upgrading from v0.9
@@ -934,7 +934,7 @@ There is no sound, no playback and no download of the file.
 
 Blocked files can be previewed, while the public still gets `451`. Malware never has a preview. **Most files in the "not checked" list have none either**, because the same decoder has just refused them: decide on their name, type, size, reason, links and uploader address. The dashboard says why there is no preview, too.
 
-`preview_seconds` limits the taking of the pictures. With a sidecar it includes waiting for a slot there and copying the file to it, so moments late in very long videos may be missing, and the preview is then marked incomplete. It does not follow `SCAN_NSFW_DECODE_SECONDS`: if you raise that so that longer videos are checked, raise both.
+`preview_seconds` limits the taking of the pictures. With a sidecar it includes waiting for a slot there (a PDF does not wait, and is refused as busy) and copying the file to it, so moments late in very long videos may be missing, and the preview is then marked incomplete. It does not follow `SCAN_NSFW_DECODE_SECONDS`: if you raise that so that longer videos are checked, raise both.
 
 With Compose, previews are made in the `previews` sidecar, apart from uploads and the NSFW check. A native server makes them itself with `bubblewrap`, `ffmpeg` and Poppler (Debian packages `bubblewrap`, `ffmpeg` and `poppler-utils`), in `STORAGE_SCRATCH`; no extra service is needed. They work with `SCAN_NSFW=off`.
 

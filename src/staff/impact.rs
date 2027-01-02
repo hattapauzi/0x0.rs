@@ -1888,11 +1888,17 @@ pub async fn search_files(
     text: &str,
 ) -> Result<Found, StaffError> {
     let text: String = text.trim().nfc().collect();
-    if text.is_empty() || text.len() > names::MAX_BASENAME_BYTES || text.contains(char::is_control)
-    {
+    if text.is_empty() || text.contains(char::is_control) {
         return Err(StaffError::InvalidInput);
     }
     let (mut tx, _) = staff_tx(pool, principal, Permission::Moderate).await?;
+    // Longer than any name.
+    if text.len() > names::MAX_BASENAME_BYTES {
+        return Ok(Found {
+            files: Vec::new(),
+            more: false,
+        });
+    }
     // Somebody who types on does not wait for it.
     sqlx::query(
         "SELECT set_config('statement_timeout', '10s', true),

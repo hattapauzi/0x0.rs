@@ -45,9 +45,10 @@ const PROTO_VERSION: u8 = 1;
 const OP_PROBE: u8 = 1;
 const OP_POSTER: u8 = 2;
 const OP_FRAMES: u8 = 3;
-const OP_PICTURES: u8 = 4;
 /// The format byte of this one is not looked at.
 const OP_PDF: u8 = 5;
+/// 4 was the same with pictures of 384 x 384 whatever their size, up to v0.10.
+const OP_PICTURES: u8 = 6;
 /// A frame on the wire: its time in ms, big-endian, and its pixels.
 const FRAME_RECORD: usize = 8 + FRAME_BYTES;
 /// The longest a frames job may ask the sidecar for, and its scratch space beyond the input.
@@ -2554,7 +2555,7 @@ async fn sidecar_frames(
     }
 }
 
-/// Requests `OP_PICTURES = 4` from the sidecar; returns partial frames with `complete: false`
+/// Requests `OP_PICTURES` from the sidecar; returns partial frames with `complete: false`
 /// on timeout when at least one picture has arrived.
 async fn sidecar_pictures(
     socket: &Path,
@@ -2617,7 +2618,7 @@ async fn sidecar_pictures(
             match read_reply_header(&mut stream).await? {
                 (STATUS_OK, 0) if !frames.is_empty() => return Ok(true),
                 (STATUS_TIMEOUT, 0) if !frames.is_empty() => return Ok(false),
-                (STATUS_OK, 8) if shown.is_none() => {
+                (STATUS_OK, 8) if shown.is_none() && frames.is_empty() => {
                     let mut header = [0u8; 8];
                     stream
                         .read_exact(&mut header)

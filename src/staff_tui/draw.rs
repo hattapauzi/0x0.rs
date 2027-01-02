@@ -204,6 +204,7 @@ fn draw_found(app: &App, area: Rect, frame: &mut Frame) {
     let text = safe::line(&found.text);
     let mut header = match found.list.rows.len() {
         _ if found.text.is_empty() => " Search every file by name".to_owned(),
+        _ if found.failed() => format!(" Files like \"{text}\": the search failed"),
         count if found.more => format!(" Files like \"{text}\": the best {count} of more"),
         count => format!(" Files like \"{text}\": {count}"),
     };
@@ -211,7 +212,7 @@ fn draw_found(app: &App, area: Rect, frame: &mut Frame) {
         header.push_str(&format!("  [{} selected]", found.list.selected.len()));
     }
     frame.render_widget(Paragraph::new(header), layout[0]);
-    if !found.text.is_empty() {
+    if !found.text.is_empty() && !found.failed() {
         draw_file_list(&found.list, layout[1], frame);
     }
 }

@@ -488,11 +488,16 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
     };
 
     let (timeout, max_bytes) = request_limits(kind);
-    let is_get = method == Method::GET;
+    // These two change nothing either.
+    let reads = method == Method::GET
+        || matches!(
+            kind,
+            RequestKind::Search { .. } | RequestKind::Preview { .. }
+        );
     let (status, headers, bytes) = client
         .exchange_raw(method, &path, body, timeout, max_bytes)
         .await
-        .map_err(|err| map_exchange_error(err, is_get))?;
+        .map_err(|err| map_exchange_error(err, reads))?;
     // An issued token is in these bytes.
     let bytes = Zeroizing::new(bytes);
     match kind {
@@ -524,8 +529,8 @@ fn map_change_response(
     }
 }
 
-fn map_exchange_error(err: ExchangeError, is_get: bool) -> Failure {
-    match (err, is_get) {
+fn map_exchange_error(err: ExchangeError, reads: bool) -> Failure {
+    match (err, reads) {
         (ExchangeError::Connect, _) => Failure::Offline,
         (ExchangeError::Timeout, true) => Failure::Other("request timed out".to_owned()),
         (ExchangeError::TooLarge, true) => Failure::Other("response is too large".to_owned()),

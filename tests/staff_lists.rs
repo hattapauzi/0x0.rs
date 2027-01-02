@@ -1361,7 +1361,9 @@ async fn search_finds_names_and_lists_tell_types(pool: PgPool) {
     assert_eq!(body["files"][0]["type"], "txt");
     assert_eq!(body["files"][0]["really"], "zip");
 
-    for bad in ["", "  ", "a\u{0}b", &"x".repeat(256)] {
+    let (_, body) = found(&"x".repeat(1000)).await;
+    assert_eq!(body["files"], json!([]));
+    for bad in ["", "  ", "a\u{0}b"] {
         let text = json!({ "text": bad });
         let (status, _) = send(addr, &moderator, "POST", "/api/v1/files/search", &text).await;
         assert_eq!(status, 400, "{bad:?}");

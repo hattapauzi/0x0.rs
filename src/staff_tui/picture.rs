@@ -53,6 +53,10 @@ impl Pixels {
         }
     }
 
+    pub fn forget(&self) {
+        self.drawn.take();
+    }
+
     /// Whether it drew the picture.
     pub fn draw(&self, rgb: &Arc<RgbImage>, area: Rect, frame: &mut Frame) -> bool {
         let sizes = (frame.area().as_size(), area.as_size());

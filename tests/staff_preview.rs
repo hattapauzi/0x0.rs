@@ -270,7 +270,7 @@ fn multi_second_mp4(dir: &Path, name: &str, total_secs: usize, red_secs: &[usize
     std::fs::read(&out).unwrap()
 }
 
-/// Fake sidecar implementing OP_PICTURES (4) and OP_FRAMES (3), optionally pausing on a barrier.
+/// Fake sidecar implementing OP_PICTURES (6) and OP_FRAMES (3), optionally pausing on a barrier.
 struct FakeMediaSidecar {
     _dir: TempDir,
     socket: PathBuf,
@@ -331,7 +331,7 @@ impl FakeMediaSidecar {
                         if stream.read_exact(&mut p).await.is_err() {
                             return;
                         }
-                    } else if op == 4 {
+                    } else if op == 6 {
                         let mut p = [0u8; 16];
                         if stream.read_exact(&mut p).await.is_err() {
                             return;
@@ -394,7 +394,7 @@ impl FakeMediaSidecar {
                             rh[5..9].copy_from_slice(&(rec.len() as u32).to_be_bytes());
                             let _ = stream.write_all(&rh).await;
                             let _ = stream.write_all(&rec).await;
-                        } else if op == 4 {
+                        } else if op == 6 {
                             let mut rec = Vec::with_capacity(9 + pixels.len());
                             rec.extend_from_slice(&0u64.to_be_bytes());
                             rec.push(0); // background None
