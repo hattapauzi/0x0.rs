@@ -244,8 +244,8 @@ const STATES: [name: string, reach: (page: Page) => Promise<unknown>, narrowOnly
   ['More', async (page) => { await at(page, '/files'); await press(page, 'More'); }, true],
   ['a link that is none', async (page) => {
     await at(page, '/files');
-    await page.getByLabel('Link to a file').fill('nothing');
-    await page.getByLabel('Link to a file').press('Enter');
+    await page.getByLabel('Name of a file or link to it').fill('https://nothing');
+    await page.getByLabel('Name of a file or link to it').press('Enter');
     await expect(page.getByRole('search').getByRole('alert')).toBeVisible();
   }],
   ['files selected', async (page) => {

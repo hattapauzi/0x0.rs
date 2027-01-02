@@ -96,6 +96,10 @@ export interface FileSummary {
   stored_since: string | null;
   size: number | null;
   kind: string | null;
+  /** The extension of the name, in lower case. */
+  type: string | null;
+  /** What the content is, when the name says something else. */
+  really: string | null;
   blocked: boolean;
   stored: boolean;
   hold_until: string | null;
@@ -109,6 +113,12 @@ export interface FileSummary {
 export interface FileList {
   files: FileSummary[];
   next_after: string | null;
+}
+
+/** `POST /files/search`: the best matches, and whether there are others. */
+export interface FoundFiles {
+  files: FileSummary[];
+  more: boolean;
 }
 
 export interface Attribution {

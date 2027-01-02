@@ -107,7 +107,8 @@ fn file_detail(subject: Uuid, addresses: &[Option<&str>]) -> Value {
 
 fn open_file(app: &mut App, subject: Uuid) -> Vec<Request> {
     let mut find = press(app, KeyCode::Char('/'));
-    type_text(app, &format!("{}.jpg", "a".repeat(64)));
+    let link = format!("{}.jpg", "a".repeat(64));
+    assert!(app.event(Event::Paste(link)).is_empty());
     find.extend(press(app, KeyCode::Enter));
     app.answer(
         only(find),

@@ -429,6 +429,11 @@ async fn execute_request(api: &Arc<Mutex<Api>>, kind: &RequestKind) -> Result<Va
         RequestKind::FindLink { link_name } => {
             (Method::GET, format!("/files?link={link_name}"), None)
         }
+        RequestKind::Search { text } => (
+            Method::POST,
+            "/files/search".to_owned(),
+            Some(json!({ "text": text }).to_string().into_bytes()),
+        ),
         RequestKind::Preview { subject } => (
             Method::POST,
             format!("/files/{subject}/preview"),

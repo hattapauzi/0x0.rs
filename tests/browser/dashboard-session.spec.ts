@@ -194,7 +194,7 @@ test('a page whose timer slept through the expiry clears itself within 30 second
 test('a tab that becomes visible is hidden until /me has answered, and aborts nothing', async ({ page }) => {
   const counts = await hold(page, '**/api/v1/status');
   await signIn(page);
-  await page.getByLabel('Link to a file').focus();
+  await page.getByLabel('Name of a file or link to it').focus();
   await visibility(page, 'hidden');
   await expect(review(page)).toBeHidden();
   const me = await hold(page, '**/api/v1/me');
@@ -212,7 +212,7 @@ test('a tab that becomes visible is hidden until /me has answered, and aborts no
   me();
   await expect(review(page)).toBeVisible();
   await expect(page.getByText('Flagged')).toBeVisible();
-  await expect(page.getByLabel('Link to a file')).toBeFocused();
+  await expect(page.getByLabel('Name of a file or link to it')).toBeFocused();
 });
 
 test('if /me cannot be reached the page stays hidden, with "Try again"', async ({ page }) => {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { auditName, listReason, malwareLine, nameParts, previewRefusal, visible, when } from './names';
+import { auditName, listReason, malwareLine, nameParts, previewRefusal, typeLine, visible, when } from './names';
 import type { FileSummary } from './types';
 
 afterEach(() => vi.unstubAllEnvs());
@@ -10,6 +10,8 @@ const file: FileSummary = {
   stored_since: null,
   size: 1,
   kind: null,
+  type: 'jpg',
+  really: null,
   blocked: false,
   stored: true,
   hold_until: null,
@@ -120,4 +122,9 @@ test('audit actions have readable names, unknown ones keep the server’s', () =
   expect(auditName('content_quarantine')).toBe('file quarantined');
   expect(auditName('something_new')).toBe('something_new');
   expect(auditName('constructor')).toBe('constructor');
+});
+
+test('a type says when the content is something else', () => {
+  expect(typeLine(file)).toBe('jpg');
+  expect(typeLine({ ...file, really: 'zip' })).toBe('jpg (really zip)');
 });

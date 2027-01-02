@@ -1,9 +1,10 @@
 use axum::{
+    body::Body,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zero_host::staff::{
     audit::{self, AuditEntry, MAX_AUDIT_PAGE_LIMIT},
@@ -14,7 +15,8 @@ use zero_host::staff::{
 };
 
 use super::{
-    StaffHttpError, StaffState, authenticate_read, json_response, parse_page, parse_page_query,
+    StaffHttpError, StaffState, authenticate_mutation, authenticate_read, json_response,
+    parse_page, parse_page_query, read_json_body, reject_unexpected_query,
 };
 
 #[derive(Serialize)]
@@ -87,6 +89,9 @@ struct FileView {
     stored_since: Option<String>,
     size: Option<i64>,
     kind: Option<String>,
+    #[serde(rename = "type")]
+    extension: Option<String>,
+    really: Option<&'static str>,
     blocked: bool,
     stored: bool,
     hold_until: Option<String>,
@@ -105,6 +110,8 @@ impl From<&FileSummary> for FileView {
             stored_since: file.stored_since.map(|ts| ts.to_rfc3339()),
             size: file.size,
             kind: file.kind.clone(),
+            extension: file.extension.clone(),
+            really: file.really,
             blocked: file.blocked,
             stored: file.stored,
             hold_until: file.hold_until.map(|ts| ts.to_rfc3339()),
@@ -275,6 +282,50 @@ async fn handle_list_files(
         &FileListResponse {
             files: page.files.iter().map(FileView::from).collect(),
             next_after: page.next_after.map(|id| id.to_string()),
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchBody {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    files: Vec<FileView>,
+    more: bool,
+}
+
+/// A `POST`, so that what is looked for is in no address and no proxy's log.
+pub async fn search_files(
+    State(state): State<StaffState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match handle_search_files(&state, &uri, &headers, body).await {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn handle_search_files(
+    state: &StaffState,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, StaffHttpError> {
+    reject_unexpected_query(uri)?;
+    let principal = authenticate_mutation(state, headers).await?;
+    let SearchBody { text } = read_json_body(body).await?;
+    let found = impact::search_files(state.staff.pool(), &principal, &text).await?;
+    json_response(
+        StatusCode::OK,
+        &SearchResponse {
+            files: found.files.iter().map(FileView::from).collect(),
+            more: found.more,
         },
     )
 }

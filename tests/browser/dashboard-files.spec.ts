@@ -326,7 +326,7 @@ test('a moderator sees the history but no purge state', async ({ page }) => {
 test('a pasted link opens its file; other text sends nothing', { tag: '@phone' }, async ({ page }) => {
   const asked = requests(page, 'link=');
   await signIn(page);
-  const field = page.getByLabel('Link to a file');
+  const field = page.getByLabel('Name of a file or link to it');
   await field.fill(`${files.first!.link}?x=1`);
   await field.press('Enter');
   await expect(page.getByRole('search').getByRole('alert')).toHaveText('This is not a link to a file.');
@@ -336,6 +336,25 @@ test('a pasted link opens its file; other text sends nothing', { tag: '@phone' }
   await expect(title(page)).toHaveText('first.txt');
   expect(new URL(page.url()).pathname).toBe(`/files/${files.first!.subject}`);
   await expect(field).toHaveValue('');
+});
+
+test('a part of a name lists files as it is typed', { tag: '@phone' }, async ({ page }) => {
+  const addresses = requests(page, 'fir');
+  await open(page, '/review/flagged');
+  const field = page.getByLabel('Name of a file or link to it');
+  await field.pressSequentially('frst');
+  await expect(list(page)).toContainText('Names like “frst”');
+  await expect(row(page, 'first')).toBeVisible();
+  await expect(rows(page)).toHaveCount(1);
+  expect(new URL(page.url()).pathname).toBe('/files');
+  await row(page, 'first').click();
+  await expect(title(page)).toHaveText('first.txt');
+  // Going on typing leads back to the list, and another page ends the search.
+  await field.fill('no such name at all');
+  await expect(list(page)).toContainText('Nothing on this list.');
+  await page.getByRole('link', { name: 'Review' }).click();
+  await expect(field).toHaveValue('');
+  expect(addresses).toEqual([]);
 });
 
 test('a file that cannot be loaded on a narrow window leaves the focus on the way back', async ({ page }) => {

@@ -6,7 +6,7 @@ import { api } from './api';
 import { offset, size } from './format';
 import { Name, narrow } from './lists';
 import { Load, useLoad, type Loaded } from './load';
-import { auditName, listReason, malwareLine, visible, when, zoned } from './names';
+import { auditName, listReason, malwareLine, typeLine, visible, when, zoned } from './names';
 import { Preview } from './preview';
 import { AddNetwork } from './networks';
 import { useSession } from './session';
@@ -88,9 +88,10 @@ export function FilePage({ subject, back, said, next, acted }: Props) {
             <h1 ref={heading} tabIndex={-1}>
               <Name name={data.name} />
             </h1>
+            {data.really !== null && <p className="warn">{typeLine(data)}</p>}
             <p className="soft">
               {[
-                data.kind === null ? 'Unknown type' : visible(data.kind),
+                data.really === null ? typeLine(data) : null,
                 data.size === null ? null : size(data.size),
                 data.stored_since === null ? null : `stored since ${when(data.stored_since)}`,
                 data.stored ? null : 'no stored copy',

@@ -207,8 +207,12 @@ dd {
   display: none;
 }
 
+.warn {
+  color: var(--warn);
+}
+
 .find {
-  width: 230px;
+  width: 260px;
 }
 
 @media (max-width: 760px) {
