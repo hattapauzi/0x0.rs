@@ -15,11 +15,12 @@ use super::{
     PublicState,
     errors::{PublicError, Surface},
     files::{self, preview::format_duration},
+    types,
 };
 
 const CSP: &str = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-struct Media {
+struct Video {
     mime: &'static str,
     width: u32,
     height: u32,
@@ -34,8 +35,10 @@ struct ShortTemplate<'a> {
     /// `<id><ext>` of the long link.
     target: String,
     description: String,
-    is_video: bool,
-    media: Option<Media>,
+    video: Option<Video>,
+    picture: String,
+    /// How large chat applications should show the picture.
+    card: &'static str,
 }
 
 pub async fn serve(state: &PublicState, kind: &str, code: &str, head: Parts) -> Response {
@@ -95,36 +98,64 @@ pub async fn serve(state: &PublicState, kind: &str, code: &str, head: Parts) -> 
 }
 
 fn page(file: &Resolved, origin: &str) -> Result<String, askama::Error> {
-    let (is_video, duration_ms, dimensions) = match file.facts.media {
-        Some(MediaFacts::Image { width, height }) => (false, None, Some((width, height))),
-        Some(MediaFacts::Video {
-            width,
-            height,
-            duration_ms,
-        }) => (true, duration_ms, Some((width, height))),
-        _ => (false, None, None),
-    };
-    let media = media::validated_raw_mime(file)
-        .zip(dimensions)
-        .map(|(mime, (width, height))| Media {
-            mime,
-            width,
-            height,
-        });
-    let mut description = vec![size(file.size)];
-    if !is_video && let Some(kind) = file.link.extension.strip_prefix('.') {
-        description.insert(0, kind.to_ascii_uppercase());
+    let target = format!("{}{}", file.link.id, file.link.extension);
+    let mime = media::validated_raw_mime(file);
+    let mut description = Vec::new();
+    let mut video = None;
+    match (mime, file.facts.media) {
+        (
+            Some(mime),
+            Some(MediaFacts::Video {
+                width,
+                height,
+                duration_ms,
+            }),
+        ) => {
+            description.push(size(file.size));
+            description.extend(duration_ms.map(format_duration));
+            description.push(format!("{width}×{height}"));
+            video = Some(Video {
+                mime,
+                width,
+                height,
+            });
+        }
+        (_, facts) => {
+            let kind = file.link.extension.trim_start_matches('.');
+            if !kind.is_empty() {
+                description.push(kind.to_ascii_uppercase());
+            }
+            description.push(size(file.size));
+            if let (Some(_), Some(MediaFacts::Image { width, height })) = (mime, facts) {
+                description.push(format!("{width}×{height}"));
+            }
+            description.extend(file.pages.map(|pages| match pages {
+                1 => "1 page".to_owned(),
+                pages => format!("{pages} pages"),
+            }));
+        }
     }
-    description.extend(duration_ms.map(format_duration));
-    description.extend(dimensions.map(|(width, height)| format!("{width}×{height}")));
+    let (picture, card) = match mime {
+        // As it is, so that it moves.
+        Some("image/gif") => (format!("/raw/{target}"), "summary_large_image"),
+        _ if video.is_some() => (format!("/thumb/{target}/poster.jpg"), "player"),
+        _ if media::has_poster(file) => {
+            (format!("/thumb/{target}/poster.jpg"), "summary_large_image")
+        }
+        _ => {
+            let name = types::of(&file.link.extension);
+            (format!("/assets/types/{name}.png"), "summary")
+        }
+    };
     ShortTemplate {
         filename: &file.canonical_name,
         site: origin.split_once("://").map_or(origin, |(_, host)| host),
         origin,
-        target: format!("{}{}", file.link.id, file.link.extension),
+        target,
         description: description.join(" · "),
-        is_video,
-        media,
+        video,
+        picture,
+        card,
     }
     .render()
 }

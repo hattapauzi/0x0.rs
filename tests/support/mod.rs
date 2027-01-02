@@ -211,3 +211,29 @@ impl S3Fixture {
         );
     }
 }
+
+/// A PDF of square pages, of which the first is filled with `colour` and the others are blank.
+/// Its title tries to pass for a page count.
+#[allow(dead_code)]
+pub fn pdf(pages: usize, colour: [u8; 3]) -> Vec<u8> {
+    let fill = colour.map(|part| f32::from(part) / 255.0);
+    let draw = format!("{} {} {} rg 0 0 300 300 re f", fill[0], fill[1], fill[2]);
+    let kids: String = (5..5 + pages).map(|at| format!("{at} 0 R ")).collect();
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        format!("<</Type/Pages/Count {pages}/MediaBox[0 0 300 300]/Kids[{kids}]>>"),
+        format!("<</Length {}>>stream\n{draw}\nendstream", draw.len()),
+        r"<</Title(a\nPages: 99)>>".to_owned(),
+        "<</Type/Page/Parent 2 0 R/Contents 3 0 R>>".to_owned(),
+    ];
+    objects.resize(4 + pages, "<</Type/Page/Parent 2 0 R>>".to_owned());
+    let (mut out, mut table) = ("%PDF-1.4\n".to_owned(), String::new());
+    for (index, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+    }
+    let (size, at) = (objects.len() + 1, out.len());
+    out += &format!("xref\n0 {size}\n0000000000 65535 f \n{table}");
+    out += &format!("trailer<</Size {size}/Root 1 0 R/Info 4 0 R>>\nstartxref\n{at}\n%%EOF\n");
+    out.into_bytes()
+}

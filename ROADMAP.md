@@ -16,6 +16,8 @@ This page says where 0x0.rs is going, what is still open, and what we do not pla
 | v0.7.1 | Web dashboard for staff on the same API, on phone and computer, with every screen and action of the terminal interface and the same previews, shown larger | Everything staff review can be done in a browser on the staff host, with previews blurred until asked for |
 | v0.8 | Uploading from a URL with a scoped API token (`FETCH_*`); safe drain/restarts and tests with several replicas; protected Prometheus `/metrics`; `PUBLIC_UI=false` by default | Every redirect is checked against the address rules, limits are shared, and shutdown loses no returned link; metrics are reachable only on internal or staff listeners with a bearer token |
 | v0.9 | Importing a copy of an existing Dockerized 0x0 installation, to local storage or S3 | A rehearsed import handles duplicates, missing files and conflicting types, and repeating it never makes a blocked file public again |
+| v0.10 | Short links `/<type>/<code>` with previews for chat applications, and PDFs in the browser's own viewer | A short link shows the right picture and details in WhatsApp and Discord, leads to the long link at once, and ends with it |
+| v0.11 | Staff tools: file types and mismatches in the lists, search by name as you type, larger previews, and real pictures in terminals that can show them | Staff find any file from part of its name in both interfaces, and a terminal without pictures loses nothing |
 | v1.0-rc | Release rehearsal | The import rehearsal, security, licences and recovery documents are verified; memory and speed are measured on x86-64 and ARM64 hardware |
 | v1.0 | Stable release | Signed artifacts, SBOMs, and native and Docker tests pass on x86-64 and ARM64 |
 

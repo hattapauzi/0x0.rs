@@ -987,8 +987,8 @@ async fn disguised_active_documents_remain_attachments_on_both_routes(pool: PgPo
         ),
         (
             b"%PDF-1.7\n1 0 obj<<>>endobj\n",
-            "doc.pdf",
-            ".pdf",
+            "doc.txt",
+            ".txt",
             FileFacts {
                 kind: ByteKind::Binary,
                 class: ByteClass::Format("pdf".into()),
@@ -1786,12 +1786,12 @@ async fn short_links_carry_a_preview_and_lead_to_the_long_link(pool: PgPool) {
     };
 
     // The type is lower case whatever the name says, and `csv` is no data route here.
-    for (name, ext, kind) in [
-        ("Note.TXT", ".TXT", "txt"),
-        ("t.csv", ".csv", "csv"),
-        ("x.raw", ".raw", "raw"),
-        ("x.api", ".api", "api"),
-        ("x.tar.gz", ".tar.gz", "tar.gz"),
+    for (name, ext, kind, icon) in [
+        ("Note.TXT", ".TXT", "txt", "text"),
+        ("t.csv", ".csv", "csv", "sheet"),
+        ("x.raw", ".raw", "raw", "file"),
+        ("x.api", ".api", "api", "file"),
+        ("x.tar.gz", ".tar.gz", "tar.gz", "archive"),
     ] {
         let link = text("a,b\n1,2\n", name, ext).await;
         let code = link.short_code.clone().unwrap();
@@ -1805,8 +1805,14 @@ async fn short_links_carry_a_preview_and_lead_to_the_long_link(pool: PgPool) {
         );
         let about = format!(r#"og:description" content="{} · 8 B""#, kind.to_uppercase());
         assert!(page.contains(&about), "{page}");
-        // Chats ask for no picture, and nothing says which long link it is but the way there.
-        assert!(!page.contains("og:image") && !page.contains("og:url"));
+        assert!(
+            page.contains(&format!(
+                r#"og:image" content="http://127.0.0.1:8080/assets/types/{icon}.png""#
+            )) && page.contains(r#"twitter:card" content="summary""#),
+            "{page}"
+        );
+        // Nothing says which long link it is but the way there.
+        assert!(!page.contains("og:url"));
         for agent in ["curl/8.24.0", "Wget/1.25", "Wget2/2.2"] {
             for method in [Method::GET, Method::HEAD] {
                 let (status, response) = ask(&app, method, &format!("/{kind}/{code}"), agent).await;
@@ -1917,5 +1923,97 @@ async fn short_links_carry_a_preview_and_lead_to_the_long_link(pool: PgPool) {
             .await;
             assert_eq!(status, expected, "{change}");
         }
+    }
+}
+
+#[sqlx::test]
+async fn pdfs_open_in_the_browser_and_have_a_picture_either_way(pool: PgPool) {
+    let (_dir, catalog, settings) = setup_catalog(&pool).await;
+    let app = public_for_test(PublicState::for_test(catalog.clone(), settings));
+    let facts = || FileFacts {
+        kind: ByteKind::Binary,
+        class: ByteClass::Format("pdf".into()),
+        revision: Some(1),
+        media: None,
+    };
+    let bytes = b"%PDF-1.4 broken".to_vec();
+    let pdf = publish_with_facts(&catalog, bytes.clone(), "Plan.pdf", ".pdf", facts()).await;
+    let get = async |uri: String, name: header::HeaderName, value: &str| {
+        let request = Request::builder()
+            .uri(uri)
+            .header(name, value)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let long = format!("/{}.pdf", pdf.id);
+
+    let whole = get(long.clone(), header::ACCEPT, "*/*").await;
+    assert_eq!(whole.status(), StatusCode::OK);
+    assert_eq!(whole.headers()[header::CONTENT_TYPE], "application/pdf");
+    let disposition = whole.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert!(disposition.starts_with("inline;") && disposition.contains("Plan.pdf"));
+    assert_eq!(whole.headers()[header::ACCEPT_RANGES], "bytes");
+    let csp = whole.headers()[header::CONTENT_SECURITY_POLICY].clone();
+    assert!(!csp.to_str().unwrap().contains("sandbox"));
+    let etag = whole.headers()[header::ETAG].to_str().unwrap().to_owned();
+
+    let unchanged = get(long.clone(), header::IF_NONE_MATCH, &etag).await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(unchanged.headers()[header::CONTENT_SECURITY_POLICY], csp);
+    let part = get(long.clone(), header::RANGE, "bytes=1-3").await;
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.headers()[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(&to_bytes(part.into_body(), 99).await.unwrap()[..], b"PDF");
+
+    let download = get(format!("/download{long}"), header::ACCEPT, "*/*").await;
+    assert_eq!(
+        download.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    // A PDF by its bytes alone stays a download.
+    let other = publish_with_facts(&catalog, bytes, "Plan.bin", ".bin", facts()).await;
+    let other = get(format!("/{}.bin", other.id), header::ACCEPT, "*/*").await;
+    assert_eq!(
+        other.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+
+    // No page can be drawn of this one, so its picture is the one for all PDFs.
+    let picture = get(
+        format!("/thumb/{}.pdf/poster.jpg", pdf.id),
+        header::ACCEPT,
+        "*/*",
+    )
+    .await;
+    assert_eq!(picture.status(), StatusCode::OK);
+    assert_eq!(picture.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(picture.headers()[header::CACHE_CONTROL], "no-store");
+
+    for (pages, about) in [(1, "PDF · 15 B · 1 page"), (25, "PDF · 15 B · 25 pages")] {
+        catalog.save_pages(&pdf, pages).await.unwrap();
+        let (_, response) = ask(&app, Method::GET, &format!("/{}", pdf.short_name()), "x").await;
+        let page = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        for tag in [
+            format!(r#"og:description" content="{about}""#),
+            format!(
+                r#"og:image" content="http://127.0.0.1:8080/thumb/{}.pdf/poster.jpg""#,
+                pdf.id
+            ),
+        ] {
+            assert!(page.contains(&tag), "{tag}: {page}");
+        }
+    }
+
+    for (name, status) in [
+        ("pdf.png", StatusCode::OK),
+        ("pdf", StatusCode::NOT_FOUND),
+        ("..%2Fgrid.js", StatusCode::NOT_FOUND),
+    ] {
+        let found = get(format!("/assets/types/{name}"), header::ACCEPT, "*/*").await;
+        assert_eq!(found.status(), status, "{name}");
     }
 }

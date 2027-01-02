@@ -337,20 +337,20 @@ async fn raw_matrix(pool: PgPool) {
     let webm = make_video_bytes("webm");
 
     // 1. Valid matching media matrix (including .jpg/.jpeg, .png/.apng, uppercase extensions).
-    let valid_cases: Vec<(&str, &str, &[u8], &str, bool)> = vec![
-        ("pic.jpg", "image/jpeg", &jpeg, "image/jpeg", false),
-        ("pic.jpeg", "image/jpeg", &jpeg, "image/jpeg", false),
-        ("PIC.JPG", "image/jpeg", &jpeg, "image/jpeg", false),
-        ("pic.png", "image/png", &png, "image/png", false),
-        ("anim.apng", "image/png", &png, "image/png", false),
-        ("anim.gif", "image/gif", &gif, "image/gif", false),
-        ("pic.webp", "image/webp", &webp, "image/webp", false),
-        ("clip.mp4", "video/mp4", &mp4, "video/mp4", true),
-        ("CLIP.MP4", "video/mp4", &mp4, "video/mp4", true),
-        ("clip.webm", "video/webm", &webm, "video/webm", true),
+    let valid_cases: Vec<(&str, &str, &[u8], &str)> = vec![
+        ("pic.jpg", "image/jpeg", &jpeg, "image/jpeg"),
+        ("pic.jpeg", "image/jpeg", &jpeg, "image/jpeg"),
+        ("PIC.JPG", "image/jpeg", &jpeg, "image/jpeg"),
+        ("pic.png", "image/png", &png, "image/png"),
+        ("anim.apng", "image/png", &png, "image/png"),
+        ("anim.gif", "image/gif", &gif, "image/gif"),
+        ("pic.webp", "image/webp", &webp, "image/webp"),
+        ("clip.mp4", "video/mp4", &mp4, "video/mp4"),
+        ("CLIP.MP4", "video/mp4", &mp4, "video/mp4"),
+        ("clip.webm", "video/webm", &webm, "video/webm"),
     ];
 
-    for (name, req_mime, bytes, expected_mime, is_video) in valid_cases {
+    for (name, req_mime, bytes, expected_mime) in valid_cases {
         let url = upload_multipart(server.addr, name, req_mime, bytes).await;
         let path = support::replica::long_path(server.addr, &url).await;
 
@@ -474,7 +474,7 @@ async fn raw_matrix(pool: PgPool) {
         assert!(html.contains(&format!("/download{path}")));
         assert!(html.contains("og:title"));
 
-        // Video poster routes work; raster poster routes return 404.
+        // Poster routes work for videos and pictures.
         for thumb_path in [format!("/thumb{path}"), format!("/thumb{path}/poster.jpg")] {
             let thumb = send_raw(
                 server.addr,
@@ -484,16 +484,9 @@ async fn raw_matrix(pool: PgPool) {
                 .as_bytes(),
             )
             .await;
-            if is_video {
-                assert_eq!(thumb.status, 200, "poster failed for {thumb_path}");
-                assert_eq!(thumb.header("content-type"), Some("image/jpeg"));
-                assert!(thumb.body.starts_with(&[0xFF, 0xD8, 0xFF]));
-            } else {
-                assert_eq!(
-                    thumb.status, 404,
-                    "poster should 404 for raster {thumb_path}"
-                );
-            }
+            assert_eq!(thumb.status, 200, "poster failed for {thumb_path}");
+            assert_eq!(thumb.header("content-type"), Some("image/jpeg"));
+            assert!(thumb.body.starts_with(&[0xFF, 0xD8, 0xFF]));
         }
     }
 
@@ -4262,4 +4255,204 @@ async fn staged_media_gets_facts_only_when_it_validates(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(saved, 1);
+}
+
+// --- Pictures for chats ---
+
+async fn publish_as(
+    catalog: &Catalog,
+    bytes: Vec<u8>,
+    extension: &str,
+    media: Option<MediaFacts>,
+) -> zero_host::catalog::Resolved {
+    let staged = catalog
+        .stage(stream::iter([Ok(Bytes::from(bytes))]).boxed())
+        .await
+        .unwrap();
+    let mut facts = catalog.inspect(&staged).await.unwrap();
+    facts.media = media;
+    catalog.save_staged_facts(&staged, &facts).await.unwrap();
+    let name = CanonicalName::new(format!("a{extension}"), extension);
+    let link = catalog
+        .publish_inspected(staged, name, facts, Retention::Fixed { days: 1 })
+        .await
+        .unwrap();
+    let path = format!("{}{}", link.id, link.extension);
+    catalog.resolve(&path).await.unwrap()
+}
+
+async fn check_first_page(config: &SandboxConfig) {
+    let mut input = scratch_from(&support::pdf(12, RED), &config.scratch_dir).await;
+    let page = sandbox::first_page(&mut input, config).await.unwrap();
+    assert_eq!(page.pages, 12);
+    let picture = image::load_from_memory(&page.jpeg).unwrap().into_rgb8();
+    assert_eq!(picture.dimensions(), (1024, 1024));
+    assert_colour(picture.get_pixel(512, 512).0, RED);
+
+    let mut broken = scratch_from(b"%PDF-1.4\nnothing else", &config.scratch_dir).await;
+    assert_eq!(
+        sandbox::first_page(&mut broken, config).await,
+        Err(MediaError::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn a_pdf_gives_its_first_page_natively_and_from_a_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = frames_config(dir.path());
+    check_first_page(&native).await;
+    let socket = Some(test_sidecar(dir.path(), native.clone()));
+    check_first_page(&SandboxConfig { socket, ..native }).await;
+}
+
+/// `tests/media-sandbox.sh` runs this against the real container.
+#[tokio::test]
+#[ignore = "needs MEDIA_FRAMES_SOCKET"]
+async fn a_first_page_from_a_running_sidecar() {
+    let socket = std::env::var_os("MEDIA_FRAMES_SOCKET").expect("MEDIA_FRAMES_SOCKET");
+    let dir = tempfile::tempdir().unwrap();
+    let native = frames_config(dir.path());
+    let socket = Some(socket.into());
+    check_first_page(&SandboxConfig { socket, ..native }).await;
+}
+
+#[sqlx::test]
+async fn images_and_pdfs_have_a_small_picture(pool: PgPool) {
+    let _raster = RASTER_SLOTS.lock().await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let config = frames_config(root.path());
+    let cache = PosterCache::new(2, 8, 8 * 1024 * 1024);
+    let draw = async |file: &_| {
+        let jpeg = media::poster_with(file, &catalog, &config, &cache, root.path()).await?;
+        Ok::<_, MediaError>(image::load_from_memory(&jpeg).unwrap().into_rgb8())
+    };
+    let size = |width, height| Some(MediaFacts::Image { width, height });
+
+    // Made smaller, and what is clear becomes white.
+    let wide = RgbaImage::from_fn(3000, 1500, |x, _| {
+        Rgba([255, 0, 0, if x < 1500 { 0 } else { 255 }])
+    });
+    let png = publish_as(
+        &catalog,
+        still(ImageFormat::Png, wide),
+        ".png",
+        size(3000, 1500),
+    )
+    .await;
+    let picture = draw(&png).await.unwrap();
+    assert_eq!(picture.dimensions(), (1024, 512));
+    assert_colour(picture.get_pixel(100, 256).0, [255, 255, 255]);
+    assert_colour(picture.get_pixel(900, 256).0, RED);
+
+    // Turned the way it is shown, and never made larger.
+    let image = RgbaImage::from_fn(64, 32, |x, _| {
+        let [r, g, b] = if x < 32 { RED } else { BLUE };
+        Rgba([r, g, b, 255])
+    });
+    let jpeg = still(ImageFormat::Jpeg, image);
+    let mut turned = jpeg[..2].to_vec();
+    turned.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+    turned.extend_from_slice(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+    turned.extend_from_slice(&jpeg[2..]);
+    let photo = publish_as(&catalog, turned, ".jpg", size(64, 32)).await;
+    let picture = draw(&photo).await.unwrap();
+    assert_eq!(picture.dimensions(), (32, 64));
+    assert_colour(picture.get_pixel(16, 8).0, RED);
+    assert_colour(picture.get_pixel(16, 56).0, BLUE);
+
+    // The page count is known from then on.
+    let pdf = publish_as(&catalog, support::pdf(3, BLUE), ".PDF", None).await;
+    assert_eq!(pdf.pages, None);
+    assert_colour(draw(&pdf).await.unwrap().get_pixel(512, 512).0, BLUE);
+    let path = format!("{}.PDF", pdf.link.id);
+    assert_eq!(catalog.resolve(&path).await.unwrap().pages, Some(3));
+
+    // Only what is called a PDF, too.
+    let other = publish_as(&catalog, support::pdf(1, BLUE), ".txt", None).await;
+    assert!(!media::has_poster(&other));
+    assert_eq!(draw(&other).await, Err(MediaError::Unsupported));
+}
+
+/// Noise does not fit at the first quality.
+#[tokio::test]
+async fn noisy_pictures_are_squeezed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 1u32;
+    let noise = RgbaImage::from_fn(1024, 1024, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = seed.to_le_bytes();
+        Rgba([r, g, b, 255])
+    });
+    let png = dir.path().join("noise.png");
+    fs::write(&png, still(ImageFormat::Png, noise)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_0x0"))
+        .args(["decode-raster", "--format", "png", "--thumbnail", "--input"])
+        .arg(&png)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        out.stdout.len() <= media::THUMBNAIL_BYTES,
+        "{}",
+        out.stdout.len()
+    );
+}
+
+#[sqlx::test]
+async fn pictures_for_chats_leave_uploads_alone(pool: PgPool) {
+    let _raster = RASTER_SLOTS.lock().await;
+    let (root, catalog) = support::catalog(&pool, Limits::default());
+    let dir = root.path();
+    let with = |worker: PathBuf| SandboxConfig {
+        decode_bin: Some(worker),
+        ..frames_config(dir)
+    };
+
+    // Thumbnails take none of the slots in which uploaded pictures are checked.
+    let drawing = with(script(dir, "draw.sh", "sleep 2"));
+    let checking = with(script(dir, "check.sh", "sleep 0.5; printf '1x1\\n'"));
+    let png = make_raster_bytes(ImageFormat::Png, 4, 4);
+    let facts = Some(MediaFacts::Image {
+        width: 4,
+        height: 4,
+    });
+    let file = publish_as(&catalog, png.clone(), ".png", facts).await;
+    let drawn = tokio::spawn({
+        let (catalog, dir) = (catalog.clone(), dir.to_path_buf());
+        async move { media::poster_with(&file, &catalog, &drawing, &PosterCache::default(), &dir).await }
+    });
+    sleep(Duration::from_millis(300)).await;
+    let uploads = (0..media::MAX_CONCURRENT_RASTER_DECODERS).map(|_| async {
+        let mut scratch = scratch_from(&png, dir).await;
+        media::validate_with(&mut scratch, &format_facts("png"), &checking).await
+    });
+    for checked in futures_util::future::join_all(uploads).await {
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+    assert!(!drawn.is_finished());
+    assert!(drawn.await.unwrap().is_err());
+
+    // A PDF that takes forever ends before a video has waited too long for its turn.
+    let slow = SandboxConfig {
+        // The sandbox runs programs of the system only, so the file is the script.
+        pdfinfo_bin: "/usr/bin/bash".into(),
+        ..frames_config(dir)
+    };
+    let config = SandboxConfig {
+        socket: Some(test_sidecar(dir, slow)),
+        ..frames_config(dir)
+    };
+    let mut pdf = scratch_from(b"sleep 60", dir).await;
+    let mut other = scratch_from(b"sleep 60", dir).await;
+    let mut video = scratch_from(&make_video_bytes("mp4"), dir).await;
+    let (page, (second, probe)) = tokio::join!(sandbox::first_page(&mut pdf, &config), async {
+        sleep(Duration::from_millis(300)).await;
+        tokio::join!(
+            sandbox::first_page(&mut other, &config),
+            sandbox::probe_video(&mut video, VideoFormat::Mp4, &config)
+        )
+    });
+    assert_eq!(page, Err(MediaError::Timeout));
+    assert_eq!(second, Err(MediaError::Busy));
+    assert!(probe.is_ok(), "{probe:?}");
 }

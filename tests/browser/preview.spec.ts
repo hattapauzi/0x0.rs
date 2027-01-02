@@ -179,12 +179,12 @@ test('markdown preview renders tables and strips raw HTML, remote images, embeds
   expect(pageErrors).toEqual([]);
 });
 
-test('pdf, html, svg, svgz, xml, and script-like uploads remain sandboxed attachments', async ({
+test('html, svg, svgz, xml, and script-like uploads remain sandboxed attachments', async ({
   request,
 }) => {
   const origin = server.origin;
   const fixtures: Array<{ name: string; bytes: Buffer; mime: string }> = [
-    { name: 'doc.pdf', bytes: Buffer.from('%PDF-1.7\n1 0 obj<<>>endobj\n'), mime: 'application/pdf' },
+    { name: 'doc.txt', bytes: Buffer.from('%PDF-1.7\n1 0 obj<<>>endobj\n'), mime: 'application/pdf' },
     { name: 'page.html', bytes: Buffer.from('<html><script>alert(1)</script></html>'), mime: 'text/html' },
     { name: 'disguised.txt', bytes: Buffer.from('<html><script>alert(1)</script></html>'), mime: 'text/plain' },
     { name: 'icon.svg', bytes: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), mime: 'image/svg+xml' },

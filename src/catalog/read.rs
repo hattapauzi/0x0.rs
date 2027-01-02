@@ -30,6 +30,8 @@ pub struct Resolved {
     pub size: u64,
     pub facts: FileFacts,
     pub cache_version: String,
+    /// Of a PDF whose first page was drawn.
+    pub pages: Option<u32>,
     /// The NSFW mode is `reject` and this is not media or could not be checked, so it has
     /// no score: other sites must not embed it.
     pub same_origin: bool,
@@ -134,6 +136,21 @@ impl Catalog {
     pub async fn resolve(&self, path: &str) -> Result<Resolved, Error> {
         let (id, extension) = parse_path(path)?;
         self.authorize(id, extension).await
+    }
+
+    /// Keeps the page count of the PDF behind `link`.
+    pub async fn save_pages(&self, link: &Link, pages: u32) -> Result<(), Error> {
+        let pages = i32::try_from(pages).map_err(|_| Error::Input)?;
+        sqlx::query(
+            "UPDATE fhost.payloads SET pages = $2
+             WHERE digest = (SELECT digest FROM fhost.links WHERE id = $1)
+               AND pages IS DISTINCT FROM $2",
+        )
+        .bind(&link.id)
+        .bind(pages)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Authorize the short link `<kind>/<code>`, as its long link.
@@ -288,6 +305,7 @@ impl Catalog {
                     l.canonical_name,
                     g.generation,
                     l.short_code,
+                    p.pages,
                     p.size,
                     p.kind,
                     -- `CASE` asks what the content is only in `reject`; no policy is off.
@@ -366,6 +384,9 @@ impl Catalog {
             size,
             facts,
             cache_version,
+            pages: row
+                .try_get::<Option<i32>, _>("pages")?
+                .and_then(|pages| u32::try_from(pages).ok()),
             same_origin: row.try_get("same_origin")?,
             generation,
         })

@@ -9,15 +9,15 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zero_host::{
     catalog::{
-        Error as CatalogError, InspectError, ScanGate, ScoreGate, Staged, UploadContext, nsfw,
-        verified_lease_ms,
+        Error as CatalogError, InspectError, Link, ScanGate, ScoreGate, Staged, UploadContext,
+        nsfw, verified_lease_ms,
     },
     fetch::{
         FetchError, FetchOptions, fetch_to_catalog,
         policy::{DestinationPolicy, parse_initial_url},
     },
     limits::{Class, LimitError, Permit, RateKey},
-    media,
+    media::{self, MediaError},
     metrics::{Metrics, UploadOutcome, UploadSource},
     names::{NameError, canonicalize},
     scan::Scanner,
@@ -37,6 +37,8 @@ const RECHECKS: u32 = 2;
 const SCAN_RETRY_SECONDS: u32 = 30;
 /// How often a waiting upload keeps its concurrency slot alive.
 const PERMIT_RENEWAL: Duration = Duration::from_secs(10);
+/// How long an answer waits for the picture of the file.
+const PICTURE_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadError {
@@ -552,6 +554,21 @@ async fn run_file_upload(
     .await
 }
 
+/// Draws the picture for the chat that the link is about to be pasted into: applications ask
+/// for it at once and do not wait long. What fails here is tried again when it is asked for.
+async fn draw_picture(state: &PublicState, link: &Link) {
+    let path = format!("{}{}", link.id, link.extension);
+    if let Ok(file) = state.catalog.resolve(&path).await {
+        let (config, cache) = (&state.media_config, &state.poster_cache);
+        let scratch = state.settings.scratch_dir();
+        while let Err(MediaError::Busy) =
+            media::poster_with(&file, &state.catalog, config, cache, scratch).await
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_staged_upload(
     state: &PublicState,
@@ -666,6 +683,7 @@ async fn finish_staged_upload(
     if media {
         state.catalog.queue_scoring();
     }
+    let _ = tokio::time::timeout(PICTURE_WAIT, draw_picture(state, &link)).await;
 
     let body = format!("{}/{}\n", state.settings.origin, link.short_name());
     let mut response = (

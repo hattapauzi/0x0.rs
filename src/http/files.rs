@@ -33,6 +33,8 @@ pub const MAX_URI_BYTES: usize = 4096;
 
 pub(crate) const ALLOW_FILE_METHODS: &str = "GET, HEAD, OPTIONS";
 const FILE_CSP: &str = "sandbox; default-src 'none'";
+/// For the browser's own viewer, which `sandbox` turns off and which styles its page inline.
+const PDF_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; object-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 pub(crate) const RETRY_AFTER_SECS: u32 = 30;
 
 pub async fn serve_file(
@@ -141,8 +143,14 @@ pub async fn serve_file(
         }
     }
 
-    let etag = headers::etag(&resolved.cache_version, surface, "attachment");
-    let rangeable = matches!(surface, Surface::Download | Surface::Raw);
+    let viewed = surface == Surface::Canonical && zero_host::media::is_pdf(&resolved);
+    let (variant, csp, content_type) = if viewed {
+        ("pdf", PDF_CSP, "application/pdf")
+    } else {
+        ("attachment", FILE_CSP, "application/octet-stream")
+    };
+    let etag = headers::etag(&resolved.cache_version, surface, variant);
+    let rangeable = viewed || matches!(surface, Surface::Download | Surface::Raw);
 
     // Step 5: Verify backing object existence and exact size BEFORE returning 304 or HEAD 200.
     if let Err(err) = state.catalog.verify_resolved(&resolved).await {
@@ -162,7 +170,7 @@ pub async fn serve_file(
 
     // Step 6: Evaluate conditional validator only after authorization, eligibility, and storage check.
     if headers::if_none_match(headers.get(header::IF_NONE_MATCH), &etag) {
-        return embedding(not_modified(etag));
+        return embedding(not_modified_with_csp(etag, csp));
     }
 
     // Step 7: Evaluate Range / If-Range on rangeable surfaces.
@@ -198,7 +206,11 @@ pub async fn serve_file(
         None => (StatusCode::OK, resolved.size, None),
     };
 
-    let disposition = headers::content_disposition(&resolved.canonical_name);
+    let disposition = if viewed {
+        super::media::inline_disposition(&resolved.canonical_name)
+    } else {
+        headers::content_disposition(&resolved.canonical_name)
+    };
     let accept_ranges = if rangeable { "bytes" } else { "none" };
 
     let body = if is_head {
@@ -224,10 +236,10 @@ pub async fn serve_file(
         .status(status)
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::ACCEPT_RANGES, accept_ranges)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, FILE_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, csp)
         .header("referrer-policy", "no-referrer")
         .header("x-robots-tag", "noindex")
         .header(header::ETAG, etag)
