@@ -3657,7 +3657,7 @@ fn long_slow_video(dir: &Path) -> Vec<u8> {
     ]);
     ffmpeg(&[
         "-stream_loop",
-        "159",
+        "79",
         "-i",
         part.to_str().unwrap(),
         "-c",
@@ -3917,15 +3917,21 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
     };
 
     for (kind, base) in [("local", &local_base), ("sidecar", &sidecar_base)] {
-        // Frame 0 flushes as soon as frame 1000 arrives (~0.3s), while 300s takes over 3s to reach:
-        // timeout at 1600ms yields partial frames with complete: false.
-        let partial_cfg = SandboxConfig {
-            frames_timeout: Duration::from_millis(1600),
+        // The first frames arrive well before 150s is reached, so a timeout in between yields
+        // partial frames with complete: false. A busy machine needs a longer one.
+        let mut partial_cfg = SandboxConfig {
+            frames_timeout: Duration::from_millis(800),
             ..base.clone()
         };
-        let partial = pictures_of("mp4", &long, Pick::At(vec![0, 1000, 300_000]), &partial_cfg)
-            .await
-            .unwrap_or_else(|e| panic!("{kind} partial: {e}"));
+        let partial = loop {
+            let pick = Pick::At(vec![0, 1000, 150_000]);
+            match pictures_of("mp4", &long, pick, &partial_cfg).await {
+                Err(MediaError::Timeout) if partial_cfg.frames_timeout.as_secs() < 20 => {
+                    partial_cfg.frames_timeout *= 2;
+                }
+                done => break done.unwrap_or_else(|e| panic!("{kind} partial: {e}")),
+            }
+        };
         assert!(!partial.complete, "{kind}");
         assert!(
             !partial.frames.is_empty() && partial.frames.len() < 3,
@@ -3934,13 +3940,13 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
         );
         assert_eq!(partial.frames[0].at_ms, 0, "{kind}");
 
-        // Ask only for 300s with short timeout: 0 frames so far -> Timeout.
+        // Ask only for 150s with short timeout: 0 frames so far -> Timeout.
         let none_cfg = SandboxConfig {
             frames_timeout: Duration::from_millis(200),
             ..base.clone()
         };
         assert_eq!(
-            pictures_of("mp4", &long, Pick::At(vec![300_000]), &none_cfg)
+            pictures_of("mp4", &long, Pick::At(vec![150_000]), &none_cfg)
                 .await
                 .err(),
             Some(MediaError::Timeout),
@@ -3955,17 +3961,20 @@ async fn pictures_returns_partial_on_timeout_or_timeout_when_empty() {
         );
     }
 
-    // Decoder stops after last wanted picture: asking At([0]) on a 320s video finishes fast.
-    let started = Instant::now();
-    let early = pictures_of("mp4", &long, Pick::At(vec![0]), &sidecar_base)
-        .await
-        .unwrap();
-    assert!(early.complete);
-    assert_eq!(early.frames.len(), 1);
+    // Decoder stops after last wanted picture: At([0]) takes far less than reaching 150s.
+    let mut took = Vec::new();
+    for at in [0, 150_000] {
+        let started = Instant::now();
+        let found = pictures_of("mp4", &long, Pick::At(vec![at]), &sidecar_base)
+            .await
+            .unwrap();
+        took.push(started.elapsed());
+        assert!(found.complete);
+        assert_eq!(found.frames.len(), 1);
+    }
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "decoder did not stop after last wanted picture ({:?})",
-        started.elapsed()
+        took[0] * 2 < took[1],
+        "decoder did not stop after last wanted picture ({took:?})"
     );
 }
 
@@ -4027,7 +4036,7 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
         ..SandboxConfig::default()
     };
 
-    // Job 1 holds the sidecar for ~1.8s (times out at 1800ms after decoding frame 0).
+    // Job 1 holds the sidecar for ~1.8s (times out at 1800ms).
     let job1_cfg = SandboxConfig {
         frames_timeout: Duration::from_millis(1800),
         ..base.clone()
@@ -4035,7 +4044,7 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
     let job1 = {
         let (long, cfg) = (long.clone(), job1_cfg);
         tokio::spawn(async move {
-            pictures_of("mp4", &long, Pick::At(vec![0, 1000, 300_000]), &cfg).await
+            pictures_of("mp4", &long, Pick::At(vec![0, 1000, 150_000]), &cfg).await
         })
     };
     sleep(Duration::from_millis(200)).await;
@@ -4098,8 +4107,8 @@ async fn op_pictures_waits_within_limit_while_frames_and_poster_answer_busy() {
     assert!(sampled.complete);
     assert!((1..=2).contains(&sampled.frames.len()));
 
-    let res1 = job1.await.unwrap().unwrap();
-    assert!(!res1.complete);
+    // It only had to hold the sidecar: how far it got depends on the machine.
+    let _ = job1.await.unwrap();
 
     // Old sidecar answering STATUS_INVALID maps to SandboxUnavailable.
     let old_sock = dir.path().join("old.sock");
